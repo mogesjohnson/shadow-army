@@ -119,6 +119,15 @@ function readRegular(path: string, maxBytes: number): Buffer {
   } finally { closeSync(fd); }
 }
 
+/** `bytes` split at each NUL. */
+function split(bytes: Buffer): Buffer[] {
+  const out: Buffer[] = [];
+  let from = 0;
+  for (let at = bytes.indexOf(0); at >= 0; from = at + 1, at = bytes.indexOf(0, from)) out.push(bytes.subarray(from, at));
+  out.push(bytes.subarray(from));
+  return out;
+}
+
 /** What `path` is, without following a link; undefined when it is missing. */
 function typeOf(path: string): "file" | "folder" | "link" | "other" | undefined {
   try {
@@ -235,12 +244,17 @@ class Scan {
     const listed = await git.run(["ls-files", "--stage", "-z"]);
     if (listed.code !== 0) throw new Uninspectable(join(repo.gitDir, "index"), `git ls-files failed: ${listed.stderr.trim()}`);
     const paths = new Set<string>();
-    for (const record of listed.stdout.split("\0")) {
+    // Each record decoded strictly from git's own bytes, where the runner gives them: a path that isn't UTF-8 would
+    // read back as another name, a folder that isn't there, so its submodule would go unscanned. A literal U+FFFD is
+    // text (C45). Without the bytes, any U+FFFD counts as a failed decoding.
+    const strict = new TextDecoder("utf-8", { fatal: true });
+    const decode = (bytes: Buffer) => { try { return { record: strict.decode(bytes), text: true }; } catch { return { record: bytes.toString("utf8"), text: false }; } };
+    const records = listed.bytes ? split(listed.bytes).map(decode) : listed.stdout.split("\0").map((record) => ({ record, text: !record.includes("�") }));
+    for (const { record, text } of records) {
       if (!record) continue;
       const match = /^(\d{6}) [0-9a-f]+ \d\t([\s\S]+)$/.exec(record);
       if (!match) throw new Uninspectable(join(repo.gitDir, "index"), "a record git ls-files gave can't be parsed");
-      // `collect` decodes as UTF-8: a path that wasn't text reads back as another name, a folder that isn't there, so its submodule would go unscanned.
-      if (match[1] === "160000" && match[2]!.includes("�")) throw new Uninspectable(join(repo.gitDir, "index"), "a gitlink's path isn't text");
+      if (match[1] === "160000" && !text) throw new Uninspectable(join(repo.gitDir, "index"), "a gitlink's path isn't text");
       if (match[1] === "160000") paths.add(match[2]!);
     }
     for (const path of paths) await this.step(() => this.submodule(repo, path));

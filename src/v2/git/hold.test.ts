@@ -962,7 +962,7 @@ describe("a removal through a linked path, and a gitlink that isn't text (self-r
     // `sub\xff`: a byte no text decoder keeps, so the path git gave would read back as another name.
     execFileSync("git", ["update-index", "-z", "--index-info"], {
       cwd: repo.root, env: { ...process.env, GIT_CONFIG_GLOBAL: repo.globalConfig, GIT_CONFIG_NOSYSTEM: "1" },
-      input: Buffer.concat([Buffer.from(`160000 ${blob}\t0\tsub`), Buffer.from([0xff]), Buffer.from("\0")]),
+      input: Buffer.concat([Buffer.from(`160000 ${blob} 0\tsub`), Buffer.from([0xff]), Buffer.from("\0")]),
     });
     const check = await hold.check();
     expect(check.held).toBe(true);
@@ -1058,5 +1058,15 @@ describe("each attempt's gate, and the audit before git (C41-C45)", () => {
     expect(record(statePath).held.files).toContain(".git/shared.inc");
     expect(await open().start()).toMatchObject({ held: true, files: expect.arrayContaining([".git/shared.inc"]) });
     await expect(hold.run(main, ["status"])).rejects.toBeInstanceOf(HarnessGitHeld);
+  }, 60_000);
+  it("starts unheld with a gitlink whose UTF-8 path holds a literal U+FFFD (C45)", async () => {
+    const { repo, open } = setup();
+    const blob = plainGit(repo, repo.root, "rev-parse", "HEAD").trim();
+    // `sub` then U+FFFD's own three bytes: valid UTF-8, so it is text, not a failed decoding.
+    execFileSync("git", ["update-index", "-z", "--index-info"], {
+      cwd: repo.root, env: { ...process.env, GIT_CONFIG_GLOBAL: repo.globalConfig, GIT_CONFIG_NOSYSTEM: "1" },
+      input: Buffer.concat([Buffer.from(`160000 ${blob} 0\tsub`), Buffer.from([0xef, 0xbf, 0xbd]), Buffer.from("\0")]),
+    });
+    expect(await open().start()).toEqual({ held: false });
   }, 60_000);
 });

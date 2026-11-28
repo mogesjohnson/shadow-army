@@ -33,7 +33,8 @@ export function countedDeadline(clock: HarnessClock, limitMs: number, expired: (
   return () => cancel();
 }
 
-export interface GitResult { code: number | null; stdout: string; stderr: string }
+/** `bytes`: stdout as git wrote it, where a path that isn't UTF-8 must be told from one that holds U+FFFD (C45). */
+export interface GitResult { code: number | null; stdout: string; stderr: string; bytes?: Buffer }
 export class HarnessGitTimeout extends Error {
   constructor(readonly kind: HarnessKind, readonly limitMs: number) { super(`git took longer than ${limitMs / 60_000} min`); }
 }
@@ -213,7 +214,7 @@ export async function spawnPosix(options: ManagedProcessOptions, poll = { tries:
 const collect = async (stream: AsyncIterable<Buffer | string>) => {
   const chunks: Buffer[] = [];
   try { for await (const chunk of stream) chunks.push(Buffer.from(chunk)); } catch { /* the stream ended with the process */ }
-  return Buffer.concat(chunks).toString("utf8");
+  return Buffer.concat(chunks);
 };
 
 export class HarnessGit {
@@ -296,7 +297,8 @@ export class HarnessGit {
       const outcome = await Promise.race([proc.exited, limit]);
       await close();
       if (outcome === "timeout") return "timeout";
-      return { code: outcome.code, stdout: await stdout, stderr: await stderr };
+      const bytes = await stdout;
+      return { code: outcome.code, stdout: bytes.toString("utf8"), stderr: (await stderr).toString("utf8"), bytes };
     } finally {
       cancel();
       await close().catch(() => {}); // a failed path still ends the tree; its error is the one thrown
