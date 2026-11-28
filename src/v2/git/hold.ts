@@ -453,8 +453,12 @@ export class HarnessHold {
     // Every covered repository, a known one among them, compared with its own trusted baseline, as a check compares
     // it: a shared file one of them trusted that changed or went, a removed include among them, holds (C42).
     const covered = this.compare(await this.read());
-    if (covered.files.length) throw new HarnessGitHeld(this.found(this.merge(covered.files), covered.why === "changed" ? "changed since it was trusted" : covered.why).line);
-    if (baseline) { this.write(() => { this.checking = false; }, [{ event: "inspected" }]); return; }
+    const coveredWhy = covered.why === "changed" ? "changed since it was trusted" : covered.why;
+    if (baseline) {
+      if (covered.files.length) throw new HarnessGitHeld(this.found(this.merge(covered.files), coveredWhy).line);
+      this.write(() => { this.checking = false; }, [{ event: "inspected" }]);
+      return;
+    }
     // Where a label's file sits (not where a link points), and whether that is inside a folder.
     const where = (label: string) => {
       const name = label.replace(/^(config|submodule) /, ""), full = isAbsolute(name) ? name : resolve(this.options.repo.workTree, name);
@@ -476,6 +480,12 @@ export class HarnessHold {
     const others = Object.entries(this.trusted).filter(([other]) => other !== key).map(([, hashes]) => hashes);
     const labels = new Set(Object.keys(state));
     for (const hashes of others) for (const label of Object.keys(hashes)) if (reads(label)) labels.add(label);
+    // A shared config file the covered check found changed or gone (a removed include) keeps its prior hash for
+    // the new tuple too, which reads it once it's back: one in the common folder, not in another worktree's (C47).
+    const sharedConfig = (label: string) => label.startsWith("config ") && !isOwn(label) && inside(where(label), repo.commonDir)
+      && !this.repos.some((other) => canon(other.gitDir) !== canon(repo.commonDir) && inside(where(label), other.gitDir));
+    const changedShared = new Set(covered.files);
+    for (const hashes of others) for (const label of Object.keys(hashes)) if (changedShared.has(label.replace(/^config /, "")) && sharedConfig(label)) labels.add(label);
     const own: TrustedState = {};
     for (const label of labels) {
       const before = isOwn(label) ? state[label] : others.find((hashes) => label in hashes)?.[label];
@@ -484,7 +494,10 @@ export class HarnessHold {
     // Shared state that already differs (changed, added or removed) is held, in the same write as the baseline, so
     // no restart trusts it (C17). The hold is raised first: a write that fails leaves nothing registered, but keeps
     // the hold and its event here, and the record still says an inspection is pending (C32).
-    const files = changedFiles(own, state), held = files.length ? this.raise(this.merge(files), "changed before it was registered") : undefined;
+    // A shared hold the covered check found is raised in that same write: the new tuple's valid metadata is saved
+    // with it, keeping the prior hashes for the shared state, so a restart once it's undone covers the worktree (C47).
+    const files = [...new Set([...changedFiles(own, state), ...covered.files])].sort();
+    const held = files.length ? this.raise(this.merge(files), covered.files.length ? coveredWhy : "changed before it was registered") : undefined;
     this.write(() => { this.repos = [...this.repos, repo]; this.trusted = { ...this.trusted, [key]: own }; this.checking = false; },
       [{ event: "trusted", hashes: own }, { event: "inspected", ...(files.length ? { files } : {}) }]);
     // Recorded now. A held repository stays registered though this throws: the caller unregisters it to remove it.

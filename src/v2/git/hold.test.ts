@@ -220,14 +220,17 @@ describe("a new registration's pointers, overlap and record (C15, C16, C17)", ()
   }, 60_000);
 
   it("records a hold found while registering with the baseline, so a log that throws can't leave it trusted (C17)", async () => {
-    const { base, repo, events, open } = setup(), hold = open();
+    const { base, repo, events, statePath, open } = setup(), hold = open();
     await hold.start();
     const snap = worktree(base, repo);
     plantChange(repo, "config");
     const push = events.push;
-    events.push = (...items: HoldEvent[]) => { if (items.some((event) => event.event === "trusted")) throw new Error("log failed"); return push.apply(events, items); };
+    let failed = 0;
+    events.push = (...items: HoldEvent[]) => { if (items.some((event) => event.event === "trusted")) { failed++; throw new Error("log failed"); } return push.apply(events, items); };
     await expect(hold.register(snap)).rejects.toBeInstanceOf(HarnessGitHeld); // the hold's error wins; the trusted row stays pending
     events.push = push;
+    expect(failed).toBe(1); // the registration's trusted row was logged, and its log threw (C47)
+    expect(JSON.parse(readFileSync(statePath, "utf8")).unlogged).toEqual([expect.objectContaining({ event: "trusted" })]);
     expect(events.filter((event) => event.event === "held").at(-1)).toMatchObject({ files: [".git/config"] }); // logged though the trusted line failed
     expect(await open().start()).toMatchObject({ held: true, files: [".git/config"] });
   }, 60_000);
@@ -1062,6 +1065,26 @@ describe("each attempt's gate, and the audit before git (C41-C45)", () => {
     expect(record(statePath)).toMatchObject({ held: { files: [".git/info/attributes"] } });
     expect(record(statePath).timeout).toBeUndefined(); // a refused retry isn't a timeout
   }, 60_000);
+  for (const change of ["config", "info", "include"] as const) {
+    it(`saves a new worktree's metadata with the shared ${change} hold its registration found, so a restart covers it once undone (C47, WSP-10)`, async () => {
+      const { base, repo, events, statePath, open } = setup();
+      const shared = join(repo.gitDir, "shared.inc");
+      if (change === "include") { writeFileSync(shared, "[sa]\n\tshared = 1\n"); plainGit(repo, repo.root, "config", "include.path", "shared.inc"); }
+      const hold = open();
+      await hold.start();
+      const snap = worktree(base, repo, "snap");
+      const undo = change === "include" ? (() => { rmSync(shared); return () => writeFileSync(shared, "[sa]\n\tshared = 1\n"); })() : plantChange(repo, change);
+      const from = events.length;
+      await expect(hold.register(snap)).rejects.toBeInstanceOf(HarnessGitHeld);
+      expect(record(statePath).repos).toHaveLength(2);
+      expect(events.slice(from).filter((event) => event.event === "trusted")).toHaveLength(1);
+      expect(await open().start()).toMatchObject({ held: true }); // the shared change still holds after a restart
+      undo();
+      const restarted = open();
+      expect(await restarted.start()).toEqual({ held: false });
+      expect((await restarted.run(snap, ["status"])).code).toBe(0); // covered, with its own metadata
+    }, 60_000);
+  }
   it("gives a guard's retry the submodule names its own gate found, not the first attempt's (C46, WSP-10)", async () => {
     const { repo, main, hooksDir, statePath } = setup(), clock = createFakeClock();
     const env = { ...process.env, GIT_CONFIG_GLOBAL: repo.globalConfig, GIT_CONFIG_NOSYSTEM: "1" };
