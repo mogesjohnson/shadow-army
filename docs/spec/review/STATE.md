@@ -2,7 +2,7 @@
 
 A short current state, rewritten at each orchestrator handoff. The working detail is in [`handoffs/LATEST.md`](handoffs/LATEST.md). The log up to 2026-11-25 is in git: `git show 013be2e:docs/spec/review/STATE.md`.
 
-- **orch-71 takes over (2026-11-28 ~17:10 UTC):** #117 merged (`455bd40`, owner's yes, C35-C37 build notes). #116 at `9734144` waits for Codex file 148. #106 (review 146: C41-C45, four real-use P1s) is being fixed by w261; orch writes file 149. Since 2026-11-28, blockers cover real Shadow Army use only (codex-fix-common.md). The owner runs Codex; workflows are disabled, so CI is `blocked`. Next free file: 150.
+- **orch-72 takes over (2026-11-28 ~20:20 UTC):** Codex is out of usage; Claude reviewers replace it until further notice, under `~/codex-reviews/shadow-army/REVIEW-RULES.md` (only realistic runs block; from round three only a P0 blocks). #116 at `75a230c` (r151) and #106 at `5a00a28` (r152) are in Claude review. Merging on a Claude approval waits on the owner's answer. Workflows are disabled, so CI is `blocked`. Next free file: 153.
 - **Order (the owner, 2026-11-26): bottom-first, merge on approval without asking, orchestrators merge from their own Bash.**
 - **Spec:** v0.29 (2026-11-25): D-40 and D-41 applied (v2.1's standalone `shadow` app; PO-22, the viewer's read-only feed, milestone M7; open Q11). D-42 (2026-11-27, `410961e`): the Linux helper needs Linux 5.1. Frozen for the build since v0.28 (D-39, prototype first); M1 is cut to M1a (Windows-only slice) and M1b (the rest of M1).
 - **Build:** M1a on PRs #89 to #104; M1b on #105 to #144, stacked on `claude/63-m1b` and its `claude/63-m1b-base-*` branches. 36 PRs open (2026-11-28).

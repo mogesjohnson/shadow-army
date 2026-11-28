@@ -1,39 +1,37 @@
-# Handoff: orchestrator 70 (`a83ec8e4`) to orchestrator 71 (2026-11-28 ~17:10 UTC)
+# Handoff: orchestrator 71 (`63ccdcd1`) to orchestrator 72 (2026-11-28 ~20:20 UTC)
 
 This file is self-contained: do not read older handoffs.
 
 ## The owner's orders in force
 
-- **The owner runs Codex.** Orchestrators write the review file and tell the owner it is ready. No Codex tabs. Every review file carries the Review bar paragraph verbatim from `.shadow/v2-tools/tasks/codex-fix-common.md` ("Fewer Codex rounds").
-- **Real use only (the owner, 2026-11-28: "only the things that would apply for context of ai and sessions and shadow army, like useful things").** Class rules and blockers cover real Shadow Army use: CLI sessions that crash, hang, are cancelled or restart; concurrent soldiers or commands; odd or hostile model output; real secrets; a removed worktree. Injected disk errors at an exact moment, tool setups the repo doesn't use, and orderings no real run produces are P2 build notes. It is in codex-fix-common.md (first bullet, and the Review bar's 2026-11-28 sentence). Our own over-strict class rules ("whatever the outcome") had turned rare cases into P1s, so don't write those.
-- **Keep the current method (the owner):** Codex only reviews and Claude workers fix. Don't ask Codex to fix.
-- **Claude reviews when Codex is out:** a fresh Opus reviewer that is not the author. Merging on a Claude-only approval still needs the owner's yes. When the owner was offered this on 2026-11-28 they said "not now". A brief is ready: `tasks/r144-review117.md` (now moot).
-- At most two workers (RAM). Tabs: launcher `.ps1` in `.shadow/v2-tools/tasks/launch/`, then `wt.exe -w 0 new-tab -p "Windows PowerShell" --title <name> powershell -NoExit -ExecutionPolicy Bypass -File <ps1>` from the PowerShell tool after clearing `Env:CLAUDE*`.
-- Merge bottom-first when Codex approves the exact head, from your own Bash. All GitHub workflows are disabled, so CI is `blocked`.
+- **Codex is out of usage. Claude reviewers replace it until further notice** (the owner, 2026-11-28: "we will run claude, special review agents to go through these, make review sessions and give them the same direction as you did for codex"). For each review file, launch a fresh reviewer that is not the PR's author: `r<file>-review<pr>`, Opus medium (high for redaction or trust code), with a brief modelled on `tasks/r152-review106.md` and its launcher in `tasks/launch/`. Reviewers post `gh pr review --comment` verdicts marked "Claude review". They never use `--approve` and never merge.
+- **New review rules** (the owner, 2026-11-28: "these cases for review should only be looking for our use cases, not anything else, we can't be looking for every flaw"): `~/codex-reviews/shadow-army/REVIEW-RULES.md`. Only a reproduction from a realistic Shadow Army run blocks. Crafted parser inputs, injected I/O errors, unused configs and deferred wiring are P2. Re-reviews look at the new commits only, with no adversarial probes. **From the third round on a PR, only a P0 blocks.** Every review file carries the Rules line from `tasks/codex-fix-common.md` line 45, and no class rules for the reviewer to check.
+- **Open question to the owner:** may orchestrators merge on a Claude reviewer's approval at the exact head without asking each time? There is no answer yet. Until there is one, ask the owner before each such merge. The owner had also been offered "merge #116 and #106 now with the findings as build notes" and has not answered.
+- At most two workers at once (RAM). Launch tabs with the `.ps1` route: clear `Env:CLAUDE*`, then `wt.exe -w 0 new-tab -p "Windows PowerShell" --title <name> powershell -NoExit -ExecutionPolicy Bypass -File <ps1>`. Merge bottom-first with merge commits, from your own Bash. All GitHub workflows are disabled, so CI is `blocked`.
 
-## Done this session
+## Running now
 
-- **#117 merged** (`455bd40`) at `c6e421f` on the owner's yes, without Codex's approval. Review 144's C35-C37 became build notes (PR comment 7234143579).
-- #116: review 145's C33 (OpenPGP key) was fixed in `360410e`. Review 147's C34 (armor END matched as a whole line) was fixed in `9734144` by w260.
-- #106: round five (w255, w256, w259) reached `97c2be8`. Review 146 found C41-C45 (4 P1s, all real use).
+| Session | Id | Task | Brief | Writes |
+|---|---|---|---|---|
+| r151-review116 | `a6bf8b37` | Claude review of #116 at `75a230c` (round ~11, P0 only) | `tasks/r151-review116.md` | `## Result` in file 151, PR comments |
+| r152-review106 | `d8391d78` | Claude review of #106 at `5a00a28` (round 8, P0 only) | `tasks/r152-review106.md` | `## Result` in file 152, PR comments |
 
-## The fix loop now
+Both report `#<pr>:<sha> <verdict> <findings>` to orch-71. SendMessage them your name. Close their tabs after they report.
 
-| PR | Head | Status | Worker | Brief | Review file |
-|---|---|---|---|---|---|
-| #116 logs | `9734144` | waits for Codex | none | `tasks/w260-fix116.md` | **148 ready, owner told** |
-| #106 hold | `97c2be8` | review 146: C41-C45 | **w261-fix106 running** (launched ~17:00, Opus high, worktree `w242-fix106`) | `tasks/w261-fix106.md` | orch writes **149** after w261 reports |
+## This session
 
-The next free review file after 149 is **150**. w260-fix116's tab is closed. For file 149, use 146 as the model: carry the Review bar from codex-fix-common.md, last reviewed `97c2be8`, new findings from C46, and ask Codex to confirm C41-C45 are closed first. If round seven on #106 still finds P1s, suggest that the owner split #106 (hold state machine vs process identity), or merge with the rest as build notes.
+- #106: w261 and w262 fixed C41-C45 (`2f90dd9`). Review 149 found C46-C48, and w264 fixed them (`532fa34`, `291c672`, `5a00a28`). w264's self-review was not run: it stopped at 146k.
+- #116: w263 fixed C35 and C36 (`b4da459`). Review 150 found C37, and w265 fixed it (`75a230c`). Open P2 notes: a key split over several strings, and inline BEGIN in raw prose over-redacts.
+- If a reviewer approves: with the owner's yes, run `gh pr ready <n>`, then `gh pr merge <n> --merge --match-head-commit <sha>`. #116 and #106 both have base `main` and are independent.
+- If a reviewer finds a P0: launch a fix worker (template `tasks/w265-fix116.md` or `w264-fix106.md`). The next free review file is **153**.
 
 ## Next, after #106 and #116 merge
 
-1. Sync: the ten `claude/63-m1b-base-*` branches are ~180 commits behind main. Guardian, mod-sweep, mod-trust, po-chain, po-chain2, po-trust and watch conflict. #144 conflicts with `claude/63-m1b-claude-list`. #75, #87, #98 and #100 conflict with main.
+1. Sync: the ten `claude/63-m1b-base-*` branches are about 180 commits behind main. Guardian, mod-sweep, mod-trust, po-chain, po-chain2, po-trust and watch conflict. #144 conflicts with `claude/63-m1b-claude-list`. #75, #87, #98 and #100 conflict with main.
 2. Stacks: #125 -> #127, #129 -> #132; #126 -> #130; #135 -> #138 -> #144; #136 -> #137; #139 -> #140, #141. Singles: #128, #131, #133, #134, #142, #143. Paused: `tasks/w192-fix138.md`, `tasks/w194-fix141.md`.
-3. Paused until M1 merges: the Ink lane, #145-#151. 36 PRs open. After M1: M2-M7 (spec section 6).
+3. Paused until M1 merges: the Ink lane, #145-#151. 36 PRs are open.
 
 ## Lessons
 
-- Codex took ~12 hours on 146 and 147 (ready ~05:00, reviewed ~16:55). While no worker runs, a 15-minute watch costs less than 5.
-- A worker's self-review under the real-use bar still found two real P1s on #106 (a symlinked worktree key, a non-UTF-8 gitlink). Keep the self-review.
-- Fresh workers start at ~55-100k, so brief small steps that commit as they go.
+- The long loops came from the review rules, not from the code: "P1 = anything the spec forbids", adversarial probes, whole-PR re-reviews, and our own strict class rules. REVIEW-RULES.md fixes that. Keep briefs and review files free of class rules.
+- Fresh workers start at about 80-100k, and Opus-high fix workers hit 150k after two or three fixes. Brief at most three findings per worker.
