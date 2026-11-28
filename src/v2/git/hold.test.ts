@@ -967,3 +967,27 @@ describe("a removal through a linked path, and a gitlink that isn't text (self-r
     expect(check.held).toBe(true);
   }, 60_000);
 });
+
+describe("each attempt's gate, and the audit before git (C41-C45)", () => {
+  const record = (statePath: string) => JSON.parse(readFileSync(statePath, "utf8"));
+  const worktree = (base: string, repo: HostileRepo, name = "snap"): GitRepo => {
+    const tree = join(base, name);
+    plainGit(repo, repo.root, "-c", "core.hooksPath=/nowhere", "worktree", "add", "-q", "--detach", tree);
+    return { gitDir: join(repo.gitDir, "worktrees", name), workTree: tree, commonDir: repo.gitDir };
+  };
+
+  it("logs a release the before-check found before git starts (C43, PO-5)", async () => {
+    const { repo, main, events, open } = setup();
+    let logged: string[] | undefined;
+    const hold = open((_, runner) => ({ run: async (args, kind, started) => {
+      if (args[0] === "log") logged = holds(events);
+      return runner.run(args, kind, started);
+    } }));
+    await hold.start();
+    const undo = plantChange(repo, "info");
+    expect(await hold.check()).toMatchObject({ held: true });
+    undo();
+    expect((await hold.run(main, ["log", "-1"])).code).toBe(0);
+    expect(logged).toEqual(["trusted", "held", "released"]);
+  }, 60_000);
+});

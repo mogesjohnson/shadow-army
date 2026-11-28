@@ -603,6 +603,8 @@ export class HarnessHold {
     // The whole tuple found again, and every gate again, just before git starts (C28, C40).
     const covered = find();
     this.gate(covered, true);
+    // The before-check's rows, a release among them, logged before git resumes (PO-5, C43). A log that throws stops it.
+    this.drain();
     // A guard command sees into every submodule: no `ignore`, in a config or a `.gitmodules`, at any depth (WSP-10).
     const config: [string, string][] = kind !== "guard" ? []
       : [["diff.ignoreSubmodules", "none"], ...this.names.map((name): [string, string] => [`submodule.${name}.ignore`, "none"])];
