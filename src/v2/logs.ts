@@ -62,20 +62,39 @@ function blockEnd(text: string, from: number, label: string): number {
   return match ? match.index + match[0].length : text.length;
 }
 
+/** The index of the double quote that closes the JSON string whose body starts at `from` (its own escapes), or -1 before a line end. */
+function jsonStringEnd(text: string, from: number): number {
+  for (let at = from; at < text.length; at++) {
+    const char = text[at];
+    if (char === "\r" || char === "\n") return -1;
+    if (char === "\\") at++;
+    else if (char === '"') return at;
+  }
+  return -1;
+}
+
 /**
  * Where the string opened before `from` by `quote` (with `slashes` backslashes before it) ends: its body's end and the text
  * after its closing quote. A string does not run past a line end, so null there: that quote was not a string's.
+ * An apostrophe pairs only outside JSON strings (C37): a double-quoted string that closes on the line is passed whole, so an
+ * apostrophe inside it (an armor comment's "it's") never closes a string that a prose apostrophe opened.
  */
 function stringEnd(text: string, from: number, quote: string, slashes: number): { body: number; after: number } | null {
   for (let at = from; at < text.length; at++) {
     const char = text[at];
     if (char === "\r" || char === "\n") return null;
+    if (char === '"' && quote === "'" && slashes === 0) {
+      const closed = jsonStringEnd(text, at + 1);
+      if (closed !== -1) at = closed;
+      continue;
+    }
     if (char !== quote) continue;
     let run = 0;
     while (at - run - 1 >= from && text[at - run - 1] === "\\") run++;
     if (slashes === 0 ? run % 2 === 0 : run === slashes) return { body: at - slashes, after: at + 1 };
   }
-  return { body: text.length, after: text.length };
+  // Text cut inside a double-quoted string runs to its end; a lone apostrophe is prose, not the start of a cut string.
+  return quote === "'" && slashes === 0 ? null : { body: text.length, after: text.length };
 }
 
 /** A string body's decoded text, and where each decoded character starts in the body (one more entry: its end). */

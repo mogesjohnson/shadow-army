@@ -289,6 +289,30 @@ describe("every kind redact() matches (M1-AC2, SEC-4)", () => {
     expect(JSON.parse(redact(mention) as string).next).toBe("kept");
   });
 
+  it("a JSON string in mixed text is read by JSON syntax; a prose apostrophe never opens or closes a string (C37, WSP-8)", async () => {
+    const label = "PGP PRIVATE KEY BLOCK";
+    const armor = `-----BEGIN ${label}-----\nComment: it's the owner's key\n\nlQOYBFsecretbody\n=abcd\n-----END ${label}-----`;
+    const json = JSON.stringify({ output: armor, next: "kept" });
+    const redacted = JSON.stringify({ output: REDACTED, next: "kept" });
+    const prose = [`Here's the result: ${json}`, `I read 'the file': ${json}`, `It's ${json} and that's all`, `don't: ${json}\nisn't`];
+    for (const text of prose) expect(redact(text), text).toBe(text.replace(json, redacted));
+    // JSON inside JSON, after prose
+    const twice = JSON.stringify({ output: json, more: "kept" });
+    expect(JSON.parse(JSON.parse(redact(`Here's it: ${twice}`).toString().slice("Here's it: ".length)).output)).toEqual({ output: REDACTED, next: "kept" });
+    // a single-quoted string that holds JSON is still a string, and so is one whose own quote text holds a double quote
+    expect(redact(`'${json}'`)).toBe(`'${redacted}'`);
+    expect(redact(`{'k': '-----BEGIN ${label}-----\\nlQOYBFsecretbody\\n-----END ${label}-----', 'n': 1}`)).toBe(`{'k': '${REDACTED}', 'n': 1}`);
+    // the log writer
+    const dir = await directory();
+    const logs = new SessionLogs(dir, []);
+    for (const output of prose) await logs.write("soldier-1", { type: "tool_result", output });
+    const file = await readFile(join(dir, "soldier-1.jsonl"), "utf8");
+    expect(file).not.toMatch(/lQOYBF|=abcd/);
+    for (const [index, line] of file.trim().split("\n").entries()) {
+      expect(JSON.parse(line).output, `line ${index}`).toBe(prose[index]!.replace(json, redacted));
+    }
+  });
+
   it("a key that starts sk-, sk-ant-, ghp_, gho_, ghu_, ghs_ or ghr_", () => {
     for (const prefix of ["sk-", "sk-ant-", "ghp_", "gho_", "ghu_", "ghs_", "ghr_"]) {
       expect(redact(`use ${prefix}abcDEF123_-xyz9 now`), prefix).toBe(`use ${REDACTED} now`);
