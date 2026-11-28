@@ -7,8 +7,12 @@ import { sanitize } from "../../../src/v2/sanitize.js";
 interface Runtime {
   session: string;
   cwd: string;
+  /** The canonical repository root the relay reports; the post office keeps `.shadow` there (M1-AC25). */
+  root?: string;
   credential: string;
   closing: boolean;
+  /** The `session.end` reason the army was released with, kept for a relay that reports ready afterwards. */
+  releaseReason?: string;
   ready: Promise<void>;
   accept: () => void;
   reject: (error: Error) => void;
@@ -82,6 +86,8 @@ const PROXY_VARIABLES = ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy
 const NO_PROXY_VARIABLES = ["NO_PROXY", "no_proxy"];
 /** The preflight passed in this process; HOST-2 checks before the first start only. */
 let checked = false;
+/** Counts army-ending `session.end` events; a start begun before one is abandoned rather than published. */
+let ends = 0;
 
 function safeText(value: unknown, credential = ""): string {
   let text = String(value);
@@ -129,6 +135,7 @@ async function release($: EngineInterface, runtime: Runtime, reason?: string): P
   // Stop renewals before a network wait: session.end shares the native 1.5s
   // deadline, and /clear keeps the Claude process/module alive afterwards.
   runtime.closing = true;
+  runtime.releaseReason ??= reason;
   cancelTimers(runtime);
   runtime.reject(new Error("Claude session ended before the post office was ready"));
   retiring.add(runtime);
@@ -150,7 +157,7 @@ function fail($: EngineInterface, runtime: Runtime, error: unknown, keepRelay = 
   retiring.add(runtime);
   const why = unseen(runtime);
   if (why) unconfirmedEnd = heldBack(runtime, why);
-  if (!wasClosing) $.ui.log(sanitize(prefixed(message)));
+  if (!wasClosing) uiLog($, prefixed(message), runtime.credential);
   // The native stream owns only the relay. Returning it cannot skip the
   // detached post office's independent expiry/containment/finalization path.
   // `finished` waits for this, so a new start waits until the relay's end is confirmed.
@@ -211,22 +218,39 @@ function event($: EngineInterface, runtime: Runtime, line: string): void {
     if (runtime.url) throw new Error("post office sent ready more than once");
     const url = value.data?.url ?? value.url;
     if (typeof url !== "string" || !/^http:\/\/(?:127\.0\.0\.1|\[::1\]):\d+$/.test(url)) throw new Error("invalid post office loopback endpoint");
+    const root = value.data?.root;
+    if (typeof root !== "string" || !root) throw new Error("post office sent no repository root");
     runtime.url = url;
+    runtime.root = root;
     runtime.deadline?.cancel();
     runtime.deadline = undefined;
     if (runtime.closing) {
       // An end event may beat relay startup. Release a late ready helper too.
-      void post($, runtime, { action: "release", session: runtime.session }).catch(() => {});
+      void post($, runtime, { action: "release", session: runtime.session, ...(runtime.releaseReason ? { reason: runtime.releaseReason } : {}) }).catch(() => {});
       return;
     }
     runtime.heartbeat = $.clock.every(RENEW_EVERY_MS, () => renew($, runtime));
     runtime.accept();
     return;
   }
+  // PO-5: a gap in a log gets one line in Claude's transcript, also while the office closes. The post office sends one event a gap.
+  if (value.type === "log_failed") {
+    // C18: a refused opening write is marked `refused`; the /send refusal already shows it, so a second line would double it.
+    if (value.data?.refused === true) return;
+    // Only what would break the line becomes a space: \s would also swallow Cc and Cf characters that SEC-6 shows.
+    const reason = String(value.data?.reason ?? "unknown error").replace(/[\n\t\u2028\u2029]+/g, " ");
+    $.ui.log(safeText(show(`Shadow Army: logs not written · ${reason}`), runtime.credential));
+    return;
+  }
   // M1 observes the event stream without adding another model turn/context.
   // The richer pane and transcript cards belong to the later mod milestones.
+  // A CLI backing off before an API retry shows as a retry, not as an error: its own plain line.
+  if (!runtime.closing && value.type === "notice" && typeof value.data?.message === "string") {
+    $.ui.log(safeText(`Shadow Army: ${value.data.message}`, runtime.credential));
+    return;
+  }
   if (!runtime.closing && ["error", "channel_down", "containment_uncertain"].includes(value.type)) {
-    $.ui.log(sanitize(safeText(`Shadow Army${value.soldier ? ` · ${value.soldier}` : ""}: ${JSON.stringify(value.data)}`, runtime.credential)));
+    uiLog($, `Shadow Army${value.soldier ? ` · ${value.soldier}` : ""}: ${JSON.stringify(value.data)}`, runtime.credential);
   }
 }
 
@@ -621,8 +645,11 @@ async function stalled($: EngineInterface, runtime: Runtime): Promise<void> {
 }
 
 async function ensure($: EngineInterface): Promise<Runtime> {
+  const begun = ends;
+  const ended = () => { if (ends !== begun) throw new Error("The army ended before the command could run"); };
   const session = await $.session.id();
   const cwd = await $.session.cwd();
+  ended();
   // The army keeps the id it started with after /clear, /resume or /branch (HOST-2), so only another folder replaces it.
   if (active && active.cwd !== cwd) await release($, active);
   let runtime = active;
@@ -631,6 +658,7 @@ async function ensure($: EngineInterface): Promise<Runtime> {
     // old relay/helper to finish guard finalization and release the folder marker.
     await Promise.all([...retiring].map((old) => old.barrier));
     if (unconfirmedEnd) throw new Error(unconfirmedEnd);
+    ended();
     // Another concurrent foreground call may have opened the army while we waited.
     if (active && !active.closing && active.cwd === cwd) {
       const shared = active;
@@ -679,7 +707,7 @@ async function ensure($: EngineInterface): Promise<Runtime> {
 
 interface Soldier { key: string; name: string; roles: string[]; supported: boolean }
 /** The turn result the post office returns. The claim audit and the apply (B3, B4) put their outcome in `write`. */
-type Delivery = Pick<TurnResult, "status" | "summary" | "error" | "write" | "refusal">;
+type Delivery = Pick<TurnResult, "status" | "summary" | "error" | "write" | "refusal" | "logFailure">;
 
 /** SEC-6: every drawn text goes through M1b-9's placeholder function. */
 const prefixed = (message: string): string => message.startsWith("Shadow Army") ? message : `Shadow Army: ${message}`;
@@ -687,43 +715,72 @@ function show(text: unknown): string {
   return sanitize(String(text));
 }
 
-function parseSend(args: string): { name?: string; claims: string[]; brief: string } {
+/** SEC-6: every line this mod puts in the UI log is redacted and shown with placeholders, including relay diagnostics. */
+function uiLog($: EngineInterface, text: string, credential = ""): void {
+  $.ui.log(safeText(show(text), credential));
+}
+
+/**
+ * `/send <soldier> --claim <path-or-glob> ... <brief>`. A claim with a space sits in double or single quotes
+ * (`--claim "docs/Project Notes.md"`); the closing quote must be followed by a space or the end. The brief is
+ * everything after the last claim, untouched. A missing or unclosed claim comes back as `error`, before any session opens.
+ */
+function parseSend(args: string): { name?: string; claims: string[]; brief: string; error?: string } {
   let rest = args.trim();
-  const word = () => { const match = /^(\S+)\s*/.exec(rest); rest = rest.slice(match?.[0].length ?? 0); return match?.[1]; };
-  const name = word();
+  const name = /^\S+/.exec(rest)?.[0];
+  rest = rest.slice(name?.length ?? 0).trimStart();
   const claims: string[] = [];
-  while (rest.startsWith("--claim ")) { word(); const path = word(); if (path) claims.push(path); }
+  for (let flag; (flag = /^--claim(?=\s|$)\s*/.exec(rest));) {
+    rest = rest.slice(flag[0].length);
+    const quoted = /^["']/.test(rest);
+    const match = quoted ? /^(["'])(.*?)\1(?=\s|$)\s*/.exec(rest) : /^()(\S+)\s*/.exec(rest);
+    if (quoted && !match) return { name, claims, brief: rest, error: "a quoted --claim is not closed, or its closing quote is not followed by a space." };
+    const claim = match?.[2]?.trim();
+    if (!match || !claim || claim === "--claim") return { name, claims, brief: rest, error: "--claim needs a path or glob; put one with a space in quotes." };
+    rest = rest.slice(match[0].length);
+    claims.push(claim);
+  }
   return { name, claims, brief: rest };
 }
 
 /** HOST-11's summary card: the soldier, at most five lines of summary, the session log, and what was applied or why not. */
 export function card(soldier: Soldier, delivery: Delivery, log: string, credential: string): string {
-  const summary = (delivery.summary ?? "").split("\n").slice(0, 5).join("\n") || delivery.error?.message || "no summary";
+  // At most five lines of anything the soldier or the office wrote (CRLF and lone CR count as line breaks).
+  const five = (value: string | undefined) => value?.split(/\r\n|\r|\n/).slice(0, 5).join("\n");
+  const text = five(delivery.summary) ?? "";
+  const summary = text || "no summary";
   // M1-AC25: when the turn did not complete or the claim audit left no `write`, the error says why (a thrown audit leaves no other trace).
-  const why = delivery.status !== "completed" || !delivery.write ? delivery.error?.message : undefined;
-  const error = why && why !== summary ? `\nError: ${why}` : "";
+  const why = delivery.status !== "completed" || !delivery.write ? five(delivery.error?.message) : undefined;
+  // With a write outcome the "Not applied" line gives the audit's reason, not the native error, so show the error then too.
+  const error = why && (text || delivery.write) ? `\nError: ${why}` : "";
   const apply = delivery.write?.apply;
+  // M1-AC27: a failed turn's error (a guard or audit failure names the path) is the reason even after partial text.
+  // #94 C9: a failed rollback may leave the edits in the owner's folder, so the card warns and lists every path #101 names.
   const files = apply?.applied && apply.files.length ? `Applied: ${apply.files.map((file) => file.path).join(", ")}`
+    : apply && !apply.applied && apply.left ? `Warning: your folder was NOT put back (${apply.reason}). These files may still carry the soldier's edits: ${apply.left.join(", ")}`
     : `Not applied: ${(apply && !apply.applied ? [apply.reason, ...apply.clashes].filter(Boolean).join(": ") : delivery.write?.reason) || why || "no change was applied"}`;
   const outside = delivery.write?.reverted ? delivery.write.outOfScope : [];
   const reverted = outside.length ? `
 Reverted, outside its claims: ${outside.join(", ")}` : "";
-  return safeText(show(`Shadow Army · ${soldier.name} · ${delivery.status}${delivery.refusal ? " (refused)" : ""}\n${summary}${error}\nLog: ${log}\n${files}${reverted}`), credential);
+  // #92 C6: the office failed after the apply (its log, an observer), so the session log may be incomplete.
+  const warning = delivery.logFailure ? `\nWarning: ${five(delivery.logFailure)}` : "";
+  return safeText(show(`Shadow Army · ${soldier.name} · ${delivery.status}${delivery.refusal ? " (refused)" : ""}\n${summary}${error}\nLog: ${log}\n${files}${warning}${reverted}`), credential);
 }
 
-/** The post office writes its logs under the repository root, which can sit above Claude's cwd: the nearest folder up that holds `.git`. */
+/** The preflight runs before any relay reports its root, so it finds the repository root itself: the nearest folder up that holds `.git`. */
 async function repoRoot($: EngineInterface, cwd: string): Promise<string> {
-  let dir = cwd.replace(/[\\/]+$/, "");
+  let dir = cwd.replace(/[\/]+$/, "");
   for (;;) {
     if (await $.fs.exists(`${dir}/.git`)) return dir;
-    const up = dir.replace(/[\\/][^\\/]*$/, "");
+    const up = dir.replace(/[\/][^\/]*$/, "");
     if (!up || up === dir) return cwd;
     dir = up;
   }
 }
 
 async function send($: EngineInterface, args: string): Promise<string> {
-  const { name, claims, brief } = parseSend(args);
+  const { name, claims, brief, error } = parseSend(args);
+  if (name && error) return `Nothing sent: ${error}`;
   if (!name || !brief) return "Usage: /send <soldier> --claim <path-or-glob> <brief>";
   if (!claims.length) return "Nothing sent: /send needs at least one --claim <path-or-glob>, so the soldier's changes can be audited.";
   const runtime = await ensure($);
@@ -736,8 +793,7 @@ async function send($: EngineInterface, args: string): Promise<string> {
   // Stand-in (S-6, B1): WSP-11 lets only `sa live` open a session in M1, so `/send` still opens one here until M1b-28/29 settle it.
   const opened = await post($, runtime, { action: "open", soldier: soldier.key, claims }) as { session?: string };
   const delivery = await post($, runtime, { action: "send", soldier: soldier.key, text: brief, claims }) as Delivery;
-  const root = await repoRoot($, runtime.cwd);
-  return card(soldier, delivery, `${root}/.shadow/v2/logs/${opened.session ?? soldier.key}.jsonl`, runtime.credential);
+  return card(soldier, delivery, `${runtime.root}/.shadow/v2/logs/${opened.session ?? soldier.key}.jsonl`, runtime.credential);
 }
 
 export const register: Register = (on) => {
@@ -756,6 +812,7 @@ export const register: Register = (on) => {
   on("session.end", async ($, e, next) => {
     const runtime = active;
     // /clear and /resume keep the army and its renewals; any other end stops renewing first, then releases with the reason (HOST-2).
+    if (!inert && !KEEPS_ARMY.has(String(e.reason))) ends++;
     if (runtime && !inert && !KEEPS_ARMY.has(String(e.reason))) {
       try { await release($, runtime, typeof e.reason === "string" ? e.reason : undefined); }
       catch { /* Cancelled renewals let the independent lease expire if release cannot arrive. */ }
