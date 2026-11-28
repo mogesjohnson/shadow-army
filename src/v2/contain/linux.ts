@@ -230,6 +230,7 @@ export async function spawnManagedProcess(options: ManagedProcessOptions, helper
   let closing: Promise<void> | undefined;
   return {
     pid: cliPid, guardianPid: guardian.pid!, stdin: guardian.stdin, stdout: guardian.stdout, stderr: guardian.stderr, exited: exit.promise,
+    droppedPath: [], // Same meaning as the Windows driver's; this driver does not filter PATH, so it drops none.
     list: () => listTree(guardian.pid!, proc, guardianStart),
     close({ grace = true } = {}) {
       if (!grace || cliExited) requestKill(); // Also hurries a graceful close that is already waiting.
