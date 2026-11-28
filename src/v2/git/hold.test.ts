@@ -1062,6 +1062,36 @@ describe("each attempt's gate, and the audit before git (C41-C45)", () => {
     expect(record(statePath)).toMatchObject({ held: { files: [".git/info/attributes"] } });
     expect(record(statePath).timeout).toBeUndefined(); // a refused retry isn't a timeout
   }, 60_000);
+  it("gives a guard's retry the submodule names its own gate found, not the first attempt's (C46, WSP-10)", async () => {
+    const { repo, main, hooksDir, statePath } = setup(), clock = createFakeClock();
+    const env = { ...process.env, GIT_CONFIG_GLOBAL: repo.globalConfig, GIT_CONFIG_NOSYSTEM: "1" };
+    writeFileSync(join(repo.root, ".gitmodules"), '[submodule "first"]\n\tpath = sub\n');
+    const exits: ((code: number) => void)[] = [], overrides: string[][] = [];
+    const spawn = async (options: { env?: NodeJS.ProcessEnv }) => {
+      const seen = options.env ?? {};
+      overrides.push(Object.keys(seen).filter((key) => /^GIT_CONFIG_KEY_\d+$/.test(key)).map((key) => seen[key]!).filter((key) => key.startsWith("submodule.")));
+      // Codex's probe: an ordinary alias edit in `.gitmodules` while the first attempt runs.
+      if (overrides.length === 1) writeFileSync(join(repo.root, ".gitmodules"), '[submodule "alias"]\n\tpath = sub\n');
+      const out = new PassThrough(), err = new PassThrough();
+      const exited = new Promise<{ code: number; signal: null }>((done) => exits.push((code) => { out.end(); err.end(); done({ code, signal: null }); }));
+      return { pid: 1, stdin: new PassThrough(), stdout: out, stderr: err, exited, close: async () => { out.end(); err.end(); }, droppedPath: [] };
+    };
+    const hold = new HarnessHold({ repo: main, statePath, gitFor: (where, config = []) => {
+      const runner = new HarnessGit({ repo: where, hooksDir, env: withConfig(env, config) });
+      const faked = new HarnessGit({ repo: where, hooksDir, clock, spawn, git: { file: "git" }, env: withConfig(env, config) });
+      return { run: (args, kind, started, again) => (args[0] === "status" && kind === "guard" ? faked : runner).run(args, kind, started, again) };
+    } });
+    const until = async (ok: () => boolean) => { for (let i = 0; i < 600 && !ok(); i++) await new Promise((r) => setTimeout(r, 20)); expect(ok()).toBe(true); };
+    await hold.start();
+    const run = hold.run(main, ["status"], "guard");
+    await until(() => overrides.length === 1);
+    for (let left = LIMIT_MS.guard; left > 0; left -= 1_000) clock.advance(1_000);
+    await until(() => overrides.length === 2);
+    exits[1]!(0);
+    expect((await run).code).toBe(0);
+    expect(overrides[0]).toEqual(["submodule.first.ignore"]);
+    expect(overrides[1]).toContain("submodule.alias.ignore");
+  }, 60_000);
   it("holds a registration when a shared config include another tuple trusted was removed, and keeps a worktree's own conditional include (C42)", async () => {
     const { base, repo, main, statePath, open } = setup();
     writeFileSync(join(repo.gitDir, "shared.inc"), "[sa]\n\tshared = 1\n");

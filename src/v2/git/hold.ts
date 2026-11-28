@@ -1,7 +1,9 @@
 import { createHash } from "node:crypto";
 import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, writeFileSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
-import { HarnessGitHeld, type GitResult, type HarnessKind } from "./harness.js";
+import { HarnessGitHeld, withConfig, type GitResult, type HarnessKind, type Retry } from "./harness.js";
+
+export { withConfig };
 import { Serial } from "./serial.js";
 
 /**
@@ -21,7 +23,7 @@ export interface GitRepo { gitDir: string; workTree: string; commonDir: string }
  * `started`, when given, is called once git may run (its sweep entry recorded): the hold keeps its queue until then.
  * `again`, when given, is awaited before a retry: the hold gates it as the first attempt, and gives its `started` (C41).
  */
-export interface GitRunner { run(args: string[], kind?: HarnessKind, started?: () => void, again?: () => Promise<() => void>): Promise<GitResult> }
+export interface GitRunner { run(args: string[], kind?: HarnessKind, started?: () => void, again?: () => Promise<Retry>): Promise<GitResult> }
 
 /** One audit row per transition (C37): a state trusted, a hold raised or released, an inspection started or finished. */
 export interface HoldEvent { event: "trusted" | "held" | "released" | "inspecting" | "inspected"; files?: string[]; hashes?: TrustedState; reason?: string }
@@ -97,14 +99,6 @@ export class Uninspectable extends Error {
   constructor(readonly path: string, why: string, readonly fatal = false) { super(`${path} can't be inspected: ${why}`); }
 }
 
-/** `env` with `pairs` added as command-line config (GIT_CONFIG_COUNT), after any it already has. A key may hold `=`. */
-export function withConfig(env: NodeJS.ProcessEnv, pairs: [string, string][]): NodeJS.ProcessEnv {
-  if (!pairs.length) return env;
-  const out = { ...env }, start = Number(env.GIT_CONFIG_COUNT) || 0;
-  pairs.forEach(([key, value], i) => { out[`GIT_CONFIG_KEY_${start + i}`] = key; out[`GIT_CONFIG_VALUE_${start + i}`] = value; });
-  out.GIT_CONFIG_COUNT = String(start + pairs.length);
-  return out;
-}
 
 /** A regular file's bytes, opened without blocking and checked once open, so a FIFO or a swapped file can't stall it. */
 function readRegular(path: string, maxBytes: number): Buffer {
@@ -617,21 +611,24 @@ export class HarnessHold {
   private async launch(repo: GitRepo, args: string[], kind: HarnessKind): Promise<{ settled: Promise<GitResult> }> {
     const covered = await this.ready(repo);
     // A guard command sees into every submodule: no `ignore`, in a config or a `.gitmodules`, at any depth (WSP-10).
-    const config: [string, string][] = kind !== "guard" ? []
+    // The names are the last scan's, so each attempt's are those its own gate found (C46).
+    const overrides = (): [string, string][] => kind !== "guard" ? []
       : [["diff.ignoreSubmodules", "none"], ...this.names.map((name): [string, string] => [`submodule.${name}.ignore`, "none"])];
+    const config = overrides();
     this.write(() => { this.active++; });
     let started!: () => void, refused: unknown, settled!: Promise<GitResult>;
     const begun = new Promise<void>((done) => { started = done; });
     const ended = () => settled.then(() => {}, () => {});
     // A retry after a timeout, gated as the first attempt: in the queue, every check again, and the queue kept
-    // until it may run (C41). The attempt before gives the queue up first, if it never got as far as running.
+    // until it may run (C41), with the overrides for the names that gate found (C46). The attempt before gives the
+    // queue up first, if it never got as far as running.
     const again = () => {
       started();
-      return new Promise<() => void>((give, refuse) => void this.queue.run(async () => {
+      return new Promise<Retry>((give, refuse) => void this.queue.run(async () => {
         try { await this.ready(repo); } catch (error) { refused = error; try { await this.drain(); } catch { /* the gate's error wins */ } refuse(error); return; }
         let go!: () => void;
         const going = new Promise<void>((done) => { go = done; });
-        give(go);
+        give({ started: go, config: overrides() });
         await Promise.race([going, ended()]);
       }));
     };

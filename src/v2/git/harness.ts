@@ -69,6 +69,18 @@ export interface HarnessGitOptions {
 
 export interface SweepEntry { pid: number; startedAt: string }
 
+/** A retry's gate opened: its own `started`, and the command-line config its own inspection gives (C41, C46). */
+export interface Retry { started: () => void; config: [string, string][] }
+
+/** `env` with `pairs` added as command-line config (GIT_CONFIG_COUNT), after any it already has. A key may hold `=`. */
+export function withConfig(env: NodeJS.ProcessEnv, pairs: [string, string][]): NodeJS.ProcessEnv {
+  if (!pairs.length) return env;
+  const out = { ...env }, start = Number(env.GIT_CONFIG_COUNT) || 0;
+  pairs.forEach(([key, value], i) => { out[`GIT_CONFIG_KEY_${start + i}`] = key; out[`GIT_CONFIG_VALUE_${start + i}`] = value; });
+  out.GIT_CONFIG_COUNT = String(start + pairs.length);
+  return out;
+}
+
 const run = promisify(execFile);
 
 /**
@@ -245,26 +257,28 @@ export class HarnessGit {
   /**
    * A guard or audit command ("guard") is tried once more after a timeout; a second timeout holds harness git.
    * `started` is called once git may run (its sweep entry recorded), or not at all: the hold's queue waits for it.
-   * Before a retry, `again` is awaited: it gates that attempt as the first one was, and gives its own `started`;
-   * a throw refuses the retry and is the error thrown (C41).
+   * Before a retry, `again` is awaited: it gates that attempt as the first one was, and gives its own `started` and
+   * config, added after the environment's (C46): a key the first attempt set and the retry's gate didn't find stays
+   * set; a throw refuses the retry and is the error thrown (C41).
    */
-  async run(args: string[], kind: HarnessKind = "other", started?: () => void, again?: () => Promise<() => void>): Promise<GitResult> {
+  async run(args: string[], kind: HarnessKind = "other", started?: () => void, again?: () => Promise<Retry>): Promise<GitResult> {
     if (this.held) throw new HarnessGitHeld(this.held);
+    let config: [string, string][] = [];
     for (let attempt = 1; ; attempt++) {
-      if (attempt > 1 && again) started = await again();
-      const result = await this.attempt(args, kind, this.options.repo.workTree, started);
+      if (attempt > 1 && again) ({ started, config } = await again());
+      const result = await this.attempt(args, kind, this.options.repo.workTree, started, config);
       if (result !== "timeout") return result;
       if (kind !== "guard") throw new HarnessGitTimeout(kind, LIMIT_MS[kind]);
       if (attempt === 2) { this.held = `git took longer than ${LIMIT_MS[kind] / 60_000} min, twice`; throw new HarnessGitHeld(this.held); }
     }
   }
 
-  private async attempt(args: string[], kind: HarnessKind, cwd: string, started?: () => void): Promise<GitResult | "timeout"> {
+  private async attempt(args: string[], kind: HarnessKind, cwd: string, started?: () => void, config: [string, string][] = []): Promise<GitResult | "timeout"> {
     const { repo, hooksDir, hookNames } = this.options;
     const clock = this.options.clock ?? realClock;
     const built = buildGitArgs(args, { hooksDir, hookNames, kind });
     const env: NodeJS.ProcessEnv = {};
-    for (const [key, value] of Object.entries(this.options.env ?? process.env)) if (!/^(path|git_external_diff|git_pager)$/i.test(key)) env[key] = value;
+    for (const [key, value] of Object.entries(withConfig(this.options.env ?? process.env, config))) if (!/^(path|git_external_diff|git_pager)$/i.test(key)) env[key] = value;
     Object.assign(env, built.env, { PATH: this.path, GIT_TERMINAL_PROMPT: "0", GIT_DIR: repo.gitDir, GIT_WORK_TREE: repo.workTree, GIT_COMMON_DIR: repo.commonDir });
     if (process.platform === "win32") env.NoDefaultCurrentDirectoryInExePath = "1";
     const spawnTree = this.options.spawn ?? (process.platform === "win32" ? spawnManagedProcess : spawnPosix);
