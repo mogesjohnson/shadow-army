@@ -42,8 +42,13 @@ const NOT_IN_WORD = "(?<![A-Za-z0-9_])";
 // Any armored or PEM block whose BEGIN label names a private key (PKCS#8, RSA, EC, OPENSSH, ENCRYPTED, PGP ... BLOCK), through
 // the END line with the same label; cut before it, to the end of the text. The label is short and holds no dashes run,
 // so a long line of BEGINs stays linear and a certificate before a key is not swallowed with it.
+// The END is a whole armor line (C34): it starts a line (after a raw or JSON-escaped line end) and a line end, the closing
+// quote of a JSON string or the end of the text follows it. An armor comment may mention the footer ("Comment: ...END..."),
+// and that is body: it stays redacted, and the block goes on to the real tail. A block with no such tail runs to the end.
 const LABEL_CHAR = String.raw`(?:(?!-----)[^\r\n])`;
-const PRIVATE_KEY_BLOCK = new RegExp(String.raw`-----BEGIN (${LABEL_CHAR}{0,100}?PRIVATE KEY${LABEL_CHAR}{0,100}?)-----(?:[\s\S]*?-----END \1-----|[\s\S]*$)`, "gi");
+const LINE_START = String.raw`(?<=[\r\n]|\\+[nr])`;
+const LINE_END = String.raw`(?=[ \t]*(?:[\r\n]|\\+[nr]|\\*["']|$))`;
+const PRIVATE_KEY_BLOCK = new RegExp(String.raw`-----BEGIN (${LABEL_CHAR}{0,100}?PRIVATE KEY${LABEL_CHAR}{0,100}?)-----(?:[\s\S]*?${LINE_START}-----END \1-----${LINE_END}|[\s\S]*$)`, "gi");
 const URL_PASSWORD = new RegExp(`${NOT_IN_WORD}([A-Za-z][A-Za-z0-9+.-]*://[^\\s/?#:@"']*:)[^/?#\\s"']*@`, "g");
 // The name, its own quote (escaped to any depth, as in JSON inside JSON) and the separator.
 const AUTHORIZATION = new RegExp(`${NOT_IN_WORD}(?:proxy-)?authorization(?:\\\\*["'])?[ \\t]*[=:][ \\t]*`, "gi");

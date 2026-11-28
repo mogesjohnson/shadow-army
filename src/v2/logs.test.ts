@@ -194,13 +194,51 @@ describe("every kind redact() matches (M1-AC2, SEC-4)", () => {
     const block = "-----BEGIN PGP PRIVATE KEY BLOCK-----\r\n\r\nlQOYBFdummypayload\r\n=abcd\r\n-----END PGP PRIVATE KEY BLOCK-----";
     const pub = "-----BEGIN PGP PUBLIC KEY BLOCK-----\r\nmQENBFpublic\r\n-----END PGP PUBLIC KEY BLOCK-----";
     await logs.write("soldier-1", { type: "tool_result", output: `${block}\r\n${pub}`, nested: { [block]: "k" } });
-    for (const part of ["start -----BEGIN PGP PRIVATE ", "KEY BLOCK-----\nlQOYBFsplit", "payload\n-----END PGP PRIVATE KEY BLOCK----- end"]) logs.fragment("soldier-1", "m1", part);
+    for (const part of ["start -----BEGIN PGP PRIVATE ", "KEY BLOCK-----\nlQOYBFsplit", "payload\n-----END PGP PRIVATE KEY BLOCK-----\nend"]) logs.fragment("soldier-1", "m1", part);
     await logs.endMessage("soldier-1", "m1", { type: "message" });
     const raw = await readFile(join(dir, "soldier-1.jsonl"), "utf8");
     expect(raw).not.toMatch(/lQOYBF|PRIVATE KEY BLOCK/);
     const [first, second] = raw.trim().split("\n").map((line) => JSON.parse(line));
     expect(first.output).toBe(`${REDACTED}\r\n${pub}`);
-    expect(second).toEqual({ type: "message", text: `start ${REDACTED} end` });
+    expect(second).toEqual({ type: "message", text: `start ${REDACTED}\nend` });
+  });
+
+  it("an armor comment that names the footer does not end the block; only a whole END line does (C34, WSP-8)", async () => {
+    const label = "PGP PRIVATE KEY BLOCK";
+    const footer = `-----END ${label}-----`;
+    for (const eol of ["\n", "\r\n"]) {
+      // the footer inside a comment, mid-line, then the secret body, then the real tail line
+      const block = `-----BEGIN ${label}-----${eol}Comment: see ${footer} below${eol}${eol}lQOYBFsecretbody${eol}=abcd${eol}${footer}`;
+      expect(redact(`before${eol}${block}${eol}after`), JSON.stringify(eol)).toBe(`before${eol}${REDACTED}${eol}after`);
+      // a footer that starts a line but has words after it on that line is not a tail either
+      const spoken = `-----BEGIN ${label}-----${eol}${footer} is how armor ends${eol}lQOYBFsecretbody${eol}${footer}`;
+      expect(redact(`${spoken}${eol}after`), `spoken ${JSON.stringify(eol)}`).toBe(`${REDACTED}${eol}after`);
+      // a footer that is the end of a line of words, and no real tail: redacted to the end of the text
+      const open = `-----BEGIN ${label}-----${eol}Comment: ${footer}${eol}lQOYBFsecretbody`;
+      expect(redact(`x ${open}`), `open ${JSON.stringify(eol)}`).toBe(`x ${REDACTED}`);
+    }
+    // the same block as JSON text: line ends escaped once, and twice (JSON inside JSON)
+    for (const slashes of ["\\", "\\\\"]) {
+      const block = `-----BEGIN ${label}-----${slashes}nComment: ${footer} x${slashes}nlQOYBFsecretbody${slashes}n${footer}`;
+      const text = `{"output":"${block}","next":"after"}`;
+      const kept = redact(text) as string;
+      expect(kept, `json ${slashes}`).not.toContain("lQOYBF");
+      expect(kept).toContain('"next":"after"');
+      const crlf = `{"output":"${block.replaceAll(`${slashes}n`, `${slashes}r${slashes}n`)}","next":"after"}`;
+      expect(redact(crlf) as string, `json crlf ${slashes}`).not.toContain("lQOYBF");
+      expect(redact(crlf) as string).toContain('"next":"after"');
+    }
+    // the log writer, for tool output as text and as JSON text, keeps what follows the real tail
+    const dir = await directory();
+    const logs = new SessionLogs(dir, []);
+    const body = `-----BEGIN ${label}-----\nComment: ${footer}\nlQOYBFsecretbody\n${footer}`;
+    await logs.write("soldier-1", { type: "tool_result", output: `${body}\nafter` });
+    await logs.write("soldier-1", { type: "tool_result", output: JSON.stringify({ output: body, next: "after" }) });
+    const raw = await readFile(join(dir, "soldier-1.jsonl"), "utf8");
+    expect(raw).not.toContain("lQOYBF");
+    const [plain, json] = raw.trim().split("\n").map((line) => JSON.parse(line));
+    expect(plain.output).toBe(`${REDACTED}\nafter`);
+    expect(JSON.parse(json.output)).toEqual({ output: REDACTED, next: "after" });
   });
 
   it("a key that starts sk-, sk-ant-, ghp_, gho_, ghu_, ghs_ or ghr_", () => {
