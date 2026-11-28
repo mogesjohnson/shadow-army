@@ -4,6 +4,20 @@ import { fileURLToPath } from "node:url";
 import { startOfficeServer, type OfficeServer, type ServerOptions } from "./server.js";
 import { redact } from "./logs.js";
 import { memoryProtection, readBootstrap } from "./credential.js";
+import { assertSessionId, type LeaseOptions } from "./lease.js";
+
+/** PO-7: the bootstrap names its launcher. `mod` must carry Claude's session id, or nothing starts; only `live` (`sa live`) runs with no lease. */
+export function bootstrapLease(parsed: unknown): { lease?: LeaseOptions; live?: true } {
+  const value = parsed && typeof parsed === "object" ? parsed as { mode?: unknown; lease?: { session?: unknown } } : {};
+  if (value.mode === "live") {
+    if (value.lease !== undefined) throw new Error("post office refuses to start: `sa live` has no lease");
+    return { live: true };
+  }
+  if (value.mode !== "mod") throw new Error("post office refuses to start: the bootstrap names no launcher");
+  const session = value.lease?.session;
+  try { assertSessionId(session); } catch { throw new Error("post office refuses to start: the mod gave no valid session id"); }
+  return { lease: { session } };
+}
 
 /** Bootstrap is written once then closed, as the mod contract specifies. Shutdown is authenticated. */
 export async function runPostOffice(settings: Partial<Omit<ServerOptions, "credential">> = {}, io: { stdin?: NodeJS.ReadableStream & { destroy(): void }; protect?: () => Promise<string> } = {}): Promise<OfficeServer | undefined> {
@@ -50,10 +64,14 @@ export async function runPostOffice(settings: Partial<Omit<ServerOptions, "crede
     const protection = await (io.protect ?? memoryProtection)();
     if (ended) return undefined;
     input = createInterface({ input: stdin, crlfDelay: Infinity });
+    // readBootstrap checks the credential, lease and starter; the launcher mode (PO-7) is read from the same line, taken first.
+    let bootLine = "";
+    input.once("line", (text) => { bootLine = text; });
     const boot = await readBootstrap(input);
     credential = boot.credential;
+    const launcher = settings.lease || settings.live ? {} : bootstrapLease(JSON.parse(bootLine));
     const cwdIndex = process.argv.indexOf("--cwd");
-    office = await startOfficeServer({ ...settings, starter: settings.starter ?? boot.starter, lease: settings.lease ?? boot.lease, memoryProtection: settings.memoryProtection ?? protection, cwd: settings.cwd ?? (cwdIndex >= 0 ? process.argv[cwdIndex + 1] ?? "" : process.cwd()), credential,
+    office = await startOfficeServer({ ...settings, ...launcher, starter: settings.starter ?? boot.starter, memoryProtection: settings.memoryProtection ?? protection, cwd: settings.cwd ?? (cwdIndex >= 0 ? process.argv[cwdIndex + 1] ?? "" : process.cwd()), credential,
       onEvent: (event) => { if (!outputLost) process.stdout.write(`${JSON.stringify(event)}\n`); },
       onShutdown: () => { void stop(); },
     });

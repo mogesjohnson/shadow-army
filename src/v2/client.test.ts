@@ -100,7 +100,7 @@ describe("M1 caller subprocess contract", () => {
   windowsOnly("accepts a one-shot credential pipe, keeps serving after EOF, and exits on authenticated shutdown", async () => {
     const repo = makeRepo(); repos.push(repo);
     const runtime = launch(repo.dir);
-    runtime.child.stdin.end(`${JSON.stringify({ credential })}\n`);
+    runtime.child.stdin.end(`${JSON.stringify({ credential, mode: "live" })}\n`);
     await until(() => runtime.events.some((event) => event.type === "ready") || runtime.child.exitCode !== null);
     expect(runtime.diagnostic()).toBe("");
     const ready = runtime.events.find((event) => event.type === "ready");
@@ -161,11 +161,11 @@ describe("the bootstrap's starter", () => {
   }
 
   it("sends Claude Code's pid as starter, after the credential and lease", async () => {
-    expect(await bootstrapOf({ starter: 4242 })).toEqual({ credential, lease: { session: "s1" }, starter: 4242 });
+    expect(await bootstrapOf({ starter: 4242 })).toEqual({ credential, mode: "mod", lease: { session: "s1" }, starter: 4242 });
   });
 
   it("sends no starter when none is given", async () => {
-    expect(await bootstrapOf({})).toEqual({ credential, lease: { session: "s1" } });
+    expect(await bootstrapOf({})).toEqual({ credential, mode: "mod", lease: { session: "s1" } });
   });
 
   it("refuses a starter that is not a positive safe integer", () => {
