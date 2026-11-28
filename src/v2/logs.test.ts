@@ -241,6 +241,54 @@ describe("every kind redact() matches (M1-AC2, SEC-4)", () => {
     expect(JSON.parse(json.output)).toEqual({ output: REDACTED, next: "after" });
   });
 
+  it("line and string boundaries come from each layer's decoded text, never from escape text (C35, WSP-8)", async () => {
+    const label = "PGP PRIVATE KEY BLOCK";
+    const footer = `-----END ${label}-----`;
+    // an armor comment that holds the characters backslash and n, then the footer words
+    const comment = `Comment: see \\n${footer}\\n for details`;
+    const body = `-----BEGIN ${label}-----\n${comment}\n\nlQOYBFsecretbody\n=abcd\n${footer}`;
+    for (const eol of ["\n", "\r\n"]) {
+      const raw = body.replaceAll("\n", eol);
+      expect(redact(`before${eol}${raw}${eol}after`), `raw ${JSON.stringify(eol)}`).toBe(`before${eol}${REDACTED}${eol}after`);
+      // a block cut before its real footer still goes to the end
+      expect(redact(`x ${raw.slice(0, raw.lastIndexOf("-----END"))}`), `cut ${JSON.stringify(eol)}`).toBe(`x ${REDACTED}`);
+    }
+    // the same block as JSON text, in a JSON string inside JSON, and in JSON inside JSON inside JSON
+    const once = JSON.stringify({ output: body, next: "after" });
+    const twice = JSON.stringify({ output: once, more: "kept" });
+    const thrice = JSON.stringify({ output: twice, last: "end" });
+    for (const text of [once, twice, thrice]) {
+      const kept = JSON.stringify(redact(text));
+      expect(kept).not.toContain("lQOYBF");
+      expect(kept).not.toContain("=abcd");
+    }
+    expect(redact(once)).toBe(JSON.stringify({ output: REDACTED, next: "after" }));
+    expect(JSON.parse(JSON.parse(redact(twice) as string).output)).toEqual({ output: REDACTED, next: "after" });
+    // a log line that holds JSON text next to other text: only the string with the key goes
+    expect(redact(`out ${once} tail`)).toBe(`out ${JSON.stringify({ output: REDACTED, next: "after" })} tail`);
+    // a JSON string cut before its footer ends where the string ends
+    expect(redact(`{"output":"-----BEGIN ${label}-----\\nlQOYBFsecretbody\\n","next":"after"}`)).toBe(`{"output":"${REDACTED}","next":"after"}`);
+    // text cut inside its string: to the end
+    expect(redact(`{"output":"-----BEGIN ${label}-----\\nlQOYBFsecretbody`)).toBe(`{"output":"${REDACTED}`);
+    // an unbalanced quote before a raw block is not a string: the block is still found
+    expect(redact(`echo "-----BEGIN ${label}-----\nlQOYBFsecretbody\n${footer}"\nafter`)).toBe(`echo "${REDACTED}"\nafter`);
+    expect(redact(`it's: -----BEGIN ${label}-----\nlQOYBFsecretbody\n${footer}\nafter`)).toBe(`it's: ${REDACTED}\nafter`);
+    // the footer words in a string are not a tail unless a decoded line starts with them
+    expect(redact(JSON.stringify({ output: `-----BEGIN ${label}-----\nlQOYBFsecretbody ${footer}` }))).toBe(JSON.stringify({ output: REDACTED }));
+    // the log writer: plain text, JSON text and nested JSON text
+    const dir = await directory();
+    const logs = new SessionLogs(dir, []);
+    for (const output of [`${body}\nafter`, once, twice]) await logs.write("soldier-1", { type: "tool_result", output });
+    const file = await readFile(join(dir, "soldier-1.jsonl"), "utf8");
+    expect(file).not.toMatch(/lQOYBF|=abcd/);
+    expect(JSON.parse(file.trim().split("\n")[0]!).output).toBe(`${REDACTED}\nafter`);
+  });
+
+  it("a BEGIN marker named inside a JSON string does not take the rest of the text with it (C36)", () => {
+    const mention = `{"text":"the -----BEGIN PGP PRIVATE KEY BLOCK----- marker opens armor","next":"kept"}`;
+    expect(JSON.parse(redact(mention) as string).next).toBe("kept");
+  });
+
   it("a key that starts sk-, sk-ant-, ghp_, gho_, ghu_, ghs_ or ghr_", () => {
     for (const prefix of ["sk-", "sk-ant-", "ghp_", "gho_", "ghu_", "ghs_", "ghr_"]) {
       expect(redact(`use ${prefix}abcDEF123_-xyz9 now`), prefix).toBe(`use ${REDACTED} now`);

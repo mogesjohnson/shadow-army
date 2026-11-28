@@ -42,13 +42,97 @@ const NOT_IN_WORD = "(?<![A-Za-z0-9_])";
 // Any armored or PEM block whose BEGIN label names a private key (PKCS#8, RSA, EC, OPENSSH, ENCRYPTED, PGP ... BLOCK), through
 // the END line with the same label; cut before it, to the end of the text. The label is short and holds no dashes run,
 // so a long line of BEGINs stays linear and a certificate before a key is not swallowed with it.
-// The END is a whole armor line (C34): it starts a line (after a raw or JSON-escaped line end) and a line end, the closing
-// quote of a JSON string or the end of the text follows it. An armor comment may mention the footer ("Comment: ...END..."),
-// and that is body: it stays redacted, and the block goes on to the real tail. A block with no such tail runs to the end.
+// Lines and strings are read in the decoded text of each layer (C35): the text itself, then the body of every quoted string in
+// it (JSON, at any depth of JSON inside JSON), decoded. Escape text in a layer that is not a string's body (the characters
+// backslash and n in an armor comment) is just text. The END is a whole armor line (C34): a real line end comes before it, and
+// a line end, a closing quote or the end of the layer after it. An armor comment may mention the footer, and that stays body.
+// A block with no such tail runs to the end of its layer (a string's body, or the text).
 const LABEL_CHAR = String.raw`(?:(?!-----)[^\r\n])`;
-const LINE_START = String.raw`(?<=[\r\n]|\\+[nr])`;
-const LINE_END = String.raw`(?=[ \t]*(?:[\r\n]|\\+[nr]|\\*["']|$))`;
-const PRIVATE_KEY_BLOCK = new RegExp(String.raw`-----BEGIN (${LABEL_CHAR}{0,100}?PRIVATE KEY${LABEL_CHAR}{0,100}?)-----(?:[\s\S]*?${LINE_START}-----END \1-----${LINE_END}|[\s\S]*$)`, "gi");
+// An opening quote with the backslashes that escape it (as in JSON inside JSON), or a private key's BEGIN line.
+const KEY_TOKEN = new RegExp(String.raw`(?<!\\)(\\*)(["'])|-----BEGIN (${LABEL_CHAR}{0,100}?PRIVATE KEY${LABEL_CHAR}{0,100}?)-----`, "gi");
+const KEY_ANYWHERE = new RegExp(String.raw`-----BEGIN ${LABEL_CHAR}{0,100}?PRIVATE KEY`, "i");
+const MAX_LAYERS = 16;
+type Range = [start: number, end: number];
+
+/** The end of a block that began before `from`: after its END line, or the end of the text. */
+function blockEnd(text: string, from: number, label: string): number {
+  const end = new RegExp(String.raw`(?<=[\r\n])-----END ${escapeRegExp(label)}-----(?=[ \t]*(?:[\r\n]|["']|$))`, "gi");
+  end.lastIndex = from;
+  const match = end.exec(text);
+  return match ? match.index + match[0].length : text.length;
+}
+
+/**
+ * Where the string opened before `from` by `quote` (with `slashes` backslashes before it) ends: its body's end and the text
+ * after its closing quote. A string does not run past a line end, so null there: that quote was not a string's.
+ */
+function stringEnd(text: string, from: number, quote: string, slashes: number): { body: number; after: number } | null {
+  for (let at = from; at < text.length; at++) {
+    const char = text[at];
+    if (char === "\r" || char === "\n") return null;
+    if (char !== quote) continue;
+    let run = 0;
+    while (at - run - 1 >= from && text[at - run - 1] === "\\") run++;
+    if (slashes === 0 ? run % 2 === 0 : run === slashes) return { body: at - slashes, after: at + 1 };
+  }
+  return { body: text.length, after: text.length };
+}
+
+/** A string body's decoded text, and where each decoded character starts in the body (one more entry: its end). */
+function decodeBody(body: string): { text: string; at: number[] } {
+  let text = "";
+  const at: number[] = [];
+  const escape = /\\(?:u([0-9a-fA-F]{4})|(["'\\/bfnrt]))/y;
+  const named: Record<string, string> = { b: "\b", f: "\f", n: "\n", r: "\r", t: "\t" };
+  for (let i = 0; i < body.length;) {
+    escape.lastIndex = i;
+    const found = body[i] === "\\" ? escape.exec(body) : null;
+    at.push(i);
+    text += found ? (found[1] ? String.fromCharCode(parseInt(found[1], 16)) : named[found[2]!] ?? found[2]!) : body[i];
+    i += found ? found[0].length : 1;
+  }
+  at.push(body.length);
+  return { text, at };
+}
+
+/** The ranges of `text` that hold a private key block, found in its own decoded layers. */
+function keyRanges(text: string, layer = 0): Range[] {
+  if (layer >= MAX_LAYERS) return KEY_ANYWHERE.test(text) ? [[0, text.length]] : [];
+  const ranges: Range[] = [];
+  const token = new RegExp(KEY_TOKEN);
+  for (let match = token.exec(text); match; match = token.exec(text)) {
+    const label = match[3];
+    if (label !== undefined) {
+      const end = blockEnd(text, match.index + match[0].length, label);
+      ranges.push([match.index, end]);
+      token.lastIndex = end;
+      continue;
+    }
+    const bodyStart = match.index + match[0].length;
+    const close = stringEnd(text, bodyStart, match[2]!, match[1]!.length);
+    if (!close) continue; // not a string: read on as text
+    const body = text.slice(bodyStart, close.body);
+    if (body.includes("\\")) {
+      const decoded = decodeBody(body);
+      for (const [start, end] of keyRanges(decoded.text, layer + 1)) ranges.push([bodyStart + decoded.at[start]!, bodyStart + decoded.at[end]!]);
+    } else {
+      for (const [start, end] of keyRanges(body, layer + 1)) ranges.push([bodyStart + start, bodyStart + end]);
+    }
+    token.lastIndex = close.after;
+  }
+  return ranges;
+}
+
+function redactKeyBlocks(text: string): string {
+  let out = "";
+  let done = 0;
+  for (const [start, end] of keyRanges(text)) {
+    out += text.slice(done, start) + REDACTED;
+    done = end;
+  }
+  return out + text.slice(done);
+}
+
 const URL_PASSWORD = new RegExp(`${NOT_IN_WORD}([A-Za-z][A-Za-z0-9+.-]*://[^\\s/?#:@"']*:)[^/?#\\s"']*@`, "g");
 // The name, its own quote (escaped to any depth, as in JSON inside JSON) and the separator.
 const AUTHORIZATION = new RegExp(`${NOT_IN_WORD}(?:proxy-)?authorization(?:\\\\*["'])?[ \\t]*[=:][ \\t]*`, "gi");
@@ -91,8 +175,7 @@ export function redact(data: unknown, secrets: readonly string[] = []): unknown 
   const known = secretMatcher(secrets);
   const cleanString = (text: string): string => {
     if (known) text = text.replace(known, REDACTED);
-    const patterned = redactAuthorization(text
-      .replace(PRIVATE_KEY_BLOCK, REDACTED)
+    const patterned = redactAuthorization(redactKeyBlocks(text)
       .replace(URL_PASSWORD, `$1${REDACTED}@`))
       .replace(BEARER, `Bearer ${REDACTED}`)
       .replace(PREFIXED_KEY, REDACTED)
