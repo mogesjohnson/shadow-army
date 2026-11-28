@@ -991,6 +991,29 @@ describe("each attempt's gate, and the audit before git (C41-C45)", () => {
     expect((await hold.run(main, ["log", "-1"])).code).toBe(0);
     expect(logged).toEqual(["trusted", "held", "released"]);
   }, 60_000);
+  it("waits for an asynchronous log's release write before git starts, and keeps the row pending until then (C48, PO-5)", async () => {
+    const { repo, main, hooksDir, statePath } = setup(), events: string[] = [], unloggedDuring: string[][] = [];
+    const env = { ...process.env, GIT_CONFIG_GLOBAL: repo.globalConfig, GIT_CONFIG_NOSYSTEM: "1" };
+    let logged: string[] | undefined;
+    // As `SessionLogs.write` acknowledges: later, on a timer, never in the same tick.
+    const log = async (event: HoldEvent) => {
+      if (event.event === "released") unloggedDuring.push((record(statePath).unlogged ?? []).map((row: HoldEvent) => row.event));
+      await new Promise((done) => setTimeout(done, 20));
+      events.push(event.event);
+    };
+    const hold = new HarnessHold({ repo: main, statePath, log, gitFor: (where, config) => {
+      const runner = new HarnessGit({ repo: where, hooksDir, env: withConfig(env, config ?? []) });
+      return { run: (args, kind, started, again) => { if (args[0] === "log") logged = [...events]; return runner.run(args, kind, started, again); } };
+    } });
+    await hold.start();
+    const undo = plantChange(repo, "info");
+    expect(await hold.check()).toMatchObject({ held: true });
+    undo();
+    expect((await hold.run(main, ["log", "-1"])).code).toBe(0);
+    expect(logged).toContain("released");
+    expect(unloggedDuring).toEqual([expect.arrayContaining(["released"])]);
+    expect(record(statePath).unlogged).toBeUndefined();
+  }, 60_000);
   it("audits the trusted state an unregistration leaves, in the write that saves it (C44, WSP-10)", async () => {
     const { base, repo, events, statePath, open } = setup(), hold = open();
     await hold.start();

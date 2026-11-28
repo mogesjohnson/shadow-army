@@ -38,7 +38,8 @@ export interface HarnessHoldOptions {
   gitFor(repo: GitRepo, config?: [string, string][]): GitRunner;
   /** The post office's own file for this repository's hold, kept beside its log. */
   statePath: string;
-  log?: (event: HoldEvent) => void;
+  /** The audit log. A promise is its acknowledgement: the row stays pending, in the record, until it resolves (PO-5, C48). */
+  log?: (event: HoldEvent) => Promise<void> | void;
   /** The scan's bounds: entries in one repository's metadata, its submodules' included, and bytes in one file. */
   limits?: { entries?: number; bytes?: number };
 }
@@ -587,7 +588,7 @@ export class HarnessHold {
    */
   async run(repo: GitRepo, args: string[], kind: HarnessKind = "other"): Promise<GitResult> {
     const { settled } = await this.queue.run(async () => {
-      try { return await this.launch(repo, args, kind); } catch (error) { try { this.drain(); } catch { /* the launch's error wins */ } throw error; }
+      try { return await this.launch(repo, args, kind); } catch (error) { try { await this.drain(); } catch { /* the launch's error wins */ } throw error; }
     });
     let result: GitResult | undefined, failure: unknown;
     try { result = await settled; } catch (error) { failure = error; }
@@ -627,7 +628,7 @@ export class HarnessHold {
     const again = () => {
       started();
       return new Promise<() => void>((give, refuse) => void this.queue.run(async () => {
-        try { await this.ready(repo); } catch (error) { refused = error; try { this.drain(); } catch { /* the gate's error wins */ } refuse(error); return; }
+        try { await this.ready(repo); } catch (error) { refused = error; try { await this.drain(); } catch { /* the gate's error wins */ } refuse(error); return; }
         let go!: () => void;
         const going = new Promise<void>((done) => { go = done; });
         give(go);
@@ -645,7 +646,7 @@ export class HarnessHold {
   /**
    * Every check before an attempt of a command, in the queue: the gates, the before-check, the tuple found again
    * and every gate again (C28, C40), then the before-check's rows, a release among them, logged before git
-   * resumes (PO-5, C43). A log that throws stops it. Gives the tuple git runs in.
+   * resumes (PO-5, C43), each write acknowledged (C48). A log that throws or rejects stops it. Gives the tuple git runs in.
    */
   private async ready(repo: GitRepo): Promise<GitRepo> {
     const find = () => {
@@ -658,7 +659,7 @@ export class HarnessHold {
     if (before.held) throw new HarnessGitHeld(before.line);
     const covered = find();
     this.gate(covered, true);
-    this.drain();
+    await this.drain();
     return covered;
   }
 
@@ -774,8 +775,8 @@ export class HarnessHold {
   private op<T>(work: () => Promise<T>): Promise<T> {
     return this.queue.run(async () => {
       let result: T;
-      try { result = await work(); } catch (error) { try { this.drain(); } catch { /* work's error wins */ } throw error; }
-      this.drain();
+      try { result = await work(); } catch (error) { try { await this.drain(); } catch { /* work's error wins */ } throw error; }
+      await this.drain();
       return result;
     });
   }
@@ -800,16 +801,18 @@ export class HarnessHold {
    * after a failed write, the record is written first. A row whose log throws stays pending, and in the record,
    * for the next operation or a restart; the first error is thrown.
    */
-  private drain() {
+  private async drain() {
     if (!this.pending.length) return;
     if (!this.recorded) this.save();
-    const failed: HoldEvent[] = [];
+    // Each row awaited in order (C48): a row leaves the record only once its write is acknowledged. A timeout held
+    // meanwhile adds a row, outside the queue, which stays for the next drain.
+    const rows = this.pending, failed = new Set<HoldEvent>();
     let error: unknown, thrown = false;
-    for (const event of this.pending) {
-      try { this.options.log?.(event); } catch (caught) { failed.push(event); if (!thrown) { thrown = true; error = caught; } }
+    for (const event of rows) {
+      try { await this.options.log?.(event); } catch (caught) { failed.add(event); if (!thrown) { thrown = true; error = caught; } }
     }
-    const logged = failed.length < this.pending.length;
-    this.pending = failed;
+    const logged = failed.size < rows.length;
+    this.pending = this.pending.filter((event) => !rows.includes(event) || failed.has(event));
     // The record still lists the logged rows until this write: a failure leaves that to the next, and a restart before it logs them again.
     if (logged) try { this.save(); } catch { /* left to the next write */ }
     if (thrown) throw error;
