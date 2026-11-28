@@ -2,10 +2,11 @@ import { execFileSync } from "node:child_process";
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { PassThrough } from "node:stream";
 import { afterEach, describe, expect, it } from "vitest";
-import { HarnessGit, HarnessGitHeld, HarnessGitTimeout } from "./harness.js";
+import { HarnessGit, HarnessGitHeld, HarnessGitTimeout, LIMIT_MS } from "./harness.js";
 import { changedFiles, HarnessHold, withConfig, type GitRepo, type GitRunner, type HoldEvent } from "./hold.js";
-import { addSubmodule, createHostileRepo, plainGit, plantChange, type HostileRepo } from "./hostileRepo.testutil.js";
+import { addSubmodule, createFakeClock, createHostileRepo, plainGit, plantChange, type HostileRepo } from "./hostileRepo.testutil.js";
 
 const folders: string[] = [];
 const temp = () => { const folder = mkdtempSync(join(tmpdir(), "sa-hold-")); folders.push(folder); return folder; };
@@ -1003,5 +1004,39 @@ describe("each attempt's gate, and the audit before git (C41-C45)", () => {
     expect(trusted).toHaveLength(1);
     expect(Object.keys(trusted[0]!.hashes!).some((label) => label.includes("worktrees/snap"))).toBe(false);
     expect(trusted[0]!.hashes).toEqual(Object.assign({}, ...Object.values(record(statePath).trusted)));
+  }, 60_000);
+  it("gates a guard's retry after a timeout as it gated the first attempt: a hold found meanwhile stops it (C41)", async () => {
+    const { repo, main, hooksDir, statePath, open } = setup(), clock = createFakeClock();
+    const exits: ((code: number) => void)[] = [];
+    let spawned = 0, onSpawn = () => {};
+    const spawn = async () => {
+      spawned++; onSpawn();
+      const out = new PassThrough(), err = new PassThrough();
+      const exited = new Promise<{ code: number; signal: null }>((done) => exits.push((code) => { out.end(); err.end(); done({ code, signal: null }); }));
+      return { pid: 1, stdin: new PassThrough(), stdout: out, stderr: err, exited, close: async () => { out.end(); err.end(); }, droppedPath: [] };
+    };
+    const hold = open((where, runner) => ({ run: (args, kind, started, again) => args[0] === "status" && kind === "guard"
+      ? new HarnessGit({ repo: where, hooksDir, clock, spawn, git: { file: "git" } }).run(args, kind, started, again)
+      : runner.run(args, kind, started, again) }));
+    const until = async (ok: () => boolean) => { for (let i = 0; i < 600 && !ok(); i++) await new Promise((r) => setTimeout(r, 20)); expect(ok()).toBe(true); };
+    const timeOut = () => { for (let left = LIMIT_MS.guard; left > 0; left -= 1_000) clock.advance(1_000); };
+    await hold.start();
+    // Nothing changed: the retry is checked, and runs.
+    const clean = hold.run(main, ["status"], "guard");
+    await until(() => spawned === 1);
+    timeOut();
+    await until(() => spawned === 2);
+    exits[1]!(0);
+    expect((await clean).code).toBe(0);
+    // Codex's probe: an ordinary change during the first attempt. Its retry never spawns.
+    onSpawn = () => { if (spawned === 3) plantChange(repo, "info"); if (spawned === 4) setTimeout(() => exits[3]!(0), 20); };
+    const held = hold.run(main, ["status"], "guard").catch((error: unknown) => error);
+    await until(() => spawned === 3);
+    timeOut();
+    const error = await held;
+    expect(error).toBeInstanceOf(HarnessGitHeld);
+    expect(spawned).toBe(3);
+    expect(record(statePath)).toMatchObject({ held: { files: [".git/info/attributes"] } });
+    expect(record(statePath).timeout).toBeUndefined(); // a refused retry isn't a timeout
   }, 60_000);
 });

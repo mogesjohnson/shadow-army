@@ -244,10 +244,13 @@ export class HarnessGit {
   /**
    * A guard or audit command ("guard") is tried once more after a timeout; a second timeout holds harness git.
    * `started` is called once git may run (its sweep entry recorded), or not at all: the hold's queue waits for it.
+   * Before a retry, `again` is awaited: it gates that attempt as the first one was, and gives its own `started`;
+   * a throw refuses the retry and is the error thrown (C41).
    */
-  async run(args: string[], kind: HarnessKind = "other", started?: () => void): Promise<GitResult> {
+  async run(args: string[], kind: HarnessKind = "other", started?: () => void, again?: () => Promise<() => void>): Promise<GitResult> {
     if (this.held) throw new HarnessGitHeld(this.held);
     for (let attempt = 1; ; attempt++) {
+      if (attempt > 1 && again) started = await again();
       const result = await this.attempt(args, kind, this.options.repo.workTree, started);
       if (result !== "timeout") return result;
       if (kind !== "guard") throw new HarnessGitTimeout(kind, LIMIT_MS[kind]);

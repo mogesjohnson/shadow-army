@@ -17,8 +17,11 @@ export type TrustedState = Record<string, string>;
 
 /** Where git for a repository is: what harness git is given as GIT_DIR, GIT_WORK_TREE and GIT_COMMON_DIR. */
 export interface GitRepo { gitDir: string; workTree: string; commonDir: string }
-/** `started`, when given, is called once git may run (its sweep entry recorded): the hold keeps its queue until then. */
-export interface GitRunner { run(args: string[], kind?: HarnessKind, started?: () => void): Promise<GitResult> }
+/**
+ * `started`, when given, is called once git may run (its sweep entry recorded): the hold keeps its queue until then.
+ * `again`, when given, is awaited before a retry: the hold gates it as the first attempt, and gives its `started` (C41).
+ */
+export interface GitRunner { run(args: string[], kind?: HarnessKind, started?: () => void, again?: () => Promise<() => void>): Promise<GitResult> }
 
 /** One audit row per transition (C37): a state trusted, a hold raised or released, an inspection started or finished. */
 export interface HoldEvent { event: "trusted" | "held" | "released" | "inspecting" | "inspected"; files?: string[]; hashes?: TrustedState; reason?: string }
@@ -594,6 +597,40 @@ export class HarnessHold {
 
   /** Phase 1 of `run`, in the queue. Resolves, with git's outcome still to come, once git may run or has ended. */
   private async launch(repo: GitRepo, args: string[], kind: HarnessKind): Promise<{ settled: Promise<GitResult> }> {
+    const covered = await this.ready(repo);
+    // A guard command sees into every submodule: no `ignore`, in a config or a `.gitmodules`, at any depth (WSP-10).
+    const config: [string, string][] = kind !== "guard" ? []
+      : [["diff.ignoreSubmodules", "none"], ...this.names.map((name): [string, string] => [`submodule.${name}.ignore`, "none"])];
+    this.write(() => { this.active++; });
+    let started!: () => void, refused: unknown, settled!: Promise<GitResult>;
+    const begun = new Promise<void>((done) => { started = done; });
+    const ended = () => settled.then(() => {}, () => {});
+    // A retry after a timeout, gated as the first attempt: in the queue, every check again, and the queue kept
+    // until it may run (C41). The attempt before gives the queue up first, if it never got as far as running.
+    const again = () => {
+      started();
+      return new Promise<() => void>((give, refuse) => void this.queue.run(async () => {
+        try { await this.ready(repo); } catch (error) { refused = error; try { this.drain(); } catch { /* the gate's error wins */ } refuse(error); return; }
+        let go!: () => void;
+        const going = new Promise<void>((done) => { go = done; });
+        give(go);
+        await Promise.race([going, ended()]);
+      }));
+    };
+    settled = (async () => this.options.gitFor(covered, config).run(args, kind, started, again))(); // a throw is an outcome too
+    // Held in memory the moment it's known, with its event pending, whichever phase is running (C24, C37). A retry
+    // its gate refused didn't time out.
+    settled.catch((error: unknown) => { if (error instanceof HarnessGitHeld && error !== refused) this.timedOut(error.reason); });
+    await Promise.race([begun, ended()]);
+    return { settled }; // wrapped: a promise returned bare would be adopted, keeping the queue until git ends
+  }
+
+  /**
+   * Every check before an attempt of a command, in the queue: the gates, the before-check, the tuple found again
+   * and every gate again (C28, C40), then the before-check's rows, a release among them, logged before git
+   * resumes (PO-5, C43). A log that throws stops it. Gives the tuple git runs in.
+   */
+  private async ready(repo: GitRepo): Promise<GitRepo> {
     const find = () => {
       const covered = this.repos.find((other) => same(other, repo));
       if (!covered) throw new Error(`harness git: ${repo.gitDir} isn't a repository this hold covers`);
@@ -602,22 +639,10 @@ export class HarnessHold {
     this.gate(find(), false);
     const before = await this.checkNow();
     if (before.held) throw new HarnessGitHeld(before.line);
-    // The whole tuple found again, and every gate again, just before git starts (C28, C40).
     const covered = find();
     this.gate(covered, true);
-    // The before-check's rows, a release among them, logged before git resumes (PO-5, C43). A log that throws stops it.
     this.drain();
-    // A guard command sees into every submodule: no `ignore`, in a config or a `.gitmodules`, at any depth (WSP-10).
-    const config: [string, string][] = kind !== "guard" ? []
-      : [["diff.ignoreSubmodules", "none"], ...this.names.map((name): [string, string] => [`submodule.${name}.ignore`, "none"])];
-    this.write(() => { this.active++; });
-    let started!: () => void;
-    const begun = new Promise<void>((done) => { started = done; });
-    const settled = (async () => this.options.gitFor(covered, config).run(args, kind, started))(); // a throw is an outcome too
-    // Held in memory the moment it's known, with its event pending, whichever phase is running (C24, C37).
-    settled.catch((error: unknown) => { if (error instanceof HarnessGitHeld) this.timedOut(error.reason); });
-    await Promise.race([begun, settled.then(() => {}, () => {})]);
-    return { settled }; // wrapped: a promise returned bare would be adopted, keeping the queue until git ends
+    return covered;
   }
 
   /** Every gate on a command: a timeout, a removal under way, a gone working tree, a hold (C20, C21, C28, C40). */
