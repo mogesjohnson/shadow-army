@@ -538,11 +538,13 @@ export class HarnessHold {
   unregister(repo: GitRepo): Promise<void> {
     return this.op(async () => {
       if (keyOf(repo) === keyOf(this.options.repo) || !this.repos.some((other) => same(other, repo))) return;
+      const { [keyOf(repo)]: _gone, ...rest } = this.trusted ?? {};
+      // The trusted state left, audited in the same write that saves it (C44, WSP-10).
       this.write(() => { // copies, not edits in place, so a failed write leaves it registered to retry (C23)
         this.repos = this.repos.filter((other) => !same(other, repo));
         this.removing = this.removing.filter((key) => key !== keyOf(repo));
-        if (this.trusted) { const { [keyOf(repo)]: _gone, ...rest } = this.trusted; this.trusted = rest; }
-      });
+        if (this.trusted) this.trusted = rest;
+      }, this.trusted ? [{ event: "trusted", hashes: flat(rest) }] : []);
     });
   }
 

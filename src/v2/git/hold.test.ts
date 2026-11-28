@@ -990,4 +990,18 @@ describe("each attempt's gate, and the audit before git (C41-C45)", () => {
     expect((await hold.run(main, ["log", "-1"])).code).toBe(0);
     expect(logged).toEqual(["trusted", "held", "released"]);
   }, 60_000);
+  it("audits the trusted state an unregistration leaves, in the write that saves it (C44, WSP-10)", async () => {
+    const { base, repo, events, statePath, open } = setup(), hold = open();
+    await hold.start();
+    const snap = worktree(base, repo);
+    await hold.register(snap);
+    await hold.beginRemoval(snap);
+    plainGit(repo, repo.root, "worktree", "remove", "--force", snap.workTree);
+    const from = events.length;
+    await hold.unregister(snap);
+    const trusted = events.slice(from).filter((event) => event.event === "trusted");
+    expect(trusted).toHaveLength(1);
+    expect(Object.keys(trusted[0]!.hashes!).some((label) => label.includes("worktrees/snap"))).toBe(false);
+    expect(trusted[0]!.hashes).toEqual(Object.assign({}, ...Object.values(record(statePath).trusted)));
+  }, 60_000);
 });
