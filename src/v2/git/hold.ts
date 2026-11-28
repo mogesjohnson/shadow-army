@@ -432,17 +432,20 @@ export class HarnessHold {
     // Write-ahead (C32): the inspection is recorded before the scan, so a restart before its outcome is written
     // compares with the trusted state. A scan that can't be relied on leaves it set, for the next check to record.
     this.write(() => { this.checking = true; }, [{ event: "inspecting" }]);
-    const { state, problems } = await readState(this.options.repo, known ?? repo, this.options.gitFor, this.options.limits);
-    if (problems.length) throw new Uninspectable(problems.join(", "), "the repository can't be trusted");
-    if (baseline) {
-      const files = changedFiles(baseline, state);
-      if (files.length) throw new HarnessGitHeld(this.found(this.merge(files), "changed since it was trusted").line);
-      this.write(() => { this.checking = false; }, [{ event: "inspected" }]);
-      return;
+    let state: TrustedState = {};
+    if (!baseline) {
+      const scan = await readState(this.options.repo, repo, this.options.gitFor, this.options.limits);
+      if (scan.problems.length) throw new Uninspectable(scan.problems.join(", "), "the repository can't be trusted");
+      // The pointers the scan read are the ones checked against the tuple, not ones swapped in or added meanwhile (C15, C19).
+      const moved = this.drift(pointers, scan.state);
+      if (moved.length) throw new Error(`harness git: ${moved.join(", ")} changed while ${repo.gitDir} registered`);
+      state = scan.state;
     }
-    // The pointers the scan read are the ones checked against the tuple, not ones swapped in or added meanwhile (C15, C19).
-    const moved = this.drift(pointers, state);
-    if (moved.length) throw new Error(`harness git: ${moved.join(", ")} changed while ${repo.gitDir} registered`);
+    // Every covered repository, a known one among them, compared with its own trusted baseline, as a check compares
+    // it: a shared file one of them trusted that changed or went, a removed include among them, holds (C42).
+    const covered = this.compare(await this.read());
+    if (covered.files.length) throw new HarnessGitHeld(this.found(this.merge(covered.files), covered.why === "changed" ? "changed since it was trusted" : covered.why).line);
+    if (baseline) { this.write(() => { this.checking = false; }, [{ event: "inspected" }]); return; }
     // Where a label's file sits (not where a link points), and whether that is inside a folder.
     const where = (label: string) => {
       const name = label.replace(/^(config|submodule) /, ""), full = isAbsolute(name) ? name : resolve(this.options.repo.workTree, name);

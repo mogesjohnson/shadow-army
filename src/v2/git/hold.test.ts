@@ -1039,4 +1039,24 @@ describe("each attempt's gate, and the audit before git (C41-C45)", () => {
     expect(record(statePath)).toMatchObject({ held: { files: [".git/info/attributes"] } });
     expect(record(statePath).timeout).toBeUndefined(); // a refused retry isn't a timeout
   }, 60_000);
+  it("holds a registration when a shared config include another tuple trusted was removed, and keeps a worktree's own conditional include (C42)", async () => {
+    const { base, repo, main, statePath, open } = setup();
+    writeFileSync(join(repo.gitDir, "shared.inc"), "[sa]\n\tshared = 1\n");
+    plainGit(repo, repo.root, "config", "include.path", "shared.inc");
+    plainGit(repo, repo.root, "config", "includeIf.gitdir/i:**/worktrees/own/.path", "worktrees/own/own.inc");
+    const hold = open();
+    await hold.start();
+    // A conditional include only the new worktree reads, in its own git folder: trusted with it.
+    const own = worktree(base, repo, "own");
+    writeFileSync(join(own.gitDir, "own.inc"), "[sa]\n\town = 1\n");
+    await hold.register(own);
+    expect(await hold.check()).toEqual({ held: false });
+    // Codex's probe: the shared include goes, then a linked worktree registers.
+    rmSync(join(repo.gitDir, "shared.inc"));
+    const snap = worktree(base, repo, "snap");
+    await expect(hold.register(snap)).rejects.toBeInstanceOf(HarnessGitHeld);
+    expect(record(statePath).held.files).toContain(".git/shared.inc");
+    expect(await open().start()).toMatchObject({ held: true, files: expect.arrayContaining([".git/shared.inc"]) });
+    await expect(hold.run(main, ["status"])).rejects.toBeInstanceOf(HarnessGitHeld);
+  }, 60_000);
 });
