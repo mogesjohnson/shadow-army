@@ -21,10 +21,12 @@ const FULL_ID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
  * WSP-10: every command is the office's hold-aware harness git (`run`, in the owner's folder), and what is applied
  * is the commit the audit checked, by its full id: the branch may have moved since, and is never read.
  */
-export async function applyAudited(run: RunGit, write: WriteOutcome, since?: string): Promise<ApplyResult> {
+export async function applyAudited(run: RunGit, write: WriteOutcome): Promise<ApplyResult> {
   if (!write.applicable) return { applied: false, reason: write.reason ?? "the turn is not applicable", clashes: [] };
-  // A later turn on the same session applies only what is new since the last audited commit that reached the folder.
-  const from = since ?? write.base, to = write.commit;
+  if (!write.tip) return { applied: false, reason: "the audit resolved no commit to apply", clashes: [] };
+  // Only this turn's audited delta, between immutable IDs: the branch may move after the audit, and an earlier
+  // turn's unapplied work (before `start`) stays on the branch for the owner to recover explicitly.
+  const from = write.start, to = write.tip;
   const git = async (args: string[]) => {
     const result = await run(args);
     if (result.code !== 0) throw new GitFailed(result.stderr.trim() || `git ${args[0]} exited ${result.code}`);

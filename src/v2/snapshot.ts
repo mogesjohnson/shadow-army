@@ -4,7 +4,7 @@ import { homedir, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { GitResult, HarnessKind } from "./git/harness.js";
 
-export type RunGit = (args: string[], kind?: HarnessKind, cwd?: string) => Promise<GitResult>;
+export type RunGit = (args: string[], kind?: HarnessKind) => Promise<GitResult>;
 export type GitFactory = (repo: { gitDir: string; workTree: string; commonDir: string }) => { run: RunGit };
 export class SnapshotError extends Error {}
 export const FOLDER_FILE = "folder-path";
@@ -135,7 +135,7 @@ export async function openSnapshot(options: OpenOptions): Promise<Snapshot> {
     throw new SnapshotError(`snapshot could not be made: ${message}`);
   }
 }
-const runIn = (git: GitFactory, repo: OpenOptions["repo"]): RunGit => { const handle = git(repo); return (args, kind, cwd) => handle.run(args, kind, cwd); };
+const runIn = (git: GitFactory, repo: OpenOptions["repo"]): RunGit => { const handle = git(repo); return (args, kind) => handle.run(args, kind); };
 const own = (snapshot: Snapshot, git: GitFactory) => runIn(git, { gitDir: snapshot.gitDir, workTree: snapshot.path, commonDir: snapshot.commonDir });
 /** A git command's output; a nonzero exit is an error, never empty data. */
 async function must(run: RunGit, args: string[], kind: HarnessKind = "guard") {
