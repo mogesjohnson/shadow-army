@@ -193,7 +193,7 @@ static int read_flavor(const char *op, int pid, int flavor, uint64_t uniqueid, v
                      (uint64_t)(uintptr_t)buf, want)
     : sa_pidinfo(pid, flavor, 0, buf, want);
   if (got < 0) return errno ? errno : EIO;
-  if (got == 0) return errno ? errno : ESRCH; /* proc_pidinfo answers 0 for a process it can't read */
+  if (got == 0) return errno ? errno : EIO; /* libproc answers 0 on a failure, with errno set */
   if (got != want) {
     reportf("{\"op\":\"%s\",\"ok\":false,\"step\":\"size\",\"flavor\":%d,\"got\":%d,\"want\":%d}",
             op, flavor, got, want);
@@ -283,8 +283,9 @@ static int *all_pids(int *count) {
     int *grown = realloc(pids, (size_t)cap * sizeof *pids);
     if (!grown) { free(pids); fail("members", "alloc", ENOMEM); return NULL; }
     pids = grown;
+    errno = 0;
     int n = sa_listallpids(pids, cap * (int)sizeof *pids);
-    if (n < 0) { int err = errno; free(pids); fail("members", "listallpids", err); return NULL; }
+    if (n <= 0) { int err = errno ? errno : EIO; /* libproc answers 0 on a failure */ free(pids); fail("members", "listallpids", err); return NULL; }
     if (n < cap) { *count = n; return pids; }
   }
   free(pids);
@@ -312,7 +313,8 @@ static int op_members(void) {
     if (!err) err = read_flavor("members", pids[i], SA_PIDCOALITIONINFO, uniq.uniqueid, &coal, (int)sizeof coal);
     if (err == -1) { rc = 1; break; } /* a size that differs: reported */
     if (err == ESRCH) continue;       /* exited meanwhile */
-    if (err) { unreadable++; continue; }
+    if (err == EPERM || err == EACCES) { unreadable++; continue; }
+    if (err) { fail("members", "read", err); rc = 1; break; } /* never hide a layout change */
     if (coal.coalition_id[SA_COALITION_RESOURCE] != arg_id) continue;
     used += (size_t)snprintf(line + used, cap - used, "%s[%d,\"%llu\"]", listed++ ? "," : "", pids[i],
                              (unsigned long long)uniq.uniqueid);
@@ -344,7 +346,14 @@ static int transport_ok(void) {
 
 int main(int argc, char **argv) {
   if (!transport_ok()) return 2;
-  signal(SIGPIPE, SIG_IGN); /* a gone post office is a failed write, not a signal */
+  /* A gone post office is a failed write, not a signal. On the socket, so
+   * nothing a later exec starts inherits an ignored SIGPIPE (PO-9). */
+#ifdef SO_NOSIGPIPE
+  int on = 1;
+  if (setsockopt(REPORT_FD, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof on) != 0) return 2;
+#else
+  signal(SIGPIPE, SIG_IGN); /* compile checks off macOS only */
+#endif
   int rc;
   if (argc == 2 && strcmp(argv[1], "check") == 0) {
     rc = op_check();
