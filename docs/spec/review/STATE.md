@@ -2,11 +2,11 @@
 
 A short current state, rewritten at each orchestrator handoff. The working detail is in [`handoffs/LATEST.md`](handoffs/LATEST.md). The log up to 2026-11-25 is in git: `git show 013be2e:docs/spec/review/STATE.md`.
 
-- **orch-72 takes over (2026-11-28 ~20:20 UTC):** Codex is out of usage; Claude reviewers replace it until further notice, under `~/codex-reviews/shadow-army/REVIEW-RULES.md` (only realistic runs block; from round three only a P0 blocks). #116 at `75a230c` (r151) and #106 at `5a00a28` (r152) are in Claude review. Merging on a Claude approval waits on the owner's answer. Workflows are disabled, so CI is `blocked`. Next free file: 153.
+- **orch-73 takes over (2026-11-29 ~00:30 UTC):** Codex reviews again; the orchestrator writes review files and posts their paths for the owner to hand to Codex (Claude reviewers only when Codex usage runs out). Standing yes: merge on approval at the exact head, unasked. REVIEW-RULES.md: only realistic runs block, round 3+ only P0.
 - **Order (the owner, 2026-11-26): bottom-first, merge on approval without asking, orchestrators merge from their own Bash.**
 - **Spec:** v0.29 (2026-11-25): D-40 and D-41 applied (v2.1's standalone `shadow` app; PO-22, the viewer's read-only feed, milestone M7; open Q11). D-42 (2026-11-27, `410961e`): the Linux helper needs Linux 5.1. Frozen for the build since v0.28 (D-39, prototype first); M1 is cut to M1a (Windows-only slice) and M1b (the rest of M1).
-- **Build:** M1a on PRs #89 to #104; M1b on #105 to #144, stacked on `claude/63-m1b` and its `claude/63-m1b-base-*` branches. 36 PRs open (2026-11-28).
-- **Merged:** M1a (#95, #94), the M1b base #152, #117, #107, #115, #113, #123, #109 and #111 are in `main`. Folded and closed: #90, #92, #93. Fold 2 (#110, #120, #121, #124) lives in #109, #106 and #111.
+- **Build:** M1a on PRs #89 to #104; M1b on #105 to #144, stacked on `claude/63-m1b` and its `claude/63-m1b-base-*` branches. 31 PRs open (2026-11-29); bottom PRs retargeted to main as their bases empty.
+- **Merged:** #116, #106, #125, #126 (2026-11-28, orch-72); M1a (#95, #94), the M1b base #152, #117, #107, #115, #113, #123, #109 and #111 are in `main`. Folded and closed: #90, #92, #93. Fold 2 (#110, #120, #121, #124) lives in #109, #106 and #111.
 - **Flatten plan (owner approved 2026-11-26):** fold 2 done by orch-56 (#110, #120, #121, #124 folded into #109, #106, #111); fold 1 and fold 3 queued (`.shadow/v2-tools/tasks/orch-51-flatten.md`).
 - **Codex:** reviews a push within minutes. Review files live in `C:/Users/johns/codex-reviews/shadow-army/`.
 - **Process (the owner, 2026-11-26):** Codex reviews, workers fix, test, then merge on approval, unasked. "Speed-up five": flat PRs (one per milestone part, at most one level of stacking, V6 commit sizes kept, PR size overridden), self-review before push, one lane until M1 is merged, Sonnet by default, merge on approval. Details in RUNBOOK.md section 0.

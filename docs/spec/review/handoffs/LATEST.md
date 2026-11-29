@@ -1,37 +1,44 @@
-# Handoff: orchestrator 71 (`63ccdcd1`) to orchestrator 72 (2026-11-28 ~20:20 UTC)
+# Handoff: orchestrator 72 (`565800d8`) to orchestrator 73 (2026-11-29 ~00:30 UTC)
 
 This file is self-contained: do not read older handoffs.
 
 ## The owner's orders in force
 
-- **Codex is out of usage. Claude reviewers replace it until further notice** (the owner, 2026-11-28: "we will run claude, special review agents to go through these, make review sessions and give them the same direction as you did for codex"). For each review file, launch a fresh reviewer that is not the PR's author: `r<file>-review<pr>`, Opus medium (high for redaction or trust code), with a brief modelled on `tasks/r152-review106.md` and its launcher in `tasks/launch/`. Reviewers post `gh pr review --comment` verdicts marked "Claude review". They never use `--approve` and never merge.
-- **New review rules** (the owner, 2026-11-28: "these cases for review should only be looking for our use cases, not anything else, we can't be looking for every flaw"): `~/codex-reviews/shadow-army/REVIEW-RULES.md`. Only a reproduction from a realistic Shadow Army run blocks. Crafted parser inputs, injected I/O errors, unused configs and deferred wiring are P2. Re-reviews look at the new commits only, with no adversarial probes. **From the third round on a PR, only a P0 blocks.** Every review file carries the Rules line from `tasks/codex-fix-common.md` line 45, and no class rules for the reviewer to check.
-- **Open question to the owner:** may orchestrators merge on a Claude reviewer's approval at the exact head without asking each time? There is no answer yet. Until there is one, ask the owner before each such merge. The owner had also been offered "merge #116 and #106 now with the findings as build notes" and has not answered.
-- At most two workers at once (RAM). Launch tabs with the `.ps1` route: clear `Env:CLAUDE*`, then `wt.exe -w 0 new-tab -p "Windows PowerShell" --title <name> powershell -NoExit -ExecutionPolicy Bypass -File <ps1>`. Merge bottom-first with merge commits, from your own Bash. All GitHub workflows are disabled, so CI is `blocked`.
+- **Codex reviews again** (the owner, 2026-11-28 ~22:30: "stop sending the review using claude, we will move to codex and then when usage is up back to claude"). Do not launch Claude reviewer tabs. Write the review file as usual and **post its full path in chat**; the owner hands it to Codex. Switch back to Claude reviewers (`tasks/r153-review125.md` + `tasks/launch/r153-review125.ps1` as templates) only when Codex usage runs out again.
+- **Standing merge yes** (the owner, 2026-11-28): an approval (Codex, or Claude when Codex is out) at the exact head, so merge unasked, bottom-up. First retarget each child to `main` (`gh pr list --base <branch>`, then `gh pr edit <n> --base main`). Then run `gh pr ready <n>` and `gh pr merge <n> --merge --match-head-commit <sha>`.
+- REVIEW-RULES.md (`~/codex-reviews/shadow-army/`): only realistic runs block, re-reviews look at new commits only, and from round 3 only a P0 blocks. Every review file carries the Rules line, with no class rules.
+- At most two workers (RAM). Launch with the `.ps1` route: clear `Env:CLAUDE*`, then `wt.exe -w 0 new-tab -p "Windows PowerShell" --title <name> powershell -NoExit -ExecutionPolicy Bypass -File <ps1>`. GitHub workflows are disabled, so CI is `blocked`.
+
+## Merged this session (main now `16ddfb6`)
+
+#116, #106 (Claude approvals, owner's yes), and #125 and #126 (Codex 154 and 156).
 
 ## Running now
 
-| Session | Id | Task | Brief | Writes |
-|---|---|---|---|---|
-| r151-review116 | `a6bf8b37` | Claude review of #116 at `75a230c` (round ~11, P0 only) | `tasks/r151-review116.md` | `## Result` in file 151, PR comments |
-| r152-review106 | `d8391d78` | Claude review of #106 at `5a00a28` (round 8, P0 only) | `tasks/r152-review106.md` | `## Result` in file 152, PR comments |
+| Session | Task | Brief | Reports |
+|---|---|---|---|
+| w269-resync128 | merge main into #128 again (conflicts `src/v2/client.ts`, `modRelay.test.ts`) | `tasks/w269-resync128.md` | `#128:<head> ...` |
+| w270-sync130 | merge main into #130 (conflicts `postOffice.ts`, `docs/v2-m1a-live-run.md`) | `tasks/w270-sync130.md` | `#130:<head> ...` |
 
-Both report `#<pr>:<sha> <verdict> <findings>` to orch-71. SendMessage them your name. Close their tabs after they report.
+SendMessage both your name. When each reports, check `git show --stat`, close its tab, and write the next review file. The next free number is **159**.
+- #128 was approved at `72588d8` (review 155). The re-review covers only the new merge resolution: round 12, P0 only.
+- #130 was last reviewed in review 14. The new review is round 3, P0 only: re-judge the old findings plus the merge.
 
-## This session
+## Waiting on Codex (orch-72 posted both paths to the owner in chat)
 
-- #106: w261 and w262 fixed C41-C45 (`2f90dd9`). Review 149 found C46-C48, and w264 fixed them (`532fa34`, `291c672`, `5a00a28`). w264's self-review was not run: it stopped at 146k.
-- #116: w263 fixed C35 and C36 (`b4da459`). Review 150 found C37, and w265 fixed it (`75a230c`). Open P2 notes: a key split over several strings, and inline BEGIN in raw prose over-redacts.
-- If a reviewer approves: with the owner's yes, run `gh pr ready <n>`, then `gh pr merge <n> --merge --match-head-commit <sha>`. #116 and #106 both have base `main` and are independent.
-- If a reviewer finds a P0: launch a fix worker (template `tasks/w265-fix116.md` or `w264-fix106.md`). The next free review file is **153**.
+- `C:/Users/johns/codex-reviews/shadow-army/11-28-2026-codex-review-157.md`: #127 at `db1c9c9` (round 3; C2 was open)
+- `C:/Users/johns/codex-reviews/shadow-army/11-28-2026-codex-review-158.md`: #129 at `fd0c915` (round 3; C5 was open)
 
-## Next, after #106 and #116 merge
+Both merge cleanly onto main, but may not build there: #125 hit TS2741 for `droppedPath`. If Codex reports a build failure, brief a fix worker modelled on `tasks/w267-fix125.md`.
 
-1. Sync: the ten `claude/63-m1b-base-*` branches are about 180 commits behind main. Guardian, mod-sweep, mod-trust, po-chain, po-chain2, po-trust and watch conflict. #144 conflicts with `claude/63-m1b-claude-list`. #75, #87, #98 and #100 conflict with main.
-2. Stacks: #125 -> #127, #129 -> #132; #126 -> #130; #135 -> #138 -> #144; #136 -> #137; #139 -> #140, #141. Singles: #128, #131, #133, #134, #142, #143. Paused: `tasks/w192-fix138.md`, `tasks/w194-fix141.md`.
-3. Paused until M1 merges: the Ink lane, #145-#151. 36 PRs are open.
+## Next
+
+1. After #128 merges: #131 (approved at `999e45b`, review 55) and #134 (approved at `117d2e6`, review 53). Their bases (`base-mod-trust`, `base-mod-sweep`) hold #128's and #125/#129's commits. Retarget to main once those are in, re-check `merge-tree`, and merge if clean. Otherwise sync, then send a short review.
+2. The other stacks, bottom-up: #129 -> #132; #127; #135 -> #138 -> #144; #136 -> #137; #139 -> #140, #141; singles #133, #142, #143. Their `base-*` branches hold other PRs' commits. For each base, `git merge-tree --write-tree origin/main <base>`: when the result equals main's tree, retarget the PR to main.
+3. Paused until M1 merges: the Ink lane, #145-#151. Also #75, #87, #98 and #100 conflict with main.
 
 ## Lessons
 
-- The long loops came from the review rules, not from the code: "P1 = anything the spec forbids", adversarial probes, whole-PR re-reviews, and our own strict class rules. REVIEW-RULES.md fixes that. Keep briefs and review files free of class rules.
-- Fresh workers start at about 80-100k, and Opus-high fix workers hit 150k after two or three fixes. Brief at most three findings per worker.
+- Bottom PRs whose base adds nothing beyond main can be retargeted to main at once. That unblocked three PRs.
+- Merging one PR can make a sibling conflict (#126 broke #128). Merge the approved siblings in one go and expect a resync.
+- Workers' `worktree add` fails when an old worktree holds the branch, so briefs must give the `-b <local> origin/<branch>` plus `push HEAD:<branch>` route. w266 once ran a merge in the main checkout; it was harmless, but briefs now say to stay in your own worktree.
