@@ -71,6 +71,11 @@ describe("Linux guardian driver (PO-9, PO-10, M1-AC15 on Linux)", () => {
     return { managed, out, writer, stdout: () => stdout };
   }
 
+  linux("reports the PATH entries it dropped, as the Windows driver does: none", async () => {
+    const { managed } = await start();
+    expect(managed.droppedPath).toEqual([]);
+  });
+
   async function waitFor<T>(probe: () => T, ms = 5_000): Promise<T> {
     for (const began = Date.now(); Date.now() - began < ms; await new Promise((done) => setTimeout(done, 20))) {
       const value = probe();
