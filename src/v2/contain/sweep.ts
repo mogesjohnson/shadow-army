@@ -1,276 +1,461 @@
-import { open, readFile, rename, unlink } from "node:fs/promises";
+import { execFile, spawn } from "node:child_process";
+import { constants } from "node:fs";
+import { access, lstat, open, readdir, readFile, unlink } from "node:fs/promises";
 import { join } from "node:path";
+import { performance } from "node:perf_hooks";
+import { promisify } from "node:util";
 import { redact } from "../logs.js";
-import { parseStat } from "./linux.js";
-import { endWindowsProcess, openSweepSession, ownedByCurrentUser, probeWindowsProcess } from "./windows.js";
-import { compareStart, parseTreeLine, posixOwned, readTrees, treesDir, type Identity, type OwnerCheck, type TreeLine } from "./trees.js";
+import { helperPath, parseStat } from "./linux.js";
+import { compareStart, parseTreeFile, treesDir, type Identity, type TreeLine } from "./trees.js";
+import { endWindowsProcess, openSweepSession, probeWindowsProcess, type SweepSession } from "./windows.js";
+
+const run = promisify(execFile);
 
 /**
- * What the sweep needs from the machine: injected, so it runs on fake processes. An operation's `until` is the
- * deadline on `now`: the sweep never starts one past it, and the operation must not keep working after it (C10).
+ * A probe's answer: the start time (Linux's clock ticks, or Windows's exact FILETIME as a digit string), `"absent"`
+ * when no such process runs, `"unknown"` when it couldn't be told.
  */
+export type Probe = number | string;
+
+/**
+ * How an end went: `"ended"` once the process was signalled through a handle bound to its identity (or had
+ * already gone), `"declined"` when this machine can't bind the signal to the identity, so nothing was sent,
+ * `"incomplete"` when the tree's descendants couldn't all be confirmed ended: the entry is then kept.
+ */
+export type EndResult = "ended" | "declined" | "incomplete";
+/** How a record compares with a probe (PO-16): an old Windows millisecond record is never "same" to an exact time. */
+const told = (recorded: Identity, probe: Probe) => probe === "unknown" ? "unsure" : compareStart(recorded, probe === "absent" ? undefined : probe);
+
+/** What the sweep needs from the machine: injected, so it runs on fake processes. */
 export interface SweepOps {
   platform: NodeJS.Platform;
-  /** Whether this user owns a tree folder or file: a record that fails is never acted on, and is kept (PO-16). */
-  owned(path: Parameters<OwnerCheck>[0], stats: Parameters<OwnerCheck>[1], until?: number): Promise<boolean>;
   /**
-   * The process's start time (Linux's clock ticks, or Windows's exact FILETIME as a string), `undefined` when no
-   * such process runs, or `null` when the probe failed: unknown, never read as absent.
+   * The process's start time (creation time on Windows, in Unix milliseconds). Each operation that runs a tool stops
+   * it when `signal` aborts, and settles only once it has stopped.
    */
-  startTimeOf(pid: number, until?: number): Promise<number | string | undefined | null>;
-  commandOf?(pid: number): Promise<string | undefined>;
+  probe(pid: number, signal?: AbortSignal): Promise<Probe>;
+  commandOf?(pid: number, signal?: AbortSignal): Promise<string | undefined>;
   /**
-   * Ends the process with this identity, never a bare pid: on Windows the creation time is checked on the handle
-   * that ends it. `tree` also ends a harness git command's children (its process group on Linux). `"incomplete"`
-   * when the tree's descendants could not all be listed, ended and confirmed: the entry is then kept (PO-16).
+   * Ends the process only if it is still `target` (PO-11): the identity check and the signal are bound to one
+   * handle, so a reused pid is never signalled. `tree` ends the harness git command's whole group.
    */
-  endProcess(target: Identity, tree: boolean, until?: number): Promise<"ended" | "incomplete">;
-  /**
-   * For a tree an earlier sweep left incomplete, once its parent has gone: how many processes it may have left (0
-   * resolves it), or `null` when unknown. Without it such a tree is never resolved, and its entry is kept (C9).
-   */
-  leftOf?(target: Identity, until?: number): Promise<number | null>;
+  endIdentity(target: Identity, tree: boolean, signal?: AbortSignal): Promise<EndResult>;
   /** macOS (PO-17's operations): removes a launchd job, and ends the members of a coalition. */
   removeJob?(label: string): Promise<void>;
   endCoalition?(id: string): Promise<void>;
   wait(ms: number): Promise<void>;
-  /** A monotonic clock in milliseconds (`performance.now` by default): each tree's deadline is read on it. */
+  /** A monotonic clock in milliseconds. */
   now?(): number;
-  /** The `.incomplete` marker's file operations: the real files by default. */
-  marker?: MarkerFiles;
-  /** Releases what the operations hold (Windows's one helper session), once the sweep is over. */
-  close?(): void | Promise<void>;
+  /** The machine's own record checks when left out; a test's checks on fake files, or none when `null`. */
+  trust?: TrustCheck | null;
 }
 
 export interface SweptProcess { pid: number; command?: string }
 export interface SweepReport {
-  /** Entries whose post office still runs, or may (an old millisecond record on Windows): left alone. */
+  /** Entries whose post office still runs: left alone. */
   running: number;
   /** Entries ended and removed. */
   swept: number;
   ended: SweptProcess[];
-  /**
-   * Processes still running after the limit, and processes an old millisecond record on Windows can't tell
-   * from the recorded one (never ended on that evidence), and processes (a post office included) whose probe
-   * failed. Their entries are kept.
-   */
+  /** Processes still running after the limit, or that this machine couldn't end by their identity. */
   left: SweptProcess[];
-  /** Entries this machine can't handle: a job or coalition it can't end, or a record it couldn't verify. Kept. */
+  /** Entries with a job or coalition this machine can't end. */
   unhandled: number;
-  /** Of those, the records whose folders or file couldn't be verified as this user's own: nothing was ended on them. */
-  unverified: number;
+  /** Entries kept for the next sweep, each with why. */
+  kept: { id: string; reason: string }[];
 }
 
-/** PO-10's limit for a tree to be empty. */
+/** PO-10's limit for a tree to be empty, on a monotonic clock, for every entry together. */
 export const SWEEP_LIMIT_MS = 10_000;
-/** The last check after the limit gets this share of it: a slow answer then reads as unknown, and the entry is kept. */
-const LAST_CHECK_SHARE = 5;
-/** An operation's answer, or `fallback` once the deadline on the sweep's clock passes (C10). A failure still throws. */
-function within<T>(work: Promise<T>, fallback: T, until: number, now: () => number): Promise<T> {
-  let timer: NodeJS.Timeout | undefined;
-  const late = new Promise<T>((done) => { timer = setTimeout(() => done(fallback), Math.max(0, until - now())); });
-  return Promise.race([work, late]).finally(() => clearTimeout(timer));
-}
-/** An unknown probe result is never a match and never an absence. */
-const judge = (line: Identity, now: number | string | undefined | null) => now === null ? "unsure" as const : compareStart(line, now);
+/** No single process or tool operation may hold the sweep longer than this. */
+export const OP_LIMIT_MS = 3_000;
 const isProcess = (line: TreeLine): line is Extract<TreeLine, Identity> => "pid" in line && line.kind !== "post-office";
+
+/** How long a late operation gets to stop once it is aborted; kept out of every budget, so the sweep stays in 10 s. */
+export const STOP_GRACE_MS = 500;
+const pause = (ms: number) => new Promise<void>((done) => setTimeout(done, ms));
+
+/**
+ * The operation's result. `"skipped"` when the budget was spent before it started (nothing is started then);
+ * `"late"` when it ran past `ms`: it is aborted and given `STOP_GRACE_MS` to stop, and its effect stays unknown.
+ */
+async function bounded<T>(operation: (signal: AbortSignal) => Promise<T>, ms: number): Promise<{ value: T } | "late" | "skipped"> {
+  if (ms <= 0) return "skipped";
+  const control = new AbortController();
+  const running = operation(control.signal).then((value) => ({ value }));
+  let timer: NodeJS.Timeout | undefined;
+  const late = new Promise<"late">((done) => { timer = setTimeout(() => done("late"), ms); });
+  const first = await Promise.race([running, late]).finally(() => clearTimeout(timer));
+  if (first !== "late") return first;
+  control.abort();
+  await Promise.race([running.catch(() => {}), pause(STOP_GRACE_MS)]);
+  return "late";
+}
+
+const posix = process.platform !== "win32";
+
+/**
+ * Extra PO-5 checks by path, for a test's fake files only: the machine's own checks are `lstat`'s (Linux and
+ * macOS) and `windowsTrees`'s, which checks each object through the handle it reads from.
+ */
+export type TrustCheck = (paths: { path: string; acl: boolean }[]) => Promise<(string | undefined)[]>;
+
+const systemRoot = (env: NodeJS.ProcessEnv = process.env) => env.SystemRoot ?? "C:\\Windows";
+const powershellPath = () => join(systemRoot(), "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+/**
+ * Windows PowerShell's environment with only its own modules (review 30 C10): a PowerShell 7 parent's `PSModulePath`
+ * leads Windows PowerShell to modules it can't load, and every check then fails as unreadable.
+ */
+export function powershellEnv(env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  const kept = Object.fromEntries(Object.entries(env).filter(([key]) => key.toUpperCase() !== "PSMODULEPATH"));
+  return { ...kept, PSModulePath: join(systemRoot(env), "System32", "WindowsPowerShell", "v1.0", "Modules") };
+}
+const powershell = async (script: string, signal?: AbortSignal) =>
+  (await run(powershellPath(), ["-NoProfile", "-NonInteractive", "-Command", script], { windowsHide: true, env: powershellEnv(), signal, maxBuffer: 64 << 20 })).stdout;
+
+/**
+ * Opens each object without delete sharing and without following a reparse point, so while it is held its name can't
+ * be moved, deleted or swapped; checks it on that handle (no reparse point, one link, owned by this user, and, where
+ * `acl` is set, no allow entry that applies to it giving write rights to anyone but this user, SYSTEM or
+ * Administrators); and reads a record's bytes from the same handle. Folder handles stay held until the end.
+ */
+const TREE_READER = String.raw`using System; using System.Collections.Generic; using System.IO; using System.Runtime.InteropServices;
+using System.Security.AccessControl; using System.Security.Principal; using Microsoft.Win32.SafeHandles;
+public static class SaTreeRead {
+  [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+  static extern SafeFileHandle CreateFileW(string name, uint access, uint share, IntPtr security, uint disposition, uint flags, IntPtr template);
+  [DllImport("kernel32.dll", SetLastError = true)] static extern bool GetFileInformationByHandle(SafeFileHandle handle, out Info info);
+  struct Info { public uint Attributes, C1, C2, A1, A2, W1, W2, Volume, SizeHigh, SizeLow, Links, IndexHigh, IndexLow; }
+  class Rule : AccessRule {
+    public Rule(IdentityReference id, int mask, bool inherited, InheritanceFlags i, PropagationFlags p, AccessControlType t) : base(id, mask, inherited, i, p, t) {}
+    public int Mask { get { return AccessMask; } }
+  }
+  class Sec : NativeObjectSecurity {
+    public Sec(SafeHandle h, bool folder) : base(folder, ResourceType.FileObject, h, AccessControlSections.Owner | AccessControlSections.Access) {}
+    public override Type AccessRightType { get { return typeof(int); } }
+    public override Type AccessRuleType { get { return typeof(Rule); } }
+    public override Type AuditRuleType { get { return typeof(AuditRule); } }
+    public override AccessRule AccessRuleFactory(IdentityReference id, int mask, bool inherited, InheritanceFlags i, PropagationFlags p, AccessControlType t) { return new Rule(id, mask, inherited, i, p, t); }
+    public override AuditRule AuditRuleFactory(IdentityReference id, int mask, bool inherited, InheritanceFlags i, PropagationFlags p, AuditFlags f) { throw new NotSupportedException(); }
+  }
+  static readonly string Me = WindowsIdentity.GetCurrent().User.Value;
+  // Read and write sharing only; no reparse point followed (a folder also needs backup semantics).
+  static SafeFileHandle Open(string path, bool folder) {
+    return CreateFileW(path, folder ? 0x20081u : 0x80000000u, 3u, IntPtr.Zero, 3u, folder ? 0x02200000u : 0x00200000u, IntPtr.Zero);
+  }
+  // Write, append, attributes, delete, a child's delete, the ACL, the owner, generic write or all: rights to change it.
+  const int WriteRights = 0x500D0156;
+  static string Check(SafeFileHandle h, bool folder, bool acl) {
+    Info info;
+    if (!GetFileInformationByHandle(h, out info)) return "unreadable";
+    if ((info.Attributes & 0x400) != 0) return "a reparse point";
+    if (((info.Attributes & 0x10) != 0) != folder) return folder ? "not a folder" : "a link or not a file";
+    if (!folder && info.Links != 1) return "has another link";
+    var sec = new Sec(h, folder);
+    string owner = sec.GetOwner(typeof(SecurityIdentifier)).Value;
+    if (owner != Me) return "owned by " + owner;
+    if (!acl) return null;
+    var open = new List<string>();
+    foreach (Rule rule in sec.GetAccessRules(true, true, typeof(SecurityIdentifier))) {
+      string sid = rule.IdentityReference.Value;
+      if (rule.AccessControlType == AccessControlType.Allow && (rule.PropagationFlags & PropagationFlags.InheritOnly) == 0
+        && sid != Me && sid != "S-1-5-18" && sid != "S-1-5-32-544" && (rule.Mask & WriteRights) != 0) open.Add(sid);
+    }
+    return open.Count > 0 ? "writable by " + string.Join(",", open) : null;
+  }
+  // "missing", "folder <index> <reason>", or per record "<name>\tok\t<base64>", "<name>\tgone" or "<name>\tno\t<reason>".
+  public static List<string> Read(string[] folders, int holdMs) {
+    var lines = new List<string>(); var held = new List<SafeFileHandle>();
+    try {
+      for (int i = 0; i < folders.Length; i++) {
+        var h = Open(folders[i], true);
+        if (h.IsInvalid) { int code = Marshal.GetLastWin32Error(); lines.Add(code == 2 || code == 3 ? "missing" : "folder " + i + " couldn't be opened (" + code + ")"); return lines; }
+        held.Add(h);
+        string why = Check(h, true, i > 0); // .shadow keeps the checkout's ACL; PO-5 narrows it from .shadow/v2 down.
+        if (why != null) { lines.Add("folder " + i + " " + why); return lines; }
+      }
+      foreach (string path in Directory.GetFiles(folders[folders.Length - 1], "*.jsonl")) {
+        string name = Path.GetFileName(path);
+        try {
+          using (var h = Open(path, false)) {
+            if (h.IsInvalid) { int code = Marshal.GetLastWin32Error(); lines.Add(code == 2 ? name + "\tgone" : name + "\tno\tcouldn't be opened (" + code + ")"); continue; }
+            string why = Check(h, false, true);
+            if (why != null) { lines.Add(name + "\tno\t" + why); continue; }
+            if (holdMs > 0) System.Threading.Thread.Sleep(holdMs);
+            using (var stream = new FileStream(h, FileAccess.Read)) { var bytes = new MemoryStream(); stream.CopyTo(bytes); lines.Add(name + "\tok\t" + Convert.ToBase64String(bytes.ToArray())); }
+          }
+        } catch (Exception e) { lines.Add(name + "\tno\tunreadable (" + e.GetType().Name + ")"); }
+      }
+    } finally { foreach (var h in held) h.Dispose(); }
+    return lines;
+  }
+}`;
+
+/**
+ * Windows's PO-5 read (review 30 C1): checks and reads every record through one handle each, in one Windows
+ * PowerShell run (`TREE_READER`). A failed folder throws; a record that fails comes back `untrusted`; only a record
+ * Windows reports not found counts as gone. `signal` stops the run; `holdMs` pauses between a record's check and its
+ * read (a test's seam).
+ */
+export async function windowsTrees(root: string, signal?: AbortSignal, holdMs = 0): Promise<VerifiedTree[]> {
+  const folders = [join(root, ".shadow"), join(root, ".shadow", "v2"), treesDir(root)];
+  const decoded = (text: string) => `[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${Buffer.from(text, "utf8").toString("base64")}'))`;
+  const script = `$ErrorActionPreference='Stop'; Add-Type -TypeDefinition (${decoded(TREE_READER)}); [SaTreeRead]::Read([string[]](ConvertFrom-Json (${decoded(JSON.stringify(folders))})), ${Math.max(0, Math.floor(holdMs))})`;
+  const lines = (await powershell(script, signal)).split(/\r?\n/).filter(Boolean);
+  if (lines[0] === "missing") return [];
+  const trees: VerifiedTree[] = [];
+  for (const line of lines) {
+    const folder = /^folder (\d) (.+)$/.exec(line);
+    if (folder) throw new Error(`the army's folder ${folders[Number(folder[1])]} is not the owner's alone: ${folder[2]}`);
+    const [name = "", state, detail] = line.split("\t");
+    if (!name.endsWith(".jsonl")) throw new Error(`unexpected output from the record check: ${line.slice(0, 80)}`);
+    const id = name.slice(0, -".jsonl".length);
+    if (state === "gone") continue;
+    trees.push(state === "ok" ? { id, lines: parseTreeFile(Buffer.from(detail ?? "", "base64").toString("utf8")) } : { id, lines: [], untrusted: detail || "unreadable" });
+  }
+  return trees;
+}
+
+/** A plain folder of the owner's own that no other user can write: not a link, junction or reparse point (PO-5). */
+async function checkFolder(path: string): Promise<"missing" | "ok"> {
+  let stat;
+  try { stat = await lstat(path); } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return "missing";
+    throw error;
+  }
+  if (stat.isSymbolicLink() || !stat.isDirectory()) throw new Error(`the army's folder ${path} is a link or not a folder`);
+  if (posix && (stat.uid !== process.getuid!() || (stat.mode & 0o022) !== 0)) throw new Error(`the army's folder ${path} is not the owner's alone`);
+  return "ok";
+}
+
+/** A tree entry as read: its lines, or why it couldn't be trusted (then nothing is ended on it, and it is kept). */
+export interface VerifiedTree { id: string; lines: TreeLine[]; untrusted?: string }
+
+/**
+ * The tree entries under `.shadow/v2/trees/`, read only through PO-5's checked folders: each folder on the way must
+ * be a plain folder of the owner's, and each entry a regular file of the owner's with one link that no other user
+ * can write, opened without following a link. On Windows, with no `trust` given, `windowsTrees` reads them; a test's
+ * `trust` adds checks to its fake files. A failed folder check throws, so nothing is ended on entries there is no
+ * basis to trust; an entry that fails, or isn't reached before `signal`, comes back `untrusted`, with no lines. Only
+ * an entry confirmed gone (`ENOENT`) is left out (review 30 C11).
+ */
+export async function readVerifiedTrees(root: string, trust?: TrustCheck | null, signal?: AbortSignal): Promise<VerifiedTree[]> {
+  if (!posix && trust === undefined) return windowsTrees(root, signal);
+  const folders = [join(root, ".shadow"), join(root, ".shadow", "v2"), treesDir(root)];
+  for (const folder of folders) {
+    if (await checkFolder(folder) === "missing") return [];
+  }
+  // `.shadow/` keeps the checkout's ACL; PO-5 narrows the ACL from `.shadow/v2/` down.
+  const failed = await trust?.(folders.map((path, index) => ({ path, acl: index > 0 }))) ?? [];
+  failed.forEach((reason, index) => { if (reason) throw new Error(`the army's folder ${folders[index]} is not the owner's alone: ${reason}`); });
+  const directory = treesDir(root);
+  const trees: VerifiedTree[] = [];
+  for (const name of (await readdir(directory)).filter((one) => one.endsWith(".jsonl"))) {
+    const id = name.slice(0, -".jsonl".length);
+    const path = join(directory, name);
+    const untrusted = (reason: string) => { trees.push({ id, lines: [], untrusted: reason }); };
+    const failure = (error: unknown) => `couldn't be read (${(error as NodeJS.ErrnoException).code ?? "error"})`;
+    if (signal?.aborted) { untrusted("not checked within the sweep's limit"); continue; }
+    let before;
+    try { before = await lstat(path); } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") untrusted(failure(error)); // ENOENT: removed since the listing.
+      continue;
+    }
+    if (before.isSymbolicLink() || !before.isFile()) { untrusted("a link or not a file"); continue; }
+    const handle = await open(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0)).catch(() => undefined);
+    if (!handle) { untrusted("couldn't be opened"); continue; }
+    try {
+      const after = await handle.stat();
+      if (after.ino !== before.ino || after.dev !== before.dev) { untrusted("swapped while it was opened"); continue; }
+      if (after.nlink !== 1) { untrusted("has another link"); continue; }
+      if (posix && (after.uid !== process.getuid!() || (after.mode & 0o022) !== 0)) { untrusted("not the owner's alone"); continue; }
+      const [reason] = await trust?.([{ path, acl: true }]) ?? [];
+      if (reason) { untrusted(reason); continue; }
+      trees.push({ id, lines: parseTreeFile(await handle.readFile("utf8")) });
+    } catch (error) { untrusted(failure(error)); } finally { await handle.close().catch(() => {}); }
+  }
+  return trees;
+}
+
+type Target = Extract<TreeLine, Identity>;
+interface Entry {
+  id: string;
+  targets: Target[];
+  named: Map<number, string | undefined>;
+  remaining: Target[];
+  declined: Set<number>;
+  unknown: Set<number>;
+  /** Processes whose end ran past its limit: whether it signalled them is unknown, so they stay unresolved. */
+  unresolved: Set<number>;
+  failed: string[];
+}
+
+const plural = (count: number, one: string) => `${count} ${one}${count === 1 ? "" : "es"}`;
 
 /**
  * PO-16's sweep: ends every tree whose entry belongs to a post office that is no longer running, judged by the
- * entry's pid and start time. A process is ended only while its recorded identity still matches, never for a
- * session or process-group id alone; a pid that another process now holds is left running.
+ * entry's pid and start time. A process is ended only through `endIdentity`, bound to its recorded identity, never
+ * for a session or process-group id alone. A probe that can't tell keeps the entry, as does any cleanup that fails.
+ * Every entry gets its first attempt before any is polled, and the whole sweep, reading the entries included, keeps
+ * to PO-10's 10 s: no operation starts once the budget is spent, and one that runs late is stopped (review 30 C5).
  */
-export async function sweepTrees(root: string, ops: SweepOps, limitMs = SWEEP_LIMIT_MS): Promise<SweepReport> {
-  try { return await sweepAll(root, ops, limitMs); } finally { await ops.close?.(); }
-}
-
-/** An operation run only before `until`, and bounded by it; past it, `fallback` and the operation is never started (C10). */
-function boundedBy(now: () => number) {
-  return <T>(work: (until: number) => Promise<T>, fallback: T, until: number): Promise<T> =>
-    now() < until ? within(Promise.resolve(until).then(work), fallback, until, now) : Promise.resolve(fallback);
-}
-
-/** The file operations on a tree's `.incomplete` marker: injected, so a failed or stalled one can be tested (C9, C10). */
-export interface MarkerFiles {
-  read(path: string): Promise<string>;
-  /** Replaces the marker whole, or not at all: a failed or interrupted replacement leaves the last committed one (C9). */
-  replace(path: string, text: string): Promise<void>;
-  /** Removes it; one already gone is removed. */
-  remove(path: string): Promise<void>;
-}
-
-export const markerFiles: MarkerFiles = {
-  read: (path) => readFile(path, "utf8"),
-  // Written and flushed beside the marker, then renamed over it: the marker is always the old text or the new.
-  replace: async (path, text) => {
-    const temporary = `${path}.${process.pid}.tmp`;
-    try {
-      const file = await open(temporary, "w", 0o600);
-      try { await file.writeFile(text, "utf8"); await file.sync(); } finally { await file.close(); }
-      await rename(temporary, path);
-    } catch (error) { await unlink(temporary).catch(() => {}); throw error; }
-  },
-  remove: (path) => unlink(path).catch((error) => { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }),
-};
-
-/**
- * Identities an earlier sweep couldn't confirm the descendants of: none without a marker, `null` (unresolved, kept)
- * when it can't be read or is damaged. The sweep removes a marker rather than empty it, and ends every line with a
- * newline: an empty or cut-off one is damaged, never an empty list (C9).
- */
-async function readIncomplete(path: string, files: MarkerFiles): Promise<Identity[] | null> {
-  let text: string;
-  try { text = await files.read(path); } catch (error) { return (error as NodeJS.ErrnoException).code === "ENOENT" ? [] : null; }
-  if (!text.endsWith("\n")) return null;
-  const lines = text.split("\n").filter((line) => line.trim() !== "").map(parseTreeLine);
-  return lines.length > 0 && lines.every((line): line is Extract<TreeLine, Identity> => line !== undefined && isProcess(line)) ? lines : null;
-}
-
-async function sweepAll(root: string, ops: SweepOps, limitMs: number): Promise<SweepReport> {
+export async function sweepTrees(root: string, ops: SweepOps): Promise<SweepReport> {
   const now = ops.now ?? (() => performance.now());
-  const report: SweepReport = { running: 0, swept: 0, ended: [], left: [], unhandled: 0, unverified: 0 };
-  const bounded = boundedBy(now);
-  const files = ops.marker ?? markerFiles;
-  // Reading and verifying the records has a limit of its own, like each tree, its file reads included (C10): a
-  // listing not done by then ends nothing, and every record stays for the next sweep.
-  const readUntil = now() + limitMs;
-  const trees = await bounded(() => readTrees(root, (path, stats) => bounded((until) => ops.owned(path, stats, until), false, readUntil)), null, readUntil);
-  if (trees === null) report.unhandled++;
-  for (const { id, lines, verified } of trees ?? []) {
-    // A record anyone else could have written or swapped is no evidence to end a process on (PO-5, PO-16).
-    if (!verified) { report.unverified++; report.unhandled++; continue; }
+  const deadline = now() + SWEEP_LIMIT_MS - STOP_GRACE_MS;
+  const budget = () => Math.min(OP_LIMIT_MS, deadline - now());
+  const probe = async (pid: number): Promise<Probe> => {
+    const result = await bounded((signal) => ops.probe(pid, signal).catch((): Probe => "unknown"), budget());
+    return typeof result === "string" ? "unknown" : result.value;
+  };
+  const report: SweepReport = { running: 0, swept: 0, ended: [], left: [], unhandled: 0, kept: [] };
+  const entries: Entry[] = [];
+
+  const reading = await bounded((signal) => readVerifiedTrees(root, ops.trust, signal), deadline - now());
+  if (typeof reading === "string") throw new Error(`the army's tree entries couldn't be checked within the sweep's ${SWEEP_LIMIT_MS / 1000} s; nothing was ended`);
+  await Promise.all(reading.value.map(async ({ id, lines, untrusted }) => { try {
+    if (untrusted) { report.kept.push({ id, reason: `the entry isn't the owner's alone (${untrusted}); nothing was ended on it` }); return; }
     const postOffice = lines.find((line) => line.kind === "post-office");
-    if (!postOffice || !("pid" in postOffice)) continue; // A file with no post office line can't be judged.
-    // Each tree has its own deadline, and every operation on it, a pending one included, ends by then (PO-10, C10).
-    const deadline = now() + limitMs;
-    const startTimeOf = (pid: number, until = deadline) => bounded((by) => ops.startTimeOf(pid, by), null, until);
-    const commandOf = (pid: number, until = deadline) => bounded(async () => ops.commandOf?.(pid).catch(() => undefined), undefined, until);
-    const office = await startTimeOf(postOffice.pid);
-    if (office === null) { report.left.push({ pid: postOffice.pid }); continue; } // Unknown: kept and reported.
-    if (compareStart(postOffice, office) !== "different") { report.running++; continue; }
-    let unhandled = 0;
+    if (!postOffice || !("pid" in postOffice)) { report.kept.push({ id, reason: "no post office line" }); return; }
+    const owner = await probe(postOffice.pid);
+    const office = told(postOffice, owner);
+    if (office === "same") { report.running++; return; }
+    if (office === "unsure") { report.kept.push({ id, reason: "the post office's state couldn't be told" }); return; }
+    const entry: Entry = { id, targets: [], named: new Map(), remaining: [], declined: new Set(), unknown: new Set(), unresolved: new Set(), failed: [] };
     for (const line of lines) {
       if (line.kind !== "job") continue;
-      if (ops.removeJob && ops.endCoalition) { await bounded(() => ops.removeJob!(line.label).catch(() => {}), undefined, deadline); await bounded(() => ops.endCoalition!(line.coalition).catch(() => {}), undefined, deadline); } else unhandled++;
+      if (!ops.removeJob || !ops.endCoalition) { report.unhandled++; entry.failed.push(`job ${line.label} can't be ended here`); continue; }
+      const steps = [[`job ${line.label}`, () => ops.removeJob!(line.label)], [`coalition ${line.coalition}`, () => ops.endCoalition!(line.coalition)]] as const;
+      for (const [what, step] of steps) {
+        const done = await bounded(() => step().then(() => true, () => false), budget());
+        if (typeof done === "string" || !done.value) entry.failed.push(`${what} couldn't be ended`);
+      }
     }
     // Windows: nothing in the job is left; only a harness git command's entry runs outside it.
-    const targets = lines.filter(isProcess).filter((line) => ops.platform !== "win32" || line.kind === "git")
-      .filter((line, index, all) => all.findIndex((other) => other.pid === line.pid && other.startTime === line.startTime && other.creationTime === line.creationTime) === index);
-    const compared = async (until?: number) => Promise.all(targets.map(async (target) => ({ target, match: judge(target, await startTimeOf(target.pid, until)) })));
-    const matching = async () => (await compared()).filter(({ match }) => match === "same").map(({ target }) => target);
-    const named = new Map<number, string | undefined>();
-    // A tree an earlier sweep left incomplete stays unresolved, its entry kept, until this sweep ends it whole or
-    // nothing it may have left still runs: its parent having gone proves nothing about its descendants (C9).
-    // Its reads and writes are bounded by the tree's deadline too: a stalled one reads as unreadable or unwritten (C10).
-    const marker = join(treesDir(root), `${id}.incomplete`);
-    const earlier = await bounded(() => readIncomplete(marker, files), null, deadline);
-    // After a write that didn't finish in time, none other is made in this sweep: it may still land, and must never
-    // land over a later one. The marker then keeps what it held, a superset of what must be kept.
-    let stalled = false;
-    const save = async (targets: Iterable<Identity>, until: number) => {
-      const text = [...targets].map((target) => `${JSON.stringify({ kind: "git", pid: target.pid, startTime: target.startTime, ...(target.creationTime === undefined ? {} : { creationTime: target.creationTime }) })}\n`).join("");
-      if (stalled) return false;
-      const saved = await bounded<boolean | undefined>(() => (text !== "" ? files.replace(marker, text) : files.remove(marker)).then(() => true, () => false), undefined, until);
-      if (saved === undefined) stalled = true;
-      return saved === true;
-    };
-    // The trees the marker on disk names. A tree is added before its end starts, so a crash or a failed write after
-    // that start never leaves the next sweep with only its vanished parent's record (C9).
-    const recorded = new Map((earlier ?? []).map((target) => [target.pid, target] as const));
-    const unsaved = new Set<number>();
-    // Trees whose end left descendants unconfirmed, and trees ended and confirmed whole, in this sweep.
-    const incomplete = new Map<number, Identity>();
-    const complete = new Set<number>();
-    for (let remaining = await matching(); remaining.length > 0 && now() < deadline; remaining = await matching()) {
-      for (const target of remaining) {
-        if (!named.has(target.pid)) named.set(target.pid, await commandOf(target.pid));
-        // The identity is checked again just before the signal: the pid may have been reused since the listing.
-        if (judge(target, await startTimeOf(target.pid)) !== "same") continue;
-        const tree = target.kind === "git";
-        if (tree && !recorded.has(target.pid)) {
-          // No end starts on a tree the next sweep might not know of: it is kept, running, and reported.
-          if (unsaved.has(target.pid) || earlier === null || !await save([...recorded.values(), target], deadline)) { if (!unsaved.has(target.pid)) { unsaved.add(target.pid); unhandled++; } continue; }
-          recorded.set(target.pid, target);
-        }
-        const result = await bounded((until) => ops.endProcess(target, tree, until).catch(() => "incomplete" as const), "incomplete" as const, deadline);
-        if (tree && result === "incomplete") { incomplete.set(target.pid, target); complete.delete(target.pid); } else { incomplete.delete(target.pid); complete.add(target.pid); }
+    entry.targets = lines.filter(isProcess).filter((line) => ops.platform !== "win32" || line.kind === "git")
+      .filter((line, index, all) => all.findIndex((other) => other.pid === line.pid && other.startTime === line.startTime) === index);
+    entries.push(entry);
+  } catch (error) { report.kept.push({ id, reason: `the entry couldn't be handled: ${(error as Error).message}` }); } })); // One bad entry never stops the others.
+
+  /** The entry's targets that still run as recorded; one whose probe can't tell is noted as unknown. */
+  const matching = async (entry: Entry): Promise<Target[]> => {
+    const states = await Promise.all(entry.targets.map((target) => probe(target.pid)));
+    entry.unknown = new Set(entry.targets.filter((target, index) => told(target, states[index]!) === "unsure").map((target) => target.pid));
+    return entry.targets.filter((target, index) => told(target, states[index]!) === "same");
+  };
+  const open = (entry: Entry, target: Target) => !entry.declined.has(target.pid) && !entry.unresolved.has(target.pid);
+  const attempt = async (entry: Entry) => {
+    await Promise.all(entry.remaining.filter((target) => open(entry, target)).map(async (target) => {
+      if (!entry.named.has(target.pid)) {
+        const command = await bounded((signal) => ops.commandOf?.(target.pid, signal).catch(() => undefined) ?? Promise.resolve(undefined), budget());
+        entry.named.set(target.pid, typeof command === "string" ? undefined : command.value);
       }
-      await ops.wait(Math.min(100, Math.max(0, deadline - now())));
-    }
-    const lastUntil = Math.max(deadline, now()) + limitMs / LAST_CHECK_SHARE;
-    const last = await compared(lastUntil);
-    const unresolved = new Map(incomplete);
-    for (const target of earlier ?? []) {
-      if (unresolved.has(target.pid) || complete.has(target.pid)) continue;
-      if (await bounded(async (until) => ops.leftOf ? ops.leftOf(target, until).catch(() => null) : null, null, lastUntil) !== 0) unresolved.set(target.pid, target);
-    }
-    if (earlier === null) unhandled++; // An unreadable marker: nothing can resolve it here.
-    for (const pid of unresolved.keys()) if (!named.has(pid)) named.set(pid, undefined);
-    const left = new Set([...last.filter(({ match }) => match !== "different").map(({ target }) => target.pid), ...unresolved.keys()]);
-    for (const { target, match } of last) if (match === "unsure" && !named.has(target.pid)) named.set(target.pid, await commandOf(target.pid, lastUntil));
-    const swept = (pid: number): SweptProcess => ({ pid, ...(named.get(pid) === undefined ? {} : { command: redact(named.get(pid)) as string }) });
-    for (const pid of named.keys()) (left.has(pid) ? report.left : report.ended).push(swept(pid));
-    if (earlier !== null) {
-      // Kept for the next sweep. A marker that can't be written leaves the entry unhandled and the marker as it was,
-      // naming every tree whose end started: never forgotten.
-      if (!await save(unresolved.values(), lastUntil)) unhandled++;
-    }
-    report.unhandled += unhandled;
-    if (left.size === 0 && unhandled === 0) {
-      // The entry's removal has the same bound: one not done in time is unhandled, and the next sweep finds it again.
-      if (await bounded(() => unlink(join(treesDir(root), `${id}.jsonl`)).then(() => true, (error) => (error as NodeJS.ErrnoException).code === "ENOENT"), false, lastUntil)) report.swept++; else report.unhandled++;
+      const result = await bounded((signal) => ops.endIdentity(target, target.kind === "git", signal).catch((): EndResult | "failed" => "failed"), budget());
+      if (result === "late" || (result !== "skipped" && result.value === "incomplete")) entry.unresolved.add(target.pid);
+      else if (result !== "skipped" && result.value === "declined") entry.declined.add(target.pid);
+    }));
+  };
+  const live = (entry: Entry) => entry.remaining.some((target) => open(entry, target));
+
+  await Promise.all(entries.map(async (entry) => { entry.remaining = await matching(entry); await attempt(entry); })); // Every first attempt before any polling.
+  for (let active = entries; ;) {
+    await Promise.all(active.map(async (entry) => { entry.remaining = await matching(entry); }));
+    active = active.filter(live);
+    if (active.length === 0 || now() >= deadline) break;
+    await ops.wait(Math.min(100, Math.max(0, deadline - now())));
+    if (now() >= deadline) break;
+    await Promise.all(active.map(attempt));
+  }
+
+  for (const entry of entries) {
+    const still = new Set(entry.remaining.map((target) => target.pid));
+    const swept = (pid: number): SweptProcess => ({ pid, ...(entry.named.get(pid) === undefined ? {} : { command: redact(entry.named.get(pid)) as string }) });
+    // A process whose last probe couldn't tell, or whose end ran late, is unresolved: reported as left, never as ended.
+    const unsure = new Set([...entry.unknown, ...entry.unresolved]);
+    for (const pid of entry.named.keys()) (still.has(pid) || unsure.has(pid) ? report.left : report.ended).push(swept(pid));
+    for (const pid of unsure) if (!entry.named.has(pid)) report.left.push(swept(pid));
+    const declined = [...still].filter((pid) => entry.declined.has(pid)).length;
+    const running = [...still].filter((pid) => !entry.declined.has(pid) && !entry.unresolved.has(pid)).length;
+    if (declined > 0) entry.failed.push(`${plural(declined, "process")} couldn't be ended by identity on this machine; left running`);
+    if (running > 0) entry.failed.push(`${plural(running, "process")} still running after the sweep's ${SWEEP_LIMIT_MS / 1000} s`);
+    if (entry.unresolved.size > 0) entry.failed.push(`${plural(entry.unresolved.size, "process")} whose end didn't finish within its limit`);
+    if (entry.unknown.size > 0) entry.failed.push(`${plural(entry.unknown.size, "process")} whose state couldn't be told`);
+    if (entry.failed.length > 0) { report.kept.push({ id: entry.id, reason: entry.failed.join("; ") }); continue; }
+    try { await unlink(join(treesDir(root), `${entry.id}.jsonl`)); report.swept++; } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") report.swept++;
+      else report.kept.push({ id: entry.id, reason: `the entry couldn't be removed: ${(error as NodeJS.ErrnoException).code ?? "error"}` });
     }
   }
   return report;
 }
 
 /**
- * A Linux process's start time from its `/proc/<pid>/stat` text: `undefined` once it has ended (a zombie or dead
- * process, which only its parent has yet to collect), `null` when the text can't be read as a stat line (unknown).
+ * Linux's bound end: `sa-contain end <pid> <starttime>` checks the start time and signals through one pidfd. Its
+ * exit 0 means it signalled the process (or found it gone or replaced); any other status, or no helper, means it
+ * sent nothing, so the end is declined. A group (`tree`) is declined, nothing sent: Linux signals a group by its
+ * number alone, which can't be bound to the leader's identity, so the git entry is kept and reported (PO-11).
+ * `signal` kills the helper; the promise settles only once it has exited.
  */
-export function startTimeFromStat(pid: number, text: string): number | undefined | null {
-  const stat = parseStat(pid, text);
-  if (!stat) return null;
-  const state = text[text.lastIndexOf(")") + 2];
-  return state === "Z" || state === "X" ? undefined : stat.startTime;
+export async function endThroughHelper(target: Identity, tree: boolean, helper: string = helperPath(), signal?: AbortSignal): Promise<EndResult> {
+  if (tree) return "declined";
+  try { await access(helper, constants.X_OK); } catch { return "declined"; }
+  const args = ["end", String(target.pid), String(target.startTime)];
+  return new Promise<EndResult>((done) => {
+    const child = spawn(helper, args, { stdio: ["ignore", "ignore", "ignore", "pipe"] });
+    const stop = () => child.kill("SIGKILL");
+    signal?.addEventListener("abort", stop, { once: true });
+    child.once("error", () => { if (child.pid === undefined) done("declined"); }); // Never started.
+    child.once("close", (code) => { signal?.removeEventListener("abort", stop); done(code === 0 && !signal?.aborted ? "ended" : "declined"); });
+  });
 }
 
-const pause = (ms: number) => new Promise<void>((done) => setTimeout(done, ms));
-
 /**
- * The real machine's operations for one sweep: Linux through `/proc`; Windows through one PowerShell helper session,
- * started once and closed at the sweep's end, and one process handle per end. macOS needs PO-17's helper.
+ * The real machine's operations. Windows binds each end to the process's handle (PO-19's process operation is not
+ * built yet; this runs PowerShell by its absolute path). Linux probes through `/proc` and ends through the helper's
+ * pidfd (`endThroughHelper`); without the helper it declines, since a pid alone may since name another process (PO-11).
+ * macOS needs PO-17's helper.
  */
-export function systemOps(platform: NodeJS.Platform = process.platform): SweepOps {
+export function systemOps(platform: NodeJS.Platform = process.platform, helper: string = helperPath()): SweepOps {
   if (platform === "linux") {
     return {
-      platform, wait: pause, owned: posixOwned,
-      startTimeOf: async (pid) => {
-        try { return startTimeFromStat(pid, await readFile(`/proc/${pid}/stat`, "latin1")); } catch (error) { return ["ENOENT", "ESRCH"].includes((error as NodeJS.ErrnoException).code ?? "") ? undefined : null; }
+      platform, wait: pause,
+      probe: async (pid) => {
+        let text: string;
+        try { text = await readFile(`/proc/${pid}/stat`, "latin1"); } catch (error) {
+          return ["ENOENT", "ESRCH"].includes((error as NodeJS.ErrnoException).code ?? "") ? "absent" : "unknown";
+        }
+        // A zombie (Z) or dead (X) process has ended: only its parent has yet to collect it.
+        if ("ZX".includes(text[text.lastIndexOf(")") + 2] ?? "?")) return "absent";
+        return parseStat(pid, text)?.startTime ?? "unknown";
       },
-      commandOf: async (pid) => (await readFile(`/proc/${pid}/cmdline`, "latin1")).replaceAll("\0", " ").trim(),
-      // Node has no pidfd: the identity is checked just before the signal (above), not on a handle.
-      // A group's SIGKILL reaches every member at once; ESRCH means no member is left.
-      endProcess: async ({ pid }, tree) => {
-        try { process.kill(tree ? -pid : pid, "SIGKILL"); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error; }
-        return "ended";
-      },
-      // An earlier incomplete group: none left once no process is in it. Still in use, its pid can't be reused (C9).
-      leftOf: async ({ pid }) => {
-        try { process.kill(-pid, 0); return 1; } catch (error) { const code = (error as NodeJS.ErrnoException).code; return code === "ESRCH" ? 0 : code === "EPERM" ? 1 : null; }
-      },
+      commandOf: async (pid, signal) => (await readFile(`/proc/${pid}/cmdline`, { encoding: "latin1", signal })).replaceAll("\0", " ").trim(),
+      endIdentity: (target, tree, signal) => endThroughHelper(target, tree, helper, signal),
     };
   }
   if (platform === "win32") {
-    // Each call takes its tree's deadline: work not sent by then never is, and work in flight then is cancelled (C10).
-    const session = openSweepSession();
+    // `signal` kills PowerShell; `execFile` settles only once it has exited.
+    const ps = async (script: string, signal?: AbortSignal) => (await powershell(script, signal)).trim();
+    // One helper session per call, ended when the call's signal aborts: its pending answer is then "unknown".
+    const session = async <T>(signal: AbortSignal | undefined, call: (helper: SweepSession) => Promise<T>): Promise<T> => {
+      const helper = openSweepSession();
+      const stop = () => helper.close();
+      signal?.addEventListener("abort", stop, { once: true });
+      try { return await call(helper); } finally { signal?.removeEventListener("abort", stop); helper.close(); }
+    };
     return {
-      platform, wait: pause, owned: (path, stats, until) => ownedByCurrentUser(path, stats, session, until), close: () => session.close(),
-      // The exact FILETIME from GetProcessTimes, as the supervisor's listing records it (PO-11).
-      startTimeOf: (pid, until) => probeWindowsProcess(pid, session, until),
-      // A tree is complete only when the helper ended and confirmed every descendant and the parent on their handles.
-      endProcess: async ({ pid, creationTime }, tree, until) => (await endWindowsProcess(pid, creationTime, tree, session, until)) === "ended" || !tree ? "ended" : "incomplete",
-      // No leftOf yet: its live test still reads 0 while an orphan runs, so an incomplete tree stays kept (C9).
+      platform, wait: pause,
+      // PO-16: the exact creation time (a FILETIME string), so an old millisecond record never matches.
+      probe: async (pid, signal) => {
+        const time = await session(signal, (helper) => probeWindowsProcess(pid, helper));
+        return time === undefined ? "absent" : time ?? "unknown";
+      },
+      commandOf: async (pid, signal) => (await ps(`(Get-CimInstance Win32_Process -Filter 'ProcessId=${pid}').CommandLine`, signal)) || undefined,
+      // The helper opens the handle first and checks the exact creation time on it before ending through it; a tree
+      // whose descendants it couldn't all confirm ended is "incomplete", and the entry is kept.
+      endIdentity: async (target, tree, signal) => {
+        const result = await session(signal, (helper) => endWindowsProcess(target.pid, target.creationTime, tree, helper));
+        if (result === "unknown") throw new Error("the process's state couldn't be told");
+        return result === "incomplete" ? "incomplete" : "ended";
+      },
     };
   }
   throw new Error(`The sweep has no operations for ${platform} yet: macOS needs PO-17's helper (M1b-18).`);

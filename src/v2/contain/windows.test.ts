@@ -7,6 +7,9 @@ import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import { windowsOnly } from "../windowsOnly.testutil.js";
 import { DEFAULT_EXIT_GRACE_MS, endWindowsProcess, exitGraceFor, listingFrom, openSweepSession, ownedByCurrentUser, probeWindowsProcess, spawnManagedProcess, systemDirectoryOf, systemPowerShell, windowsLeft, type ManagedProcess, type TreeListing } from "./windows.js";
 
+// These drive the Windows supervisor itself; the shared windowsOnly also runs on Linux since M1b-15.
+const windowsOnly = it.runIf(process.platform === "win32");
+
 const sessions: ManagedProcess[] = [];
 const directories: string[] = [];
 const stray: number[] = [];
