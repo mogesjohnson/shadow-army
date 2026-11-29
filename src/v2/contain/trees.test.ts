@@ -113,7 +113,7 @@ describe("tree records (PO-16, M1-AC16)", () => {
 });
 
 describe("the failure path (PO-15, M1-AC19)", () => {
-  const sudo: Leftover = { pid: 4242, startTime: 9, command: "sudo make install --password=abc Bearer sk-ant-0123456789abcdef" };
+  const sudo: Leftover = { pid: 4242, startTime: 9, command: "sudo make install --password=hunter2hunter2 Bearer sk-ant-0123456789abcdef" };
   /** Fake processes by pid: `end` removes the ones named in `endable`, as a signal the owner's user may not send would not. */
   function fakeOps(alive: Record<number, number>, endable = true): ProcessOps & { ended: number[][] } {
     const ended: number[][] = [];
@@ -126,12 +126,12 @@ describe("the failure path (PO-15, M1-AC19)", () => {
 
   it("says what failed and names each leftover, with its command line redacted", () => {
     const message = containmentFailedMessage("Iron", { leftovers: [sudo] });
-    expect(message).toBe("Containment failed for Iron: 1 process couldn't be ended (4242 sudo make install --password=[REDACTED] Bearer [REDACTED]). Iron is down and won't restart by itself.");
+    expect(message).toBe("Containment failed for Iron: 1 process couldn't be ended (4242 sudo make install --password=[redacted] Bearer [redacted]). Iron is down and won't restart by itself.");
     expect(containmentFailedMessage("Iron", { leftovers: [sudo, { ...sudo, pid: 4243, command: "a\nb" }] })).toContain("2 processes couldn't be ended (4242 sudo");
     expect(containmentFailedMessage("Iron", { leftovers: [sudo, { ...sudo, pid: 4243, command: "a\nb" }] })).toContain(", 4243 a b)");
     expect(containmentFailedMessage("Iron", { leftovers: "unknown" })).toBe("Containment failed for Iron: processes the CLI started may still be running. Iron is down and won't restart by itself.");
     expect(containmentFailedMessage("Iron", { leftovers: [] })).toContain("may still be running");
-    expect(containmentFailedMessage("Iron", { reason: "the tree entry couldn't be written: EACCES Bearer abc123" })).toBe("Containment failed for Iron: the tree entry couldn't be written: EACCES Bearer [REDACTED]. Iron is down and won't restart by itself.");
+    expect(containmentFailedMessage("Iron", { reason: "the tree entry couldn't be written: EACCES Bearer abc123" })).toBe("Containment failed for Iron: the tree entry couldn't be written: EACCES Bearer [redacted]. Iron is down and won't restart by itself.");
     expect(containmentFailedMessage("Iron", { leftovers: [{ ...sudo, command: "x".repeat(500) }] }).length).toBeLessThan(330);
   });
 
