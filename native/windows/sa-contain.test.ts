@@ -187,5 +187,6 @@ setInterval(() => {}, 1000);\n`);
     (await g.socket).write("close\n");
     await g.next("closed");
     expect(alive(grandchild)).toBe(false);
+    expect(await g.code).toBe(0); // the guardian has exited before afterAll removes its folder
   });
 });
