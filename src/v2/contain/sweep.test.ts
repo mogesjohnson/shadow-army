@@ -41,7 +41,7 @@ describe("the sweep (PO-16, M1-AC16)", () => {
     const report = await sweepTrees(root, ops);
     expect(report).toMatchObject({ running: 1, swept: 1, left: [], unhandled: 0, kept: [] });
     expect(report.ended.map((one) => one.pid).sort()).toEqual([4, 5, 6]);
-    expect(report.ended[0]!.command).toBe(`cmd-${report.ended[0]!.pid} Bearer [REDACTED]`);
+    expect(report.ended[0]!.command).toBe(`cmd-${report.ended[0]!.pid} Bearer [redacted]`);
     expect(calls.sort()).toEqual(["end 4", "end 5", "end 6"]);
     expect((await readTrees(root)).map((tree) => tree.id)).toEqual(["live"]);
   });
@@ -363,7 +363,7 @@ describe("the one-shot entry (PO-16)", () => {
       expect(JSON.parse(lines[0]!)).toEqual({ running: 0, swept: 0, ended: [], left: [], unhandled: 0, kept: [] });
       await (await TreeRecord.create(root, "t", { pid: 3, startTime: 30 })).add({ kind: "cli", pid: 5, startTime: 50 });
       expect(await main([root], (line) => lines.push(line), fakeOps({ 5: 50 }, "linux", [5]).ops)).toBe(1);
-      expect(JSON.parse(lines[1]!).left).toEqual([{ pid: 5, command: "cmd-5 Bearer [REDACTED]" }]);
+      expect(JSON.parse(lines[1]!).left).toEqual([{ pid: 5, command: "cmd-5 Bearer [redacted]" }]);
     } finally { rmSync(root, { recursive: true, force: true }); }
   }, 20_000);
 
