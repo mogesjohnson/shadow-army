@@ -71,8 +71,8 @@ describe("build-native-darwin", () => {
       expect(existsSync(join(cwd, OUT_DIR, "sa-contain"))).toBe(false);
       // A compile that "succeeds" but leaves no Mach-O is never published.
       const fake = (_cmd: string, args: string[]) => {
-        const out = args[args.indexOf("-o") + 1];
-        if (out) writeFileSync(out, "not a binary");
+        const at = args.indexOf("-o"); // absent in the `cc --version` probe
+        if (at >= 0) writeFileSync(args[at + 1], "not a binary");
         return { status: 0 };
       };
       expect(main({ platform: "darwin", cwd, run: fake, error: () => {} })).toBe(1);
