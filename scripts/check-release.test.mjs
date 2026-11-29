@@ -2,7 +2,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
-import { bundledPackages, checkAdvisories, checkLicenses, compareTrees, DEFAULT_LICENSES, formatSums, hashTree, licenseAllowed, listFiles, main, parseSums, releaseNotesList, SUMS_NAME, verifySums } from "./check-release.mjs";
+import { bundledPackages, compareToSums, checkAdvisories, checkLicenses, compareTrees, DEFAULT_LICENSES, formatSums, hashTree, licenseAllowed, listFiles, main, parseSums, releaseNotesList, SUMS_NAME, verifySums } from "./check-release.mjs";
 
 const dirs = [];
 function tree(files) {
@@ -109,6 +109,13 @@ describe("bundled dependencies (PO-13, PO-20)", () => {
     expect(checkAdvisories({ vulnerabilities: { vitest: { severity: "critical" } } }, bundled)).toEqual([]);
   });
 
+  it("fails closed on a mixed AND/OR license with grouping and on a broken audit report", () => {
+    expect(licenseAllowed("(MIT OR ISC) AND GPL-3.0-only", DEFAULT_LICENSES)).toBe(false);
+    const bundled = bundledPackages(lock);
+    expect(checkAdvisories({ error: { code: "ENOAUDIT" } }, bundled)).toHaveLength(1);
+    expect(checkAdvisories({}, bundled)).toHaveLength(1);
+  });
+
   it("lists every bundled dependency with version and license for the notes", () => {
     expect(releaseNotesList(bundledPackages(lock).slice(0, 1))).toBe("- @scope/pkg 1.0.0 (ISC)\n");
   });
@@ -120,6 +127,11 @@ describe("command line (M1-AC21)", () => {
     writeFileSync(f, JSON.stringify({ packages: { "": {}, ...packages } }));
     return f;
   };
+  const noVulns = (dir) => {
+    const f = join(dir, "none.json");
+    writeFileSync(f, JSON.stringify({ vulnerabilities: {} }));
+    return ["--audit", f];
+  };
   const node = (script) => [process.execPath, "-e", script];
   const good = 'require("fs").writeFileSync(process.env.SA_RELEASE_OUT+"/bin","same")';
   const flaky = 'require("fs").writeFileSync(process.env.SA_RELEASE_OUT+"/bin",String(Math.random()))';
@@ -127,15 +139,15 @@ describe("command line (M1-AC21)", () => {
   it("passes a reproducible build, writes and verifies SHA256SUMS and the notes list", () => {
     const dir = tree({});
     const lock = lockFile(dir, { "node_modules/zod": { version: "4", license: "MIT" } });
-    expect(main(["--out", join(dir, "o"), "--lock", lock, "--", ...node(good)])).toBe(0);
+    expect(main(["--out", join(dir, "o"), "--lock", lock, ...noVulns(dir), "--", ...node(good)])).toBe(0);
     expect(verifySums(join(dir, "o", "build-1"))).toEqual([]);
   });
 
   it("fails a build that is not byte-identical, and one that exits non-zero", () => {
     const dir = tree({});
     const lock = lockFile(dir, {});
-    expect(main(["--out", join(dir, "o"), "--lock", lock, "--", ...node(flaky)])).toBe(1);
-    expect(main(["--out", join(dir, "o"), "--lock", lock, "--", ...node("process.exit(3)")])).toBe(1);
+    expect(main(["--out", join(dir, "o"), "--lock", lock, ...noVulns(dir), "--", ...node(flaky)])).toBe(1);
+    expect(main(["--out", join(dir, "o"), "--lock", lock, ...noVulns(dir), "--", ...node("process.exit(3)")])).toBe(1);
   });
 
   it("fails a planted license and a planted advisory but not a dev-only advisory", () => {
@@ -146,13 +158,38 @@ describe("command line (M1-AC21)", () => {
       return f;
     };
     const bad = lockFile(dir, { "node_modules/gpl": { version: "1", license: "GPL-3.0" } });
-    expect(main(["--out", join(dir, "o"), "--lock", bad, "--", ...node(good)])).toBe(1);
+    expect(main(["--out", join(dir, "o"), "--lock", bad, ...noVulns(dir), "--", ...node(good)])).toBe(1);
     const ok = lockFile(dir, { "node_modules/zod": { version: "4", license: "MIT" }, "node_modules/tool": { version: "1", license: "MIT", dev: true } });
     expect(main(["--out", join(dir, "o"), "--lock", ok, "--audit", audit({ zod: { severity: "high" } }), "--", ...node(good)])).toBe(1);
     expect(main(["--out", join(dir, "o"), "--lock", ok, "--audit", audit({ tool: { severity: "high" } }), "--", ...node(good)])).toBe(0);
   });
 
-  it("prints usage and exits 2 without a build command", () => {
+  it("prints usage and exits 2 without a build command or an audit file", () => {
     expect(main(["--out", "x"])).toBe(2);
+    expect(main(["--out", "x", "--", "node"])).toBe(2);
+  });
+
+  it("fails a build that writes nothing", () => {
+    const dir = tree({});
+    const lock = lockFile(dir, {});
+    expect(main(["--out", join(dir, "o"), "--lock", lock, ...noVulns(dir), "--", ...node("0")])).toBe(1);
+  });
+
+  it("checks a SHA256SUMS the build wrote itself instead of overwriting it", () => {
+    const dir = tree({});
+    const lock = lockFile(dir, {});
+    const bad = 'const fs=require("fs"),o=process.env.SA_RELEASE_OUT;fs.writeFileSync(o+"/bin","x");fs.writeFileSync(o+"/SHA256SUMS","a".repeat(64)+"  bin\\n")';
+    expect(main(["--out", join(dir, "o"), "--lock", lock, ...noVulns(dir), "--", ...node(bad)])).toBe(1);
+  });
+
+  it("compares the built files with the post office's table and the CI run's sums", () => {
+    const built = new Map([["bin", "a".repeat(64)]]);
+    expect(compareToSums("CI", `${"a".repeat(64)}  bin\n`, built)).toEqual([]);
+    expect(compareToSums("CI", `${"b".repeat(64)}  bin\n`, built)).toEqual(["CI: bin: differs between builds"]);
+    const dir = tree({});
+    const lock = lockFile(dir, {});
+    const stale = join(dir, "emb");
+    writeFileSync(stale, `${"b".repeat(64)}  bin\n`);
+    expect(main(["--out", join(dir, "o"), "--lock", lock, ...noVulns(dir), "--embedded", stale, "--", ...node(good)])).toBe(1);
   });
 });

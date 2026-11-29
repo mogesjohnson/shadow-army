@@ -9,7 +9,7 @@ import { pathToFileURL } from "node:url";
 export const SUMS_NAME = "SHA256SUMS";
 
 /** Every file under `dir` as a forward-slash relative path, sorted, without SHA256SUMS itself. */
-export function listFiles(dir) {
+export function listFiles(dir, keepSums = false) {
   const out = [];
   const walk = (d) => {
     for (const name of readdirSync(d)) {
@@ -19,7 +19,7 @@ export function listFiles(dir) {
     }
   };
   walk(dir);
-  return out.filter((f) => f !== SUMS_NAME).sort();
+  return out.filter((f) => keepSums || f !== SUMS_NAME).sort();
 }
 
 export function sha256(path) {
@@ -27,8 +27,8 @@ export function sha256(path) {
 }
 
 /** Map of relative path to SHA-256 for every file under `dir`. */
-export function hashTree(dir) {
-  return new Map(listFiles(dir).map((f) => [f, sha256(join(dir, f))]));
+export function hashTree(dir, keepSums = false) {
+  return new Map(listFiles(dir, keepSums).map((f) => [f, sha256(join(dir, f))]));
 }
 
 /** Files that differ, are missing, or are extra between two hash maps, as readable problems. */
@@ -96,6 +96,8 @@ export function bundledPackages(lock) {
 
 /** Every license in an SPDX `OR`/`AND` expression must be on the allowlist, except that `OR` needs only one side. */
 export function licenseAllowed(expression, allowed) {
+  // Mixed AND/OR with grouping is refused rather than parsed: failing closed beats a wrong precedence.
+  if (/[()]/.test(expression) && /\sAND\s/.test(expression) && /\sOR\s/.test(expression)) return false;
   const ors = String(expression).replace(/[()]/g, " ").split(/\s+OR\s+/);
   return ors.some((part) => part.split(/\s+AND\s+/).every((id) => allowed.includes(id.trim())));
 }
@@ -108,8 +110,9 @@ export function checkLicenses(bundled, allowed = DEFAULT_LICENSES) {
 
 /** Advisories from `npm audit --json` that hit a bundled package; build-only tools are ignored. */
 export function checkAdvisories(audit, bundled) {
+  if (audit.error || typeof audit.vulnerabilities !== "object" || audit.vulnerabilities === null) return ["the audit report is missing or is an error"];
   const names = new Set(bundled.map((p) => p.name));
-  return Object.entries(audit.vulnerabilities ?? {})
+  return Object.entries(audit.vulnerabilities)
     .filter(([name]) => names.has(name))
     .map(([name, v]) => `${name}: ${v.severity ?? "unknown"} advisory`);
 }
@@ -130,29 +133,42 @@ export function buildTwice(command, outDir, run = spawnSync) {
     mkdirSync(dir, { recursive: true });
     const r = run(command[0], command.slice(1), { env: { ...process.env, SA_RELEASE_OUT: dir }, encoding: "utf8" });
     if (r.error || r.status !== 0) return { problems: [`build ${n} failed: ${r.error?.message ?? `exit ${r.status}`}`] };
-    hashes.push(hashTree(dir));
+    hashes.push(hashTree(dir, true));
+    if (hashes[n - 1].size === 0) return { problems: [`build ${n} wrote no files to SA_RELEASE_OUT`] };
   }
   return { problems: compareTrees(hashes[0], hashes[1]), first: join(outDir, "build-1"), hashes: hashes[0] };
 }
 
-/** `check-release.mjs --out <dir> [--lock package-lock.json] [--audit audit.json] -- <build command...>` */
+/** Problems where `expected` (a SHA256SUMS-format file's hashes) disagrees with the built tree. */
+export function compareToSums(label, expectedText, built) {
+  const { hashes, problems } = parseSums(expectedText);
+  return [...problems, ...compareTrees(hashes, built).map((p) => `${label}: ${p}`)];
+}
+
+/** `check-release.mjs --out <dir> [--lock package-lock.json] --audit audit.json [--embedded sums] [--ci-sums sums] -- <build command...>` */
 export function main(argv) {
   const dash = argv.indexOf("--");
-  const flag = (name) => argv[argv.indexOf(name) + 1];
-  const out = argv.includes("--out") ? flag("--out") : null;
-  if (!out || dash < 0 || dash === argv.length - 1) {
-    console.error("usage: check-release.mjs --out <dir> [--lock <file>] [--audit <file>] -- <build command...>");
+  const head = dash < 0 ? argv : argv.slice(0, dash);
+  const flag = (name) => (head.includes(name) ? head[head.indexOf(name) + 1] : null);
+  const out = flag("--out");
+  if (!out || !flag("--audit") || dash < 0 || dash === argv.length - 1) {
+    console.error("usage: check-release.mjs --out <dir> [--lock <file>] --audit <file> [--embedded <file>] [--ci-sums <file>] -- <build command...>");
     return 2;
   }
-  const lock = JSON.parse(readFileSync(argv.includes("--lock") ? flag("--lock") : "package-lock.json", "utf8"));
+  const lock = JSON.parse(readFileSync(flag("--lock") ?? "package-lock.json", "utf8"));
   const bundled = bundledPackages(lock);
   const problems = checkLicenses(bundled);
-  if (argv.includes("--audit")) problems.push(...checkAdvisories(JSON.parse(readFileSync(flag("--audit"), "utf8")), bundled));
+  problems.push(...checkAdvisories(JSON.parse(readFileSync(flag("--audit"), "utf8")), bundled));
   const built = buildTwice(argv.slice(dash + 1), out);
   problems.push(...built.problems);
   if (built.first) {
-    writeFileSync(join(built.first, SUMS_NAME), formatSums(built.hashes));
+    // A SHA256SUMS the build wrote itself is verified as it is; ours is written only when the build has none.
+    if (!built.hashes.has(SUMS_NAME)) writeFileSync(join(built.first, SUMS_NAME), formatSums(built.hashes));
     problems.push(...verifySums(built.first));
+    const files = hashTree(built.first);
+    for (const [name, label] of [["--embedded", "post office checksums"], ["--ci-sums", "CI run checksums"]]) {
+      if (flag(name)) problems.push(...compareToSums(label, readFileSync(flag(name), "utf8"), files));
+    }
     writeFileSync(join(out, "release-notes-dependencies.md"), releaseNotesList(bundled));
   }
   for (const p of problems) console.error(`release check: ${p}`);
