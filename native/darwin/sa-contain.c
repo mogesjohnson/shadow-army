@@ -238,6 +238,94 @@ static int op_check(void) {
   return 0;
 }
 
+/* Strict decimal: digits only, no sign, no leading zero, not zero, in range. */
+static int parse_u64(const char *text, uint64_t max, uint64_t *out) {
+  if (!text[0] || text[0] == '0' || strlen(text) > 20) return 0;
+  for (const char *c = text; *c; c++) if (*c < '0' || *c > '9') return 0;
+  errno = 0;
+  unsigned long long v = strtoull(text, NULL, 10);
+  if (errno || v > max) return 0;
+  *out = (uint64_t)v;
+  return 1;
+}
+
+static int arg_pid = 0;        /* info's pid */
+static uint64_t arg_id = 0;    /* info's unique id (0: unbound), or members' coalition */
+
+static int parse_args(int argc, char **argv) {
+  uint64_t v = 0;
+  if (strcmp(argv[1], "members") == 0) return parse_u64(argv[2], UINT64_MAX, &arg_id);
+  if (!parse_u64(argv[2], INT32_MAX, &v)) return 0;
+  arg_pid = (int)v;
+  return argc == 3 || parse_u64(argv[3], UINT64_MAX, &arg_id);
+}
+
+static int op_info(void) {
+  if (lookup("info") != 0) return 1;
+  struct ident p;
+  int err = read_ident("info", arg_pid, arg_id, &p);
+  if (err == ESRCH) { reportf("{\"op\":\"info\",\"ok\":true,\"result\":\"gone\"}"); return 0; }
+  if (err > 0) fail("info", "read", err);
+  if (err) return 1;
+  reportf("{\"op\":\"info\",\"ok\":true,\"pid\":%d,\"uniqueid\":\"%llu\",\"idversion\":%d,"
+          "\"coalition\":\"%llu\",\"start_sec\":%llu,\"start_usec\":%llu,\"status\":%u}",
+          arg_pid, (unsigned long long)p.uniq.uniqueid, (int)p.uniq.idversion,
+          (unsigned long long)p.coal.coalition_id[SA_COALITION_RESOURCE],
+          (unsigned long long)p.bsd.start_tvsec, (unsigned long long)p.bsd.start_tvusec,
+          (unsigned)p.bsd.status);
+  return 0;
+}
+
+/* Every pid on the system, in a buffer that grows until the list fits. */
+static int *all_pids(int *count) {
+  int *pids = NULL;
+  for (int cap = 4096; cap <= (1 << 22); cap *= 2) {
+    int *grown = realloc(pids, (size_t)cap * sizeof *pids);
+    if (!grown) { free(pids); fail("members", "alloc", ENOMEM); return NULL; }
+    pids = grown;
+    int n = sa_listallpids(pids, cap * (int)sizeof *pids);
+    if (n < 0) { int err = errno; free(pids); fail("members", "listallpids", err); return NULL; }
+    if (n < cap) { *count = n; return pids; }
+  }
+  free(pids);
+  fail("members", "listallpids", E2BIG);
+  return NULL;
+}
+
+static int op_members(void) {
+  if (lookup("members") != 0) return 1;
+  int count = 0, unreadable = 0;
+  int *pids = all_pids(&count);
+  if (!pids) return 1;
+  size_t cap = (size_t)count * 40 + 160, used = 0;
+  char *line = malloc(cap);
+  if (!line) { free(pids); fail("members", "alloc", ENOMEM); return 1; }
+  used += (size_t)snprintf(line, cap, "{\"op\":\"members\",\"ok\":true,\"coalition\":\"%llu\",\"members\":[",
+                           (unsigned long long)arg_id);
+  int listed = 0, rc = 0;
+  for (int i = 0; i < count && rc == 0; i++) {
+    if (pids[i] <= 0) continue; /* the kernel's own task is in no job's coalition */
+    struct sa_uniqinfo uniq;
+    struct sa_coalinfo coal;
+    int err = read_flavor("members", pids[i], SA_PIDUNIQIDENTIFIERINFO, 0, &uniq, (int)sizeof uniq);
+    if (!err && uniq.uniqueid == 0) err = ESRCH;
+    if (!err) err = read_flavor("members", pids[i], SA_PIDCOALITIONINFO, uniq.uniqueid, &coal, (int)sizeof coal);
+    if (err == -1) { rc = 1; break; } /* a size that differs: reported */
+    if (err == ESRCH) continue;       /* exited meanwhile */
+    if (err) { unreadable++; continue; }
+    if (coal.coalition_id[SA_COALITION_RESOURCE] != arg_id) continue;
+    used += (size_t)snprintf(line + used, cap - used, "%s[%d,\"%llu\"]", listed++ ? "," : "", pids[i],
+                             (unsigned long long)uniq.uniqueid);
+  }
+  if (rc == 0) {
+    used += (size_t)snprintf(line + used, cap - used, "],\"unreadable\":%d}\n", unreadable);
+    write_all(line, used);
+  }
+  free(line);
+  free(pids);
+  return rc;
+}
+
 /* PO-17: fd 3 must be a connected Unix stream socket, never a file, a pipe
  * or a network socket. Checked before anything is written. */
 static int transport_ok(void) {
@@ -260,6 +348,10 @@ int main(int argc, char **argv) {
   int rc;
   if (argc == 2 && strcmp(argv[1], "check") == 0) {
     rc = op_check();
+  } else if ((argc == 3 || argc == 4) && strcmp(argv[1], "info") == 0 && parse_args(argc, argv)) {
+    rc = op_info();
+  } else if (argc == 3 && strcmp(argv[1], "members") == 0 && parse_args(argc, argv)) {
+    rc = op_members();
   } else {
     /* `guard` too, until part 2; and a known operation with wrong arguments. */
     reportf("{\"ok\":false,\"reason\":\"unknown operation\"}");
