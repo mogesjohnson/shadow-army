@@ -107,6 +107,8 @@ describe("M1-AC28: the audited change lands in the owner's folder, uncommitted",
     expect(none.write?.apply).toBeUndefined();
   }, 60_000);
 
+  // Two write turns: ~49 harness git commands at ~0.7 s each on Windows (traced 2026-11-29: ~36 s), each behind
+  // its process-tree supervisor, gate and start-stamp read. The limit leaves room for a loaded machine.
   it("applies a later turn's new file on its own, not the earlier turn's again", async () => {
     const repo = makeRepo(); repos.push(repo);
     let turn = 0;
@@ -119,8 +121,10 @@ describe("M1-AC28: the audited change lands in the owner's folder, uncommitted",
     expect(first.write?.apply).toMatchObject({ applied: true, files: [{ change: "M", path: "src/a.ts" }] });
     expect(second.write?.apply).toMatchObject({ applied: true, files: [{ change: "M", path: "src/b.ts" }] });
     expect(await readFile(join(repo.dir, "src/b.ts"), "utf8")).toBe("turn 2\n");
-  }, 30_000);
+  }, 120_000);
 
+  // Two write turns: ~49 harness git commands at ~0.7 s each on Windows (traced 2026-11-29: ~36 s), each behind
+  // its process-tree supervisor, gate and start-stamp read. The limit leaves room for a loaded machine.
   it("C1: a cancelled turn's edit never reaches the owner's folder through a later successful no-op turn, and stays on its branch", async () => {
     const repo = makeRepo(); repos.push(repo);
     const events: OfficeEvent[] = [];
@@ -140,7 +144,7 @@ describe("M1-AC28: the audited change lands in the owner's folder, uncommitted",
     expect(repo.git("status", "--porcelain", "--untracked-files=all")).toBe("");
     // The cancelled work stays pending on its own branch for explicit recovery.
     expect(await git(repo.dir, ["show", `${cancelled.write!.tip}:partial.txt`])).toContain("partial edit");
-  }, 30_000);
+  }, 120_000);
 
   it("C2: applies the audited tip, not a branch that moved after the audit", async () => {
     const repo = makeRepo(); repos.push(repo);
