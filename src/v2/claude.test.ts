@@ -67,10 +67,11 @@ async function s6Protocol(autonomy?: "supervised" | "auto" | "full") {
   // The channel reads `claude --version` first (CH-2), which spawns once before the session does.
   const versionOutput = new PassThrough();
   versionOutput.end("2.1.295 (Claude Code)\n");
+  const closeChild = vi.fn(async (_options?: { grace?: boolean }) => {});
   const injected = vi.spyOn(managedProcesses, "spawnManagedProcess").mockResolvedValueOnce({
     pid: 2, stdin: new PassThrough(), stdout: versionOutput, stderr: new PassThrough(), exited: Promise.resolve({ code: 0, signal: null }), close: async () => {}, droppedPath: [],
   }).mockResolvedValueOnce({
-    pid: 1, stdin, stdout, stderr, exited: new Promise(() => {}), close: async () => {}, droppedPath: [],
+    pid: 1, stdin, stdout, stderr, exited: new Promise(() => {}), close: closeChild, droppedPath: [],
   });
   const events: ChannelEvent[] = [];
   const channel = new ClaudeChannel({ cwd: tmpdir(), model: "synthetic-s6", instructions: "S6 regression", autonomy, onEvent: (event) => events.push(event), command: { file: process.execPath } });
@@ -81,7 +82,7 @@ async function s6Protocol(autonomy?: "supervised" | "auto" | "full") {
     await until(() => sent.some((frame) => frame.type === "user" && (frame.message as { content: string }).content === text));
     return { pending, id: (sent.filter((frame) => frame.type === "user").at(-1)!).uuid };
   };
-  return { channel, events, emit, send, sent, stdout, spawned: () => injected.mock.calls.map(([options]) => options) };
+  return { channel, events, emit, send, sent, stdout, stderr, closeChild, spawned: () => injected.mock.calls.map(([options]) => options) };
 }
 
 const zeroUsage = { input_tokens: 0, output_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 };
@@ -941,6 +942,15 @@ describe("native persistent Claude channel (synthetic protocol; no provider call
     expect(events.find((event) => event.type === "closed")?.data).toMatchObject({ refusedStart: true });
   }, 15_000);
 
+  windowsOnly("still reads the refusal on stderr when a paused channel's CLI exits (PO-1 with PO-7's pause)", async () => {
+    const { channel, events } = await setup({ autonomy: "full", fakeArgs: ["--fake-refuse-managed"] });
+    channel.pause();
+    const result = await channel.send("hello");
+    expect(result.error?.message).toContain("disableBypassPermissionsMode");
+    await until(() => events.some((event) => event.type === "closed"));
+    expect(events.find((event) => event.type === "closed")?.data).toMatchObject({ refusedStart: true });
+  }, 15_000);
+
   it("ends a turn only on a result that names its message in either field (CH-2, M1-AC4)", async () => {
     const { events, emit, send } = await s6Protocol();
     const { pending, id } = await send("scoped");
@@ -1184,5 +1194,108 @@ describe("native persistent Claude channel (synthetic protocol; no provider call
       expect(args[args.indexOf("--permission-mode") + 1]).toBe(mode);
       for (const forbidden of ["--system-prompt", "--system-prompt-file", "--tools", "--allowedTools", "--disallowedTools", "--bare", "--dangerously-skip-permissions"]) expect(args).not.toContain(forbidden);
     }
+  });
+
+  describe("close modes (PO-7, PO-10)", () => {
+    it("gives the CLI its exit grace on the owner's close", async () => {
+      const { channel, send, closeChild } = await s6Protocol();
+      void (await send()).pending.catch(() => {});
+      await channel.close();
+      expect(closeChild).toHaveBeenCalledTimes(1);
+      expect(closeChild).toHaveBeenCalledWith({ grace: true });
+    });
+
+    it("ends the tree at once when the connection is lost, with no exit grace", async () => {
+      const { channel, events, send, stdout, closeChild } = await s6Protocol();
+      void (await send()).pending.catch(() => {});
+      stdout.end(); // The CLI's output pipe is gone while the CLI may still be alive.
+      await until(() => events.some((event) => event.type === "closed"));
+      expect(closeChild).toHaveBeenCalledTimes(1);
+      expect(closeChild).toHaveBeenCalledWith({ grace: false });
+      await channel.close();
+      expect(closeChild).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  describe("pause and resume (PO-7's backlog)", () => {
+    const seen = (events: ChannelEvent[]) => events.filter((event) => event.type === "raw").map((event) => (event.data as { n?: number }).n).filter((n) => n !== undefined);
+    const settle = () => new Promise((done) => setTimeout(done, 50));
+
+    it("reads nothing while paused and delivers what the pipe held, in order, on resume", async () => {
+      const { channel, events, emit, send } = await s6Protocol();
+      void (await send()).pending.catch(() => {});
+      emit({ type: "system", n: 1 });
+      await until(() => seen(events).includes(1));
+      channel.pause();
+      emit({ type: "system", n: 2 }); emit({ type: "system", n: 3 });
+      await settle();
+      expect(seen(events)).toEqual([1]);
+      channel.pause(); // idempotent
+      emit({ type: "system", n: 4 });
+      await settle();
+      expect(seen(events)).toEqual([1]);
+      channel.resume();
+      await until(() => seen(events).length === 4);
+      expect(seen(events)).toEqual([1, 2, 3, 4]);
+      channel.resume(); // idempotent
+      emit({ type: "system", n: 5 });
+      await until(() => seen(events).length === 5);
+    });
+
+    it("applies a pause requested before the handshake finishes, without starving the handshake", async () => {
+      const { channel, events, emit, send, stdout } = await s6Protocol();
+      channel.pause();
+      const { pending } = await send(); // send waits for initialize, whose reply must still be read
+      void pending.catch(() => {});
+      await until(() => stdout.isPaused());
+      emit({ type: "system", n: 1 });
+      await settle();
+      expect(seen(events)).toEqual([]);
+      channel.resume();
+      await until(() => seen(events).length === 1);
+    });
+
+    const diagnostics = (events: ChannelEvent[]) => events.filter((event) => event.type === "raw" && (event.data as { type?: string }).type === "stderr").map((event) => (event.data as { text: string }).text);
+
+    it("holds stderr with stdout, so diagnostics cannot grow the queue while paused", async () => {
+      const { channel, events, send, stderr } = await s6Protocol();
+      void (await send()).pending.catch(() => {});
+      stderr.write("one");
+      await until(() => diagnostics(events).length === 1);
+      channel.pause();
+      stderr.write("two"); stderr.write("three");
+      await settle();
+      expect(diagnostics(events)).toEqual(["one"]);
+      expect(stderr.isPaused()).toBe(true);
+      channel.resume();
+      await until(() => diagnostics(events).join("") === "onetwothree");
+    });
+
+    it("holds stderr at once for a channel paused while it opens, before the handshake answers", async () => {
+      const { channel, events, send, stderr } = await s6Protocol();
+      channel.pause();
+      stderr.write("early");
+      const { pending } = await send();
+      void pending.catch(() => {});
+      await settle();
+      expect(diagnostics(events)).toEqual([]);
+      channel.resume();
+      await until(() => diagnostics(events).join("") === "early");
+    });
+
+    it("resumes a paused stream when the channel closes, so the CLI can exit and its last frames are read", async () => {
+      const { channel, events, emit, send, stdout, stderr } = await s6Protocol();
+      void (await send()).pending.catch(() => {});
+      channel.pause();
+      expect(stdout.isPaused()).toBe(true);
+      emit({ type: "system", n: 1 });
+      await settle();
+      expect(seen(events)).toEqual([]);
+      await channel.close();
+      expect(stdout.isPaused()).toBe(false);
+      expect(stderr.isPaused()).toBe(false);
+      channel.resume(); channel.pause(); // late calls on a closed channel change nothing
+      expect(stdout.isPaused()).toBe(false);
+    });
   });
 });

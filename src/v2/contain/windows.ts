@@ -16,8 +16,13 @@ export interface ManagedProcess {
   readonly stderr: Readable;
   /** Root CLI exit, even while descendants remain in the session's containment. */
   readonly exited: Promise<ProcessExit>;
-  /** Session teardown, not turn teardown: persistent CLI services belong to the session. */
-  close(): Promise<void>;
+  /**
+   * Session teardown, not turn teardown: persistent CLI services belong to the session.
+   * By default (PO-7) it forwards stdin EOF and gives the CLI the exit grace, timed from when EOF
+   * actually reached it. `grace: false` (a lost connection, a failed start, a root that already
+   * exited) ends the whole tree at once, as loss of the owner does (PO-10).
+   */
+  close(options?: { grace?: boolean }): Promise<void>;
   /** PO-14: kills the whole tree at once, with no shutdown grace. A driver without it leaves it out. */
   kill?(): Promise<void>;
   /** CH-1: the PATH entries left out of the lookup and the child's PATH. */
@@ -34,6 +39,17 @@ export interface ManagedProcessOptions {
   identity?: string;
   /** Cancels a launch still in progress: it rejects, and anything it started is killed. */
   signal?: AbortSignal;
+  /** How long the CLI gets to exit after stdin EOF before its tree is ended. Defaults to PO-10's 10 s; tests inject less. */
+  exitGraceMs?: number;
+}
+
+/** PO-10: once the CLI has exited, or 10 seconds after it was asked to, every process still in the tree is killed. */
+export const DEFAULT_EXIT_GRACE_MS = 10_000;
+
+export function exitGraceFor(options: Pick<ManagedProcessOptions, "exitGraceMs">): number {
+  const value = options.exitGraceMs ?? DEFAULT_EXIT_GRACE_MS;
+  if (!Number.isInteger(value) || value < 0 || value > 0xFFFFFFF) throw new RangeError(`exitGraceMs must be a whole number of milliseconds, got ${String(value)}`);
+  return value;
 }
 
 
@@ -193,6 +209,7 @@ async function spawnWindows(options: ManagedProcessOptions): Promise<ManagedProc
   // C11: everything up to the supervisor's spawn runs before any process exists, so its failures are refusals too.
   let command: ReturnType<typeof windowsCommand>;
   try { command = windowsCommand(executable, options.args ?? [], env); } catch (error) { throw refuse(error); }
+  const exitGraceMs = exitGraceFor(options);
   const pipeName = `shadow-army-${randomUUID()}`;
   const token = randomUUID();
   const directory = await mkdtemp(join(tmpdir(), "shadow-job-")).catch((error: unknown) => { throw refuse(error); });
@@ -256,36 +273,43 @@ async function spawnWindows(options: ManagedProcessOptions): Promise<ManagedProc
       failed(new Error(`Windows supervisor exited before launch${diagnostic ? `: ${diagnostic}` : ""}`));
       done();
     }));
-    wrapper.stdin.write(`${JSON.stringify({ ...command, cwd: options.cwd, pipeName, token })}\n`);
+    wrapper.stdin.write(`${JSON.stringify({ ...command, cwd: options.cwd, pipeName, token, exitGraceMs })}\n`);
     const launchTimer = setTimeout(() => failed(new Error(`Windows supervisor did not launch within 15 seconds${diagnostic ? `: ${diagnostic}` : ""}`)), 15_000);
     try { await ready; } finally { clearTimeout(launchTimer); options.signal?.removeEventListener("abort", cancel); }
     wrapper.stderr.off("data", captureDiagnostic);
     let closing: Promise<void> | undefined;
     let cleanupDiagnostic: string | undefined;
-    const close = () => closing ??= (async () => {
-      const killed = setTimeout(() => wrapper.kill(), 15_000);
+    const close = ({ grace = true }: { grace?: boolean } = {}) => {
+      if (closing && !grace) control?.write("kill\n"); // Escalates a graceful close in progress.
+      return closing ??= closeOnce(grace);
+    };
+    const closeOnce = async (grace: boolean) => {
+      // The supervisor may wait up to a grace for EOF to reach a CLI that is not reading,
+      // then the grace itself, then its tree-empty wait; this timer is only the last resort.
+      const killed = setTimeout(() => wrapper.kill(), (grace ? 2 * exitGraceMs : 0) + 15_000);
+      if (!grace) control?.write("kill\n");
       wrapper.stdin.end();
-      control?.write("close\n");
+      if (grace) control?.write("close\n");
       try { await wrapperClosed; } finally { clearTimeout(killed); control?.destroy(); server.close(); }
       // #111 C16, C19: the cleanup proof alone decides confirmed or unconfirmed; a folder that cannot be removed
       // after the proof is a separate diagnostic, never a teardown failure.
       const removal = await removeDirectory();
       if (!treeClosed) throw withRemoval(new Error("Windows supervisor ended without confirming session process-tree cleanup"), removal);
       if (removal) cleanupDiagnostic = `the session process tree was confirmed stopped, but its temp folder could not be removed: ${removal.message}`;
-    })();
+    };
     return {
       pid: rootPid!, stdin: wrapper.stdin, stdout: wrapper.stdout, stderr: wrapper.stderr, exited, droppedPath: dropped,
       get cleanupDiagnostic() { return cleanupDiagnostic; },
       close,
       // PO-14: "kill" makes the supervisor terminate the job with no grace, even during a close.
-      kill: () => { control?.write("kill\n"); return close(); },
+      kill: () => close({ grace: false }),
     };
   } catch (error) {
     options.signal?.removeEventListener("abort", cancel);
     control?.destroy(); server.close();
     if (child && child.exitCode === null) {
       child.kill();
-      await new Promise<void>((done) => { child!.once("close", done); setTimeout(done, 2_000).unref(); });
+      await new Promise<void>((done) => { child!.once("close", done); setTimeout(done, exitGraceMs).unref(); });
     }
     // No supervisor process (the pipe could not listen, or PowerShell never spawned): a refused start (C11).
     // A supervisor that ran and then failed, even before CreateProcess, leaves its cleanup unconfirmed (#111 C12, PO-15).
@@ -346,8 +370,9 @@ public static class ShadowJobSupervisor {
       var config=serializer.Deserialize<Dictionary<string,object>>(Encoding.UTF8.GetString(header.ToArray()));
       pipe=new NamedPipeClientStream(".",(string)config["pipeName"],PipeDirection.InOut,PipeOptions.Asynchronous); pipe.Connect(10000);
       events=new StreamWriter(pipe,new UTF8Encoding(false),1024,true); events.AutoFlush=true;
-      var stop=new ManualResetEvent(false); int shutdownReason=0;
+      var stop=new ManualResetEvent(false); var eofForwarded=new ManualResetEvent(false); int shutdownReason=0;
       var control=new Thread(delegate() {
+        // "close" asks for a graceful exit; "kill" (a lost connection) ends the tree at once.
         try { var reader=new StreamReader(pipe,Encoding.UTF8,false,1024,true); string line; while((line=reader.ReadLine())!=null) { if(line=="kill") Interlocked.Exchange(ref shutdownReason,2); else Interlocked.CompareExchange(ref shutdownReason,1,0); stop.Set(); } } catch {}
         // Control EOF means the owner disappeared; it must contain the job immediately.
         Interlocked.Exchange(ref shutdownReason,2); stop.Set();
@@ -369,6 +394,8 @@ public static class ShadowJobSupervisor {
       var pump=new Thread(delegate() {
         bool ended=false;
         try { using(var output=new FileStream(new SafeFileHandle(inputWrite,true),FileAccess.Write,4096,false)) { var buffer=new byte[4096]; int count; while((count=input.Read(buffer,0,buffer.Length))>0) { output.Write(buffer,0,count); output.Flush(); } ended=true; } } catch {}
+        // The CLI's stdin handle is closed here either way: from now on it has been asked to exit.
+        eofForwarded.Set();
         if(ended) { Interlocked.CompareExchange(ref shutdownReason,1,0); stop.Set(); }
       }); pump.IsBackground=true; pump.Start();
       bool rootExited=false;
@@ -376,10 +403,16 @@ public static class ShadowJobSupervisor {
         if(!rootExited && WaitForSingleObject(process.process,0)==0) { uint code; Check(GetExitCodeProcess(process.process,out code)); rootExited=true; events.WriteLine(serializer.Serialize(new { kind="exited",code=code })); }
       }
       // Native stdin EOF runs the CLI's own shutdown hooks. Ordinary close gives that exit
-      // up to two seconds; loss of the owner's control pipe always bypasses the grace.
+      // up to the grace (PO-10: ten seconds unless the owner injected less), timed from when the
+      // pump has actually closed the CLI's stdin: the control command can outrun the input pipe.
+      // A CLI that never drains its stdin is asked at the latest one grace after the close.
+      // "kill" and loss of the owner's control pipe always bypass the grace.
       if(!rootExited && Interlocked.CompareExchange(ref shutdownReason,0,0)!=2) {
+        uint grace=config.ContainsKey("exitGraceMs") ? Convert.ToUInt32(config["exitGraceMs"]) : 10000;
         uint began=(uint)Environment.TickCount;
-        while(WaitForSingleObject(process.process,20)!=0 && (uint)((uint)Environment.TickCount-began)<2000 && Interlocked.CompareExchange(ref shutdownReason,0,0)!=2) {}
+        while(!eofForwarded.WaitOne(0) && WaitForSingleObject(process.process,20)!=0 && (uint)((uint)Environment.TickCount-began)<grace && Interlocked.CompareExchange(ref shutdownReason,0,0)!=2) {}
+        began=(uint)Environment.TickCount;
+        while(WaitForSingleObject(process.process,20)!=0 && (uint)((uint)Environment.TickCount-began)<grace && Interlocked.CompareExchange(ref shutdownReason,0,0)!=2) {}
       }
       if(!rootExited && WaitForSingleObject(process.process,0)==0) { uint code; Check(GetExitCodeProcess(process.process,out code)); rootExited=true; events.WriteLine(serializer.Serialize(new { kind="exited",code=code })); }
       Check(TerminateJobObject(job,1));

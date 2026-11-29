@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { isAbsolute, join } from "node:path";
+import type { Readable } from "node:stream";
 import { StringDecoder } from "node:string_decoder";
 import type { ChannelEvent, ChannelOptions, ModelUsage, NativeChannel, NativeError, RetryNotice, TurnResult, TurnUsage } from "./channel.js";
 import { redact } from "./logs.js";
@@ -223,6 +224,11 @@ export class ClaudeChannel implements NativeChannel {
   private stopTimer?: NodeJS.Timeout;
   private badLineTimer?: NodeJS.Timeout;
   private instructionDirectory?: string;
+  // Set once the CLI's initialize handshake is answered: pausing earlier would starve that very reply.
+  private stdout?: Readable;
+  // stderr carries no handshake, so a pause applies to it at once; both streams feed the same queue.
+  private stderr?: Readable;
+  private paused = false;
   private model?: string;
   private sawFrame = false;
   private stderrText = "";
@@ -288,6 +294,10 @@ export class ClaudeChannel implements NativeChannel {
   /** The process or its output ended. Wait briefly for stderr, so a refusal's words are read before the reason is fixed. */
   private async ended(message: string): Promise<void> {
     if (this.closed) return;
+    // A CLI that exits while paused (PO-7) still has its last stderr and frames in the pipes: read them
+    // before the exit is classified, or a refusal or a login message looks like a crash.
+    this.paused = false;
+    this.stdout?.resume(); this.stderr?.resume();
     let timer: NodeJS.Timeout | undefined;
     await Promise.race([this.stderrDone, new Promise((resolve) => { timer = setTimeout(resolve, STDERR_DRAIN_MS); })]);
     clearTimeout(timer);
@@ -312,8 +322,27 @@ export class ClaudeChannel implements NativeChannel {
       if (this.stderrText.length < 8192) this.stderrText += text;
       this.emit("raw", { type: "stderr", text });
     });
+    this.stderr = child.stderr;
+    if (this.paused) child.stderr.pause();
     void child.exited.then((exit) => this.ended(`Claude process ended (${exit.code ?? exit.signal ?? "unknown"})`)).catch((error: unknown) => this.failTransport(error instanceof Error ? error.message : String(error)));
     await this.control({ subtype: "initialize", hooks: null });
+    this.stdout = child.stdout;
+    if (this.paused && !this.closed) child.stdout.pause();
+  }
+
+  /**
+   * Stops reading the CLI's stdout and stderr (PO-7's backlog). The pipes fill and the CLI waits;
+   * nothing more is parsed, emitted or buffered here.
+   */
+  pause(): void {
+    this.paused = true;
+    if (!this.closed) { this.stdout?.pause(); this.stderr?.pause(); }
+  }
+
+  /** Reads on; what the pipes held arrives in order. */
+  resume(): void {
+    this.paused = false;
+    if (!this.closed) { this.stdout?.resume(); this.stderr?.resume(); }
   }
 
   private read(chunk: string): void {
@@ -703,12 +732,22 @@ export class ClaudeChannel implements NativeChannel {
     }
     this.drainTerminal = drainTerminal;
     this.emit("error", this.reason);
-    await this.close();
+    // A lost connection, a failed start or a root that already exited: no exit grace (PO-10).
+    await this.shutdown(false);
   }
 
+  /** The owner's close: the CLI gets stdin EOF and its exit grace (PO-7, PO-10). */
   close(): Promise<void> {
+    return this.shutdown(true);
+  }
+
+  private shutdown(grace: boolean): Promise<void> {
     if (this.closePromise) return this.closePromise;
     this.closed = true;
+    // A closing channel is never paused: a CLI blocked on a full pipe cannot run its own exit,
+    // and its final frames still belong to the closing result.
+    this.paused = false;
+    this.stdout?.resume(); this.stderr?.resume();
     clearTimeout(this.stopTimer);
     clearTimeout(this.badLineTimer);
     this.approvals.clear();
@@ -718,7 +757,7 @@ export class ClaudeChannel implements NativeChannel {
       const child = await this.process.catch(() => undefined);
       let containmentStopped = !this.containmentFailed;
       try {
-        if (child) { child.stdin.end(); await child.close(); }
+        if (child) { child.stdin.end(); await child.close({ grace }); }
         // #111 C19: the cleanup proof decides containmentStopped; a temp folder left behind is a separate diagnostic.
         if (child?.cleanupDiagnostic) this.emit("error", { kind: "other", message: `Claude process cleanup: ${child.cleanupDiagnostic}` });
       } catch (error) {
