@@ -4,8 +4,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
-import { windowsOnly } from "../windowsOnly.testutil.js";
 import { DEFAULT_EXIT_GRACE_MS, exitGraceFor, spawnManagedProcess, type ManagedProcess } from "./windows.js";
+
+// These drive the Windows supervisor itself; the shared windowsOnly also runs on Linux since M1b-15.
+const windowsOnly = it.runIf(process.platform === "win32");
 
 const sessions: ManagedProcess[] = [];
 const directories: string[] = [];
