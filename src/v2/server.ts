@@ -26,6 +26,8 @@ export interface ServerOptions extends OfficeOptions {
   refusalTimer?: After;
   /** Claude Code's own pid, from the bootstrap's `starter`, so a relay reloaded under it is the same starter. Defaults to the parent. */
   starter?: number;
+  /** The starter's creation stamp, resolved once by the caller, so the lock and PO-7's watch name one process (#133 C2). */
+  starterStartTime?: string;
 }
 
 /** PO-7: a release carries `session.end`'s reason, so the shutdown tells the owner's logout from Claude Code ending. */
@@ -237,7 +239,7 @@ export async function startOfficeServer(options: ServerOptions): Promise<OfficeS
     const startTimeOf = options.startTimeOf ?? processStartTime;
     const starter = options.starter ?? process.ppid;
     const notWritten = (error: unknown): never => { throw new Error(lockMessages.notWritten(error instanceof Error ? error.message : String(error))); };
-    const [startTime, starterTime] = await Promise.all([startTimeOf(process.pid), startTimeOf(starter)]).catch(notWritten);
+    const [startTime, starterTime] = await Promise.all([startTimeOf(process.pid), options.starterStartTime ?? startTimeOf(starter)]).catch(notWritten);
     if (startTime === null || starterTime === null) throw new Error(lockMessages.notWritten(`no start time for pid ${startTime === null ? process.pid : starter}`));
     const taken = await acquireLock(join(office.root, ".shadow", "v2", "lock"), { pid: process.pid, startTime, port: address.port, starter: { pid: starter, startTime: starterTime } }, startTimeOf).catch(notWritten);
     if (!taken.ok) throw new Error(taken.message);
