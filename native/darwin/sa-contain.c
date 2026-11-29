@@ -120,6 +120,17 @@ _Static_assert(sizeof(struct sa_bsdinfo) == 136, "proc_bsdinfo is 136 bytes");
 _Static_assert(sizeof(struct sa_uniqinfo) == 56, "proc_uniqidentifierinfo is 56 bytes");
 _Static_assert(sizeof(struct sa_coalinfo) == 40, "proc_pidcoalitioninfo is 40 bytes");
 
+typedef int (*pidinfo_fn)(int pid, int flavor, uint64_t arg, void *buffer, int size);
+typedef int (*listallpids_fn)(void *buffer, int size);
+typedef int (*signal_token_fn)(void *token, int sig);
+typedef int (*extended_id_fn)(int32_t callnum, int32_t pid, uint32_t flavor, uint32_t flags,
+                              uint64_t ext_id, uint64_t arg, uint64_t buffer, int32_t size);
+
+static pidinfo_fn sa_pidinfo;
+static listallpids_fn sa_listallpids;
+static signal_token_fn sa_signal_token; /* used by part 2; looked up now so the check covers it */
+static extended_id_fn sa_extended_id;
+
 /* ---- reports ---- */
 
 static int report_failed = 0;
@@ -146,6 +157,87 @@ static void reportf(const char *fmt, ...) {
   write_all(line, (size_t)n + 1);
 }
 
+static void fail(const char *op, const char *step, int err) {
+  reportf("{\"op\":\"%s\",\"ok\":false,\"step\":\"%s\",\"errno\":%d}", op, step, err);
+}
+
+/* ---- lookups and reads ---- */
+
+static int lookup(const char *op) {
+  static const char *names[] = {"proc_pidinfo", "proc_listallpids", "proc_signal_with_audittoken",
+                                "__proc_info_extended_id"};
+  void *found[4];
+  for (int i = 0; i < 4; i++) {
+    found[i] = dlsym(RTLD_DEFAULT, names[i]);
+    if (!found[i]) {
+      reportf("{\"op\":\"%s\",\"ok\":false,\"step\":\"lookup\",\"name\":\"%s\"}", op, names[i]);
+      return -1;
+    }
+  }
+  sa_pidinfo = (pidinfo_fn)found[0];
+  sa_listallpids = (listallpids_fn)found[1];
+  sa_signal_token = (signal_token_fn)found[2];
+  sa_extended_id = (extended_id_fn)found[3];
+  return 0;
+}
+
+/* One read of `flavor` into `buf`. With `uniqueid` non-zero the kernel reads
+ * only the process that has that unique id, and answers ESRCH for any other
+ * (PO-18: a reused pid never matches). Returns 0, an errno, or -1 after
+ * reporting a size that differs. */
+static int read_flavor(const char *op, int pid, int flavor, uint64_t uniqueid, void *buf, int want) {
+  memset(buf, 0, (size_t)want);
+  errno = 0;
+  int got = uniqueid
+    ? sa_extended_id(SA_CALL_PIDINFO, pid, (uint32_t)flavor, SA_COMPARE_UNIQUEID, uniqueid, 0,
+                     (uint64_t)(uintptr_t)buf, want)
+    : sa_pidinfo(pid, flavor, 0, buf, want);
+  if (got < 0) return errno ? errno : EIO;
+  if (got == 0) return errno ? errno : ESRCH; /* proc_pidinfo answers 0 for a process it can't read */
+  if (got != want) {
+    reportf("{\"op\":\"%s\",\"ok\":false,\"step\":\"size\",\"flavor\":%d,\"got\":%d,\"want\":%d}",
+            op, flavor, got, want);
+    return -1;
+  }
+  return 0;
+}
+
+struct ident {
+  struct sa_uniqinfo uniq;
+  struct sa_coalinfo coal;
+  struct sa_bsdinfo bsd;
+};
+
+/* Reads a process's unique id, then its coalition and BSD info bound to that
+ * unique id, so all three describe one process. `bind` non-zero binds the
+ * first read too. */
+static int read_ident(const char *op, int pid, uint64_t bind, struct ident *out) {
+  int err = read_flavor(op, pid, SA_PIDUNIQIDENTIFIERINFO, bind, &out->uniq, (int)sizeof out->uniq);
+  if (err) return err;
+  if (out->uniq.uniqueid == 0 || (bind && out->uniq.uniqueid != bind)) return ESRCH;
+  err = read_flavor(op, pid, SA_PIDCOALITIONINFO, out->uniq.uniqueid, &out->coal, (int)sizeof out->coal);
+  if (err) return err;
+  err = read_flavor(op, pid, SA_PIDTBSDINFO, out->uniq.uniqueid, &out->bsd, (int)sizeof out->bsd);
+  if (err) return err;
+  return out->bsd.pid == (uint32_t)pid ? 0 : ESRCH;
+}
+
+/* ---- operations ---- */
+
+static int op_check(void) {
+  if (lookup("check") != 0) return 1;
+  struct ident self;
+  int err = read_ident("check", (int)getpid(), 0, &self);
+  if (err > 0) fail("check", "read-self", err);
+  if (err) return 1;
+  if (self.coal.coalition_id[SA_COALITION_RESOURCE] == 0) { fail("check", "no-coalition", 0); return 1; }
+  reportf("{\"op\":\"check\",\"ok\":true,\"pid\":%d,\"uniqueid\":\"%llu\",\"idversion\":%d,"
+          "\"coalition\":\"%llu\"}",
+          (int)getpid(), (unsigned long long)self.uniq.uniqueid, (int)self.uniq.idversion,
+          (unsigned long long)self.coal.coalition_id[SA_COALITION_RESOURCE]);
+  return 0;
+}
+
 /* PO-17: fd 3 must be a connected Unix stream socket, never a file, a pipe
  * or a network socket. Checked before anything is written. */
 static int transport_ok(void) {
@@ -162,10 +254,17 @@ static int transport_ok(void) {
   return 1;
 }
 
-int main(void) {
+int main(int argc, char **argv) {
   if (!transport_ok()) return 2;
   signal(SIGPIPE, SIG_IGN); /* a gone post office is a failed write, not a signal */
-  /* Every operation is refused until the ones above are added. */
-  reportf("{\"ok\":false,\"reason\":\"unknown operation\"}");
-  return 2;
+  int rc;
+  if (argc == 2 && strcmp(argv[1], "check") == 0) {
+    rc = op_check();
+  } else {
+    /* `guard` too, until part 2; and a known operation with wrong arguments. */
+    reportf("{\"ok\":false,\"reason\":\"unknown operation\"}");
+    rc = 2;
+  }
+  if (rc == 0 && report_failed) rc = 1; /* a result that didn't reach the post office */
+  return rc;
 }
