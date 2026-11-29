@@ -1,0 +1,190 @@
+// Shadow Army's Windows guardian (spec v2 PO-9, PO-10, PO-19), loaded by sa-contain.ps1 with
+// `Add-Type -Path`: the script compiles nothing. Built for .NET Framework 4 (Windows PowerShell 5.1)
+// by scripts/build-native-windows.mjs. Written as C# 5 so either compiler builds it.
+// Not here yet (M1b-17a): the DACL, folders, process and watch operations, and the guardian's own
+// DACL before it creates the job (PO-9, PO-3).
+using System;
+using System.Collections.Generic;
+using System.ComponentModel;
+using System.Globalization;
+using System.IO;
+using System.Net;
+using System.Net.Sockets;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Text.RegularExpressions;
+using System.Threading;
+using System.Web.Script.Serialization;
+
+namespace ShadowArmy {
+public static class SaContain {
+  [StructLayout(LayoutKind.Sequential, CharSet=CharSet.Unicode)] struct STARTUPINFO { public int cb; public string reserved, desktop, title; public int x,y,xSize,ySize,xChars,yChars,fill,flags; public short show,reserved2; public IntPtr reservedPtr,input,output,error; }
+  [StructLayout(LayoutKind.Sequential)] struct STARTUPINFOEX { public STARTUPINFO startup; public IntPtr attributes; }
+  [StructLayout(LayoutKind.Sequential)] struct PROCESS_INFORMATION { public IntPtr process,thread; public uint pid,tid; }
+  [StructLayout(LayoutKind.Sequential)] struct BASIC_LIMIT { public long processTime,jobTime; public uint flags; public UIntPtr min,max; public uint activeLimit; public UIntPtr affinity; public uint priority,scheduling; }
+  [StructLayout(LayoutKind.Sequential)] struct IO_COUNTERS { public ulong readOps,writeOps,otherOps,readBytes,writeBytes,otherBytes; }
+  [StructLayout(LayoutKind.Sequential)] struct EXTENDED_LIMIT { public BASIC_LIMIT basic; public IO_COUNTERS io; public UIntPtr processMemory,jobMemory,peakProcess,peakJob; }
+  [StructLayout(LayoutKind.Sequential)] struct ACCOUNTING { public long user,kernel,periodUser,periodKernel; public uint faults,total,active,terminated; }
+  [DllImport("kernel32.dll",SetLastError=true)] static extern IntPtr CreateJobObject(IntPtr security,string name);
+  [DllImport("kernel32.dll",SetLastError=true)] static extern bool SetInformationJobObject(IntPtr job,int kind,ref EXTENDED_LIMIT info,uint length);
+  [DllImport("kernel32.dll",SetLastError=true)] static extern bool QueryInformationJobObject(IntPtr job,int kind,out ACCOUNTING info,uint length,IntPtr result);
+  [DllImport("kernel32.dll",SetLastError=true)] static extern bool QueryInformationJobObject(IntPtr job,int kind,IntPtr info,uint length,IntPtr result);
+  [DllImport("kernel32.dll",SetLastError=true)] static extern bool TerminateJobObject(IntPtr job,uint code);
+  [DllImport("kernel32.dll",SetLastError=true)] static extern bool CloseHandle(IntPtr handle);
+  [DllImport("kernel32.dll",SetLastError=true)] static extern IntPtr GetStdHandle(int which);
+  [DllImport("kernel32.dll",SetLastError=true)] static extern bool SetHandleInformation(IntPtr handle,uint mask,uint flags);
+  [DllImport("kernel32.dll",SetLastError=true)] static extern bool InitializeProcThreadAttributeList(IntPtr list,int count,uint flags,ref IntPtr size);
+  [DllImport("kernel32.dll",SetLastError=true)] static extern bool UpdateProcThreadAttribute(IntPtr list,uint flags,IntPtr attribute,IntPtr value,IntPtr size,IntPtr previous,IntPtr returned);
+  [DllImport("kernel32.dll")] static extern void DeleteProcThreadAttributeList(IntPtr list);
+  [DllImport("kernel32.dll",CharSet=CharSet.Unicode,SetLastError=true)] static extern bool CreateProcess(string file,StringBuilder command,IntPtr processSecurity,IntPtr threadSecurity,bool inherit,uint flags,IntPtr env,string cwd,ref STARTUPINFOEX startup,out PROCESS_INFORMATION process);
+  [DllImport("kernel32.dll",SetLastError=true)] static extern uint ResumeThread(IntPtr thread);
+  [DllImport("kernel32.dll",SetLastError=true)] static extern uint WaitForSingleObject(IntPtr handle,uint timeout);
+  [DllImport("kernel32.dll",SetLastError=true)] static extern bool GetExitCodeProcess(IntPtr process,out uint code);
+  [DllImport("kernel32.dll",SetLastError=true)] static extern IntPtr OpenProcess(uint access,bool inherit,uint pid);
+  [DllImport("kernel32.dll",SetLastError=true)] static extern bool GetProcessTimes(IntPtr process,out long creation,out long exit,out long kernel,out long user);
+  [DllImport("kernel32.dll",SetLastError=true)] static extern bool IsProcessInJob(IntPtr process,IntPtr job,out bool result);
+  [DllImport("kernel32.dll")] static extern uint GetCurrentProcessId();
+  static void Check(bool value) { if(!value) throw new Win32Exception(Marshal.GetLastWin32Error()); }
+
+  // Exit codes as sa-contain.ps1 lists them: 0 ended and confirmed, 1 failed, 2 refused (on standard output).
+  public static int Main(string[] args) {
+    if(args.Length!=1 || args[0]!="guard") { Console.Out.WriteLine("{\"kind\":\"refused\",\"reason\":\"unknown operation\"}"); return 2; }
+    return Guard(Console.OpenStandardInput());
+  }
+
+  static readonly object JobGate=new object(),WriteGate=new object();
+  static readonly JavaScriptSerializer Json=new JavaScriptSerializer();
+  static StreamWriter Reports;
+  static IntPtr Job; // read and closed under JobGate, so a listing never queries a closed or reused handle
+  // A report the connection can't take is dropped: a lost connection is the control thread's to act on (PO-10).
+  static void Report(object value) { string line=Json.Serialize(value); lock(WriteGate) { try { Reports.Write(line+"\n"); } catch(IOException) {} catch(ObjectDisposedException) {} } }
+
+  // PO-11's identity: the creation time (FILETIME) from a PROCESS_QUERY_LIMITED_INFORMATION handle, as a
+  // string, since a JSON number past 2^53 loses ticks. 0 when the process is known not to be a live
+  // member (gone, ended, or given a job, not in it: its pid was reused); -1 when a query failed.
+  static long StartTimeOf(uint pid,IntPtr job) {
+    IntPtr handle=OpenProcess(0x1000,false,pid); if(handle==IntPtr.Zero) return Marshal.GetLastWin32Error()==87 ? 0 : -1;
+    try {
+      bool inside; if(job!=IntPtr.Zero) { if(!IsProcessInJob(handle,job,out inside)) return -1; if(!inside) return 0; }
+      uint code; if(!GetExitCodeProcess(handle,out code)) return -1; if(code!=259) return 0;
+      long creation,exit,kernel,user; if(!GetProcessTimes(handle,out creation,out exit,out kernel,out user)) return -1; if(exit!=0) return 0;
+      return creation>0 ? creation : -1;
+    } finally { CloseHandle(handle); }
+  }
+  static string Stamp(long value) { return value.ToString(CultureInfo.InvariantCulture); }
+
+
+  // PO-19: one line of JSON, read a byte at a time so nothing after it is taken from the CLI's standard input.
+  static Dictionary<string,object> Bootstrap(Stream input) {
+    var header=new MemoryStream(); int next;
+    while((next=input.ReadByte())!=-1 && next!=10) { if(header.Length>=1048576) throw new Exception("the start line is over 1 MiB"); header.WriteByte((byte)next); }
+    if(next!=10) throw new Exception("standard input closed before the start line");
+    return Json.Deserialize<Dictionary<string,object>>(Encoding.UTF8.GetString(header.ToArray()));
+  }
+  static string Text(Dictionary<string,object> config,string key) { object value; if(!config.TryGetValue(key,out value) || !(value is string)) throw new Exception("the start line has no "+key); return (string)value; }
+
+  // A sorted, NUL-separated UTF-16 block for CREATE_UNICODE_ENVIRONMENT; null keeps the guardian's own.
+  static IntPtr EnvironmentBlock(Dictionary<string,object> config) {
+    object value; if(!config.TryGetValue("env",out value) || value==null) return IntPtr.Zero;
+    var entries=value as Dictionary<string,object>; if(entries==null) throw new Exception("env is not an object");
+    var names=new List<string>(entries.Keys); names.Sort(StringComparer.OrdinalIgnoreCase);
+    var block=new StringBuilder();
+    foreach(string name in names) { string text=entries[name] as string; if(text==null || name.Length==0 || name.IndexOf('=')>0 || (name+text).IndexOf('\0')>=0) throw new Exception("env entry "+name+" is not a name and a string"); block.Append(name).Append('=').Append(text).Append('\0'); }
+    if(names.Count==0) block.Append('\0');
+    block.Append('\0'); return Marshal.StringToHGlobalUni(block.ToString());
+  }
+
+  // PO-2: only 127.0.0.1 or ::1, and the nonce is 32 bytes as 64 lowercase hex digits.
+  static TcpClient Connect(Dictionary<string,object> config,string nonce) {
+    string host=Text(config,"host"); if(host!="127.0.0.1" && host!="::1") throw new Exception("the post office's address is not loopback: "+host);
+    object port; if(!config.TryGetValue("port",out port) || !(port is int) || (int)port<1 || (int)port>65535) throw new Exception("the start line has no port");
+    if(!Regex.IsMatch(nonce,"^[0-9a-f]{64}$")) throw new Exception("the nonce is not 32 bytes of hex");
+    var client=new TcpClient(host=="::1" ? AddressFamily.InterNetworkV6 : AddressFamily.InterNetwork);
+    if(!client.ConnectAsync(IPAddress.Parse(host),(int)port).Wait(10000)) { client.Close(); throw new Exception("the post office did not accept within 10 s"); }
+    client.NoDelay=true; return client;
+  }
+
+  public static int Guard(Stream input) {
+    IntPtr attributes=IntPtr.Zero,jobSlot=IntPtr.Zero,handleSlot=IntPtr.Zero,env=IntPtr.Zero;
+    var process=new PROCESS_INFORMATION(); TcpClient client=null;
+    try {
+      var config=Bootstrap(input); string nonce=Text(config,"nonce");
+      client=Connect(config,nonce); var stream=client.GetStream();
+      Reports=new StreamWriter(stream,new UTF8Encoding(false)); Reports.AutoFlush=true;
+      Report(new Dictionary<string,object> { {"kind","hello"}, {"nonce",nonce} });
+      env=EnvironmentBlock(config);
+      IntPtr job=CreateJobObject(IntPtr.Zero,null); Check(job!=IntPtr.Zero); lock(JobGate) { Job=job; }
+      var limits=new EXTENDED_LIMIT(); limits.basic.flags=0x2000; // KILL_ON_JOB_CLOSE; never BREAKAWAY_OK or SILENT_BREAKAWAY_OK.
+      Check(SetInformationJobObject(job,9,ref limits,(uint)Marshal.SizeOf(typeof(EXTENDED_LIMIT))));
+      // The CLI gets the guardian's own standard handles, and inherits those alone (HANDLE_LIST), never the socket.
+      var handles=new List<IntPtr>();
+      foreach(int which in new int[] { -10, -11, -12 }) { IntPtr h=GetStdHandle(which); if(h!=IntPtr.Zero && h!=new IntPtr(-1) && !handles.Contains(h)) { Check(SetHandleInformation(h,1,1)); handles.Add(h); } }
+      var startup=new STARTUPINFOEX(); startup.startup.cb=Marshal.SizeOf(typeof(STARTUPINFOEX)); startup.startup.flags=0x100;
+      startup.startup.input=GetStdHandle(-10); startup.startup.output=GetStdHandle(-11); startup.startup.error=GetStdHandle(-12);
+      IntPtr size=IntPtr.Zero; InitializeProcThreadAttributeList(IntPtr.Zero,2,0,ref size); attributes=Marshal.AllocHGlobal(size); Check(InitializeProcThreadAttributeList(attributes,2,0,ref size));
+      jobSlot=Marshal.AllocHGlobal(IntPtr.Size); Marshal.WriteIntPtr(jobSlot,job);
+      // PROC_THREAD_ATTRIBUTE_JOB_LIST: the job is assigned as the process is created, before any of its code runs.
+      Check(UpdateProcThreadAttribute(attributes,0,new IntPtr(0x2000D),jobSlot,new IntPtr(IntPtr.Size),IntPtr.Zero,IntPtr.Zero));
+      handleSlot=Marshal.AllocHGlobal(IntPtr.Size*Math.Max(handles.Count,1)); for(int i=0;i<handles.Count;i++) Marshal.WriteIntPtr(handleSlot,i*IntPtr.Size,handles[i]);
+      if(handles.Count>0) Check(UpdateProcThreadAttribute(attributes,0,new IntPtr(0x20002),handleSlot,new IntPtr(IntPtr.Size*handles.Count),IntPtr.Zero,IntPtr.Zero));
+      startup.attributes=attributes;
+      // CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW.
+      Check(CreateProcess(Text(config,"file"),new StringBuilder(Text(config,"commandLine")),IntPtr.Zero,IntPtr.Zero,handles.Count>0,0x08080404,env,Text(config,"cwd"),ref startup,out process));
+      Check(ResumeThread(process.thread)!=0xFFFFFFFF); CloseHandle(process.thread); process.thread=IntPtr.Zero;
+      uint self=GetCurrentProcessId();
+      Report(new Dictionary<string,object> { {"kind","started"}, {"pid",process.pid}, {"creationTime",Stamp(StartTimeOf(process.pid,IntPtr.Zero))}, {"guardian",new Dictionary<string,object> { {"pid",self}, {"creationTime",Stamp(StartTimeOf(self,IntPtr.Zero))} }} });
+      return Supervise(config,process.process,stream);
+    } catch(Exception error) {
+      if(Reports!=null) { try { Report(new Dictionary<string,object> { {"kind","error"}, {"message",error.Message} }); } catch {} }
+      if(process.process==IntPtr.Zero) Console.Error.WriteLine("Windows process containment: "+error.Message); return 1;
+    } finally {
+      lock(JobGate) { if(Job!=IntPtr.Zero) CloseHandle(Job); Job=IntPtr.Zero; } // KILL_ON_JOB_CLOSE ends anything left.
+      if(process.thread!=IntPtr.Zero) CloseHandle(process.thread); if(process.process!=IntPtr.Zero) CloseHandle(process.process);
+      if(attributes!=IntPtr.Zero) { DeleteProcThreadAttributeList(attributes); Marshal.FreeHGlobal(attributes); }
+      if(jobSlot!=IntPtr.Zero) Marshal.FreeHGlobal(jobSlot); if(handleSlot!=IntPtr.Zero) Marshal.FreeHGlobal(handleSlot); if(env!=IntPtr.Zero) Marshal.FreeHGlobal(env);
+      if(client!=null) client.Close();
+    }
+  }
+
+  static int Reason; // 0 running, 1 close, 2 kill
+  static void Stop(ManualResetEvent stop,int reason) { if(reason==2) Interlocked.Exchange(ref Reason,2); else Interlocked.CompareExchange(ref Reason,reason,0); stop.Set(); }
+  static void ReportExit(IntPtr root,bool killed) { uint code; Check(GetExitCodeProcess(root,out code)); var report=new Dictionary<string,object> { {"kind","exited"}, {"code",code} }; if(killed) report["killed"]=true; Report(report); }
+
+
+  // PO-10: "close" gives the CLI up to the grace to exit by itself (the post office has closed its standard
+  // input); "kill", any other line, and a connection that closes without "close" end the tree at once. Then the job is
+  // terminated, and the tree has ended only when the job reports no active process, within 10 s.
+  static int Supervise(Dictionary<string,object> config,IntPtr root,NetworkStream stream) {
+    object value; int delay=config.TryGetValue("listDelayMs",out value) && value is int ? (int)value : 0;
+    int grace=config.TryGetValue("exitGraceMs",out value) && value is int && (int)value>=0 ? Math.Min((int)value,10000) : 10000;
+    var stop=new ManualResetEvent(false);
+    var control=new Thread(delegate() {
+      try {
+        var reader=new StreamReader(stream,new UTF8Encoding(false)); string line;
+        while((line=reader.ReadLine())!=null) {
+          Stop(stop,line=="close" ? 1 : 2);
+        }
+      } catch {}
+      Interlocked.CompareExchange(ref Reason,2,0); stop.Set();
+    });
+    control.IsBackground=true; control.Start();
+    bool exited=false;
+    while(!stop.WaitOne(20)) if(!exited && WaitForSingleObject(root,0)==0) { exited=true; ReportExit(root,false); }
+    var clock=System.Diagnostics.Stopwatch.StartNew();
+    while(!exited && Thread.VolatileRead(ref Reason)!=2 && clock.ElapsedMilliseconds<grace && WaitForSingleObject(root,20)!=0) {}
+    if(!exited && WaitForSingleObject(root,0)==0) { exited=true; ReportExit(root,false); }
+    lock(JobGate) { Check(TerminateJobObject(Job,1)); }
+    clock.Restart(); bool empty=false;
+    while(clock.ElapsedMilliseconds<10000) {
+      ACCOUNTING accounting;
+      lock(JobGate) { Check(QueryInformationJobObject(Job,1,out accounting,(uint)Marshal.SizeOf(typeof(ACCOUNTING)),IntPtr.Zero)); }
+      if(accounting.active==0) { empty=true; break; }
+      Thread.Sleep(20);
+    }
+    if(!empty) throw new Exception("the session job did not empty within 10 s");
+    if(!exited) { WaitForSingleObject(root,10000); ReportExit(root,true); }
+    Report(new Dictionary<string,object> { {"kind","closed"} });
+    return 0;
+  }
+}
+}
