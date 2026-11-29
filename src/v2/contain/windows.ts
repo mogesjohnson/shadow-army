@@ -37,7 +37,7 @@ export interface ManagedProcess {
   kill?(): Promise<void>;
   /** CH-1: the PATH entries left out of the lookup and the child's PATH. */
   readonly droppedPath: string[];
-  /** #111 C19: after a confirmed close, what the driver's own cleanup left behind; a diagnostic, never a teardown failure. */
+  /** After a confirmed close, what the driver's own cleanup left behind; a diagnostic, never a teardown failure. The Windows driver leaves nothing (PO-19: no temp folder); other drivers may set it. */
   readonly cleanupDiagnostic?: string;
 }
 
@@ -585,7 +585,7 @@ export function packagedSupervisor(): { binary: string; record: string } {
  * PO-14 steps 1 and 2 for the Windows launcher, on every launch: the packaged launcher and its record
  * are there as plain files (lstat: no symbolic link or junction), the record names this source's hash,
  * and the launcher's bytes hash to the record. Anything else throws, and nothing starts. The launcher is
- * never compiled or written here (PO-19): a missing or altered one is fixed by reinstalling the package,
+ * never compiled or written here (PO-19). The check runs just before the launch by path; a same-user swap between them is out of scope (PR note): a missing or altered one is fixed by reinstalling the package,
  * or in a checkout by `npm run build` on Windows.
  */
 export async function supervisorBinary(files = packagedSupervisor()): Promise<string> {
