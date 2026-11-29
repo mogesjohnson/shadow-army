@@ -79,9 +79,9 @@ If the soldier does not touch README.md, rerun the brief and say plainly "you mu
 
 ## 5. Stop the post office
 
-Exit Claude Code with `/exit` (or close the window). The mod releases the lease at the session's end and the post office closes by itself. If the mod is killed, the lease runs out after 20 seconds and it closes anyway.
+Exit Claude Code with `/exit` (or close the window). The mod releases the lease at the session's end and the post office closes by itself. If the mod is killed, the lease runs out after 30 seconds of counted time and it closes anyway.
 
-Check: `.shadow\v2\post-office.lock` is gone, and there is no leftover `node` process running `modRelay.js` or the post office (Task Manager, Details tab). If the lock stays after 30 seconds, end that node process, then delete the lock file. That clean-up is not tested live.
+Check: the newest lock file in `.shadow\v2\lock\` (named `<n>.lock`) now holds `{"released":true}`, `.shadow\v2\post-office.lock` is gone, and there is no leftover `node` process running `modRelay.js` or the post office (Task Manager, Details tab). The released `<n>.lock` stays on purpose: the next start replaces it. Do not delete lock files. If the lock does not say released after 30 seconds, end that node process; the next start replaces a lock whose process is gone. That clean-up is not tested live.
 
 ## 6. What to paste on the build PR (VER-8)
 
@@ -93,7 +93,7 @@ Paste these, in this order:
 2. The two cards, copied as text.
 3. The output of `git status --short` and `git log -1 --oneline` in your folder after each brief.
 4. The applied files' contents. They are added with intent to add (` A`), so `git diff -- notes` shows them in full; `Get-Content notes\live-run-1.md, notes\live-run-2.md` works too. Then `git diff README.md`, which should be empty.
-5. Whether the post office stopped on `/exit` (lock file gone, no node process).
+5. Whether the post office stopped on `/exit` (newest lock file says released, no node process).
 6. Tokens and cost for each brief. In the session log (the card's `Log:` path), `Select-String '"type":"usage"' <log>` finds the usage records: input, cached input and output tokens, and `costUsd` where claude reports one. Paste the figures, not the whole lines.
 7. The spend: these briefs' tokens and cost added to the release's spend so far, against the budget in spec section 5.1, and any go you gave to pass it, with your words and the date.
 8. The result: **pass** if both cards and both folder checks match the steps above and the post office stopped, otherwise **fail**, naming the step that did not match.
