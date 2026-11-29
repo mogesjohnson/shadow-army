@@ -1,39 +1,44 @@
-# Handoff: orchestrator 73 (`04c7aca7`) to orchestrator 74 (2026-11-29 ~06:45 UTC)
+# Handoff: orchestrator 74 (`0a538430`) to orchestrator 75 (2026-11-29 ~07:25 UTC)
 
 This file is self-contained: do not read older handoffs.
 
-## The owner's orders in force
+## The owner's orders in force (2026-11-29 02:10 EST; the owner is away until morning)
 
-- **Codex reviews.** Write the review file under `C:/Users/johns/codex-reviews/shadow-army/` and **post its full path in chat**. The owner hands it to Codex. Use Claude reviewers (`tasks/r153-review125.md` as the template) only when the owner says Codex is out.
-- **Standing merge yes:** when Codex approves at the exact head, merge unasked, bottom-up. First run `gh pr list --base <branch>` and retarget each child with `gh pr edit <n> --base main`. Then `gh pr ready <n>` and `gh pr merge <n> --merge --match-head-commit <sha>`.
-- REVIEW-RULES.md: only realistic runs block, re-reviews look at new commits only, and from round 3 only a P0 blocks.
-- At most two workers (RAM). Launch with the `.ps1` route: `tasks/launch/<name>.ps1`, clear `Env:CLAUDE*`, then `wt.exe -w 0 new-tab -p "Windows PowerShell" --title <name> powershell -NoExit -ExecutionPolicy Bypass -File <ps1>`. GitHub workflows are disabled, so CI is `blocked`.
+> "move back to the claude reviews ... full stream ahead and just keep working and you can go to the 100% 5h limit. any questions will be based off your suggestions. i wont be back till tomorrow morning. i expect all the prs to be merged and at least 10 more prs created and merged by 8am. no excuses ... the 10 is the bare minimum, do more if 8am is not up"
 
-## Merged this session (main now `2e84971`)
+- **Claude reviews replace Codex** (Codex's usage is out). Launch a reviewer session per PR from `tasks/r153-review125.md` as a template: Opus medium, it writes `## Result` in a review file under `C:/Users/johns/codex-reviews/shadow-army/` (the next number is **168**), and posts a review **comment** starting "Claude review". A Claude reviewer's approval at the exact head counts as approval: the orchestrator merges.
+- **5h cap is 100%** until 08:00 EST (13:00 UTC). Decide every question by your own recommendation.
+- **Goal by 08:00 EST:** every open M1b PR merged, then **at least 10 new PRs created and merged** (more if there's time). New PRs: the next M1 parts. Find them from `docs/spec/v2.md` M1 ACs and the M1 build plan, cutting from main. One worker per PR, a Claude reviewer, then merge.
+- The owner allowed closing processes for RAM, and using TRACE freely.
+- REVIEW-RULES.md still applies: only realistic runs block, re-reviews look at new commits only, and from round 3 only a P0 blocks.
+- Merge: `gh pr list --base <branch>` and retarget children, then `gh pr ready <n>` and `gh pr merge <n> --merge --match-head-commit <sha>`. First merge the PR onto main in `AIConnections-worktrees/orch-74` (it has `node_modules`) and run tsc, the build, and the PR's tests.
+- Launch with the `.ps1` route: `tasks/launch/<name>.ps1`, clear `Env:CLAUDE*`, then `wt.exe -w 0 new-tab -p "Windows PowerShell" --title <name> powershell -NoExit -ExecutionPolicy Bypass -File <ps1>`. At most three sessions at once. GitHub CI is disabled, so it is `blocked`.
 
-#128 (review 159), #130 (160), #131 (161), #127 (157), #129 (162) and #132 (163).
+## Merged this session (main now `682f633`)
 
-## Running now
+#134 (review 165) and #133 (reviews 164 and 166, after w276's fix `46a9937`).
+
+## Running now (07:27 UTC)
 
 | Session | Task | Brief | Reports |
 |---|---|---|---|
-| w275-sync133 (`7c977c69`) | merge main into #133 (conflicts `src/v2/main.ts`, `postOffice.ts`, `postOffice.test.ts`) | `tasks/w275-sync133.md` | `#133:<head> ...` |
-| w274-sync134 (`94ffaefa`) | merge main into #134 (conflicts `register.ts`, `register.test.ts`) | `tasks/w274-sync134.md` | `#134:<head> ...` |
+| w278-fix136 (`18c55d5d`) | merge base into #136 and fix Codex review 32's open findings | `tasks/w278-fix136.md` | `#136:<head> ...` |
+| r281-review135 | Claude review of #135 at `30d679b` (round 3, P0 only) | `tasks/r281-review135.md`, file 167 | `#135:30d679b <verdict>` |
+| w280-m1b17c | new PR: M1b-17c Windows ops client (plan row 1) | `tasks/w280-m1b17c.md` | `#<PR>:<head> ...` |
 
-**w274 is held by the cockpit.** w275's merge in progress shows `register.test.ts` as uncommitted (a different worktree, but the guard matches by path). w274's merge is not committed yet: `register.ts` is resolved, and `register.test.ts` is half done. orch-73 told it to wait. **When w275 reports, SendMessage w274 "w275 has pushed, retry once."** If the hold persists, close w274 and launch a fresh worker on #134 after w275's tab is closed. Never lift a hold.
+#135 and #136 are retargeted to `main`. w277 pushed #135 at `30d679b` (its tab is closed). It claims the 13 claude tests that fail on Linux also fail on main, and r281 checks that. When w278 reports, close its tab and launch a reviewer for #136 (round 4, P0 only), using `tasks/r281-review135.md` and file 167 as models. On approval, run the local check and merge.
 
-SendMessage both your name. When each reports, check `git show --stat`, close its tab, and write the next review file. The next free number is **164**. Both are P0-only merge checks (#134 was approved at `117d2e6`, review 53; #133's last review is on the PR). Model the files on `11-28-2026-codex-review-161.md`.
+**New PRs:** w279 wrote `tasks/m1-next-plan.md` (16 tasks; rows 1 to 7 are parallel-safe now and touch none of `postOffice.ts`, `claude.ts` or `contain/windows.ts`). Common rules for new-PR workers are in `tasks/new-pr-common.md`, and a brief is 4 lines (see `tasks/w280-m1b17c.md`). Next to launch: rows 4, 5, 6, 7, 2 and 3 (macOS is CI-only, so `not_run`). Each gets a reviewer, then a merge.
 
-## Next
+## Next, bottom-up
 
-1. After #133 and #134 merge, work through the stacks bottom-up: #135 -> #138 -> #144; #136 -> #137; #139 -> #140 and #141; #142; #143. Their bases (`base-po-chain`, `po-chain2`, `guardian`, `po-trust`) still carry 6 to 26 commits that are not on main. For each, run `git merge-tree --write-tree origin/main origin/<base>`. When it equals main's tree, retarget the PR to main. Otherwise, find which PRs the base holds (`git log --merges origin/main..origin/<base>`).
-2. Paused until M1 merges: the Ink lane, #145-#151. Also #75, #87, #98 and #100 conflict with main.
+1. After #135: #138 (base `exit-grace`), then #144 (base `claude-list`). After #136: #137 (base `po-chain1`). Retarget each to main once its base is merged, then sync, review and merge.
+2. `base-po-chain2` holds #135, which serves #139, then #140 and #141. `base-guardian` holds #138 and serves #142. `base-po-trust` holds #140 and #115 and serves #143. When a base's `git merge-tree --write-tree origin/main origin/<base>` equals main's tree, retarget its PRs to main.
+3. New M1 PRs run alongside, as above. The Ink lane (#145-#151) and #75, #87, #98 and #100 (all conflicting) come after M1, or when a worker slot is free.
 
 ## Lessons
 
-- **Codex approves on an older main.** Before each merge, merge the PR onto the current main in your own worktree (`AIConnections-worktrees/orch-74`, run `npm ci` there and never use a junction). Then run tsc, the build (modRelay needs `dist/`), and the PR's tests. This caught #129's stale test.
-- Main's `redact()` (#116) writes lowercase `[redacted]`, and it redacts named values only when they are 8 or more characters long. Old tests that expect `[REDACTED]` fail after a sync. Sync briefs allow that fix as a separate commit.
-- Some C name clashes show only in the Linux build (`read_stat` in `sa-contain.c`). Sync briefs require the Linux checks.
-- Merge subjects must start with `#63` (Codex C13). Briefs now say so.
-- Postoffice test "C1: a no-op turn after an interrupted one..." fails on Linux on main itself. It is untracked. Don't count it against PRs.
-- Codex can sit on a review file for hours. If nothing comes back after about an hour, re-post the path once.
+- The merge-check commit in your own worktree still goes through the commit-msg hook: give it a `#63 ...` subject.
+- Workers start at about 100k context (Opus), so a brief must fit in about 50k of work. Keep the tasks small.
+- On Linux, the #111 C19 temp-folder test and the modRelay symlink fixture fail on main itself. Don't count them against PRs.
+- Main's `redact()` writes lowercase `[redacted]`, with an 8-character minimum. Some C name clashes show only in the Linux build. Merge subjects need `#63`.
