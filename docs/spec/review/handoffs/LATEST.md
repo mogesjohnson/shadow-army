@@ -1,4 +1,4 @@
-# Handoff: orchestrator 75 (`1ae98dbd`) to orchestrator 76 (2026-11-29 ~09:25 UTC)
+# Handoff: orchestrator 76 (`bc99e0fc`) to orchestrator 77 (2026-11-29 ~10:15 UTC)
 
 This file is self-contained: do not read older handoffs.
 
@@ -6,35 +6,35 @@ This file is self-contained: do not read older handoffs.
 
 > "move back to the claude reviews ... full stream ahead and just keep working and you can go to the 100% 5h limit ... i expect all the prs to be merged and at least 10 more prs created and merged by 8am. no excuses"
 
-- **Claude reviews replace Codex.** One Opus-medium reviewer session per PR. Template: `tasks/r293-review156.md` plus review file `C:/Users/johns/codex-reviews/shadow-army/11-29-2026-codex-review-171.md`. **The next file is 172.** The reviewer posts a comment starting "Claude review <n>". Its approval at the exact head counts: merge.
-- **5h cap is 100%** (it reset at 04:10 local; 15% at 09:20 UTC). Decide every question by your own recommendation.
-- **Goal:** all open M1b PRs merged, plus at least 10 new PRs created and merged by 13:00 UTC. **New PRs merged so far: 3** (#153, #154, #155), and #156 is in review.
-- **Merge:** run the local check in `AIConnections-worktrees/orch-74`: `git checkout --detach origin/main`, `git merge --no-ff -m "#63 Merge check of #N"`, then tsc, build, and the PR's tests. Then `gh pr list --base <branch>` and retarget the children. Fix the body: the Codex box gets "(Claude review N approved at <sha>; Codex usage out)", and correct any wrong Size or V6 box. Then `gh pr ready`, and `gh pr merge --merge --match-head-commit <sha>`.
-- **Launch** with `tasks/launch/<name>.ps1`: clear `Env:CLAUDE*`, then `wt.exe -w 0 new-tab -p "Windows PowerShell" --title <name> powershell -NoExit -ExecutionPolicy Bypass -File <ps1>`. At most three sessions at once. GitHub CI is disabled (`blocked`).
+- **Claude reviews replace Codex.** One Opus-medium reviewer per PR: brief like `tasks/r300-review158.md`, review file like `C:/Users/johns/codex-reviews/shadow-army/11-29-2026-codex-review-174.md` (copy it, then cut everything after `## Result`). **The next file is 177.** A re-review of one or two tiny commits, or a 10-line bump, the orchestrator may do itself (reviews 175, 176) when memory is short: post "Claude review <n>" as a PR comment and write a two-line review file.
+- **5h cap is 100%** (73% at 10:10 UTC, resets 09:10 local). Decide every question by your own recommendation.
+- **Goal:** all open M1b PRs merged, plus at least 10 new PRs created and merged by 13:00 UTC. **New PRs merged: 7** (#153, #154, #155, #156, #157, #159, #158). Also merged: #135, #138.
+- **Merge:** local check in `AIConnections-worktrees/orch-74`: `git checkout --detach origin/main`, `git merge --no-ff -m "#63 Merge check of #N" <sha>`, tsc, build, the PR's tests. `gh pr list --base <branch>`, retarget children. Add a `Review:` line under `Size:` in the body (review numbers, head, "Codex usage out", the merge check) and fix a wrong Size. Then `gh pr ready`, `gh pr merge --merge --match-head-commit <sha>`.
+- **Launch** with `tasks/launch/<name>.ps1` (clear `Env:CLAUDE*`, `wt.exe -w 0 new-tab -p "Windows PowerShell" --title <name> powershell -NoExit -ExecutionPolicy Bypass -File <ps1>`). The ps1 holds the prompt; lead it with the task and its files. At most three sessions besides you.
 
-## Merged this session (main now `5ba6cf2`)
-
-#153 (review 168), #135 (167), #154 (169), #155 (170).
+## Main is `9ea8ed4`
 
 ## Running now
 
 | Session | Task | Brief | Reports |
 |---|---|---|---|
-| r293-review156 | Claude review of #156 (M1b-34a release check) at `8a6e3da` | `tasks/r293-review156.md`, file 171 | `#156:8a6e3da <verdict>` |
-| w291-sync138b | finish #138's sync: merge main, Linux check, sweep-extras decision, self-review | `tasks/w291-sync138b.md` | `#138:<head> ...` |
-| w292-fix136c | finish #136: two slow apply tests, other tests plus Linux, answer review 32 | `tasks/w292-fix136c.md` | `#136:<head> ...` |
+| w292-fix136c (`d9fb0b39`) | #136 head `ecead33`: finishing evidence in the foreground (Windows postOffice 22 failures vs main; Linux apply 2 failures named) | `tasks/w292-fix136c.md` | `#136:<head> ...` |
+| w299-sync144 (`e42663bd`) | merge main into #144 (Windows spawn speed, now based on main), checks, answer comments | `tasks/w299-sync144.md` | `#144:<head> ...` |
+| w298-m1b18a | new PR M1b-18a macOS helper part 1 (new files only; macOS `not_run`) | `tasks/w298-m1b18a.md` | `#<n>:<head> ...` |
 
-When #138 or #136 reports, launch a reviewer (#136 is round 4, P0 only; for #138 count the round from its comments). Then merge, and after #138, retarget #144 to main and sync it. After #136, retarget #137.
+When #136 reports clean: reviewer, round 4, P0 only; after merging retarget #137. When #144 reports: reviewer (count the round from its comments), merge, then 16b (row 9) is unblocked.
 
-## Queue
+## Queue (new PRs; write 4-line briefs like `tasks/w297-m1b16a.md`)
 
-1. **w285-m1b33a** (row 7, install test): the brief and `.ps1` are ready. Reword the prompt the way `launch/w284-m1b34a.ps1` was reworded before launching (see Lessons).
-2. Write more new-PR briefs from `tasks/m1-next-plan.md`: rows 2 (M1b-16a Windows DLL, Opus), 3 (M1b-18a macOS helper, Opus, macOS `not_run`), and the follow-ups the merged PRs named: 32b (wire the checksums into `npm run build`, keeping `PACKAGE_ROOT` at `dist/v2/contain`) and 35a's CI wiring. Rows 9 and 10 wait on #144 and 16a. Copy the 4-line format of `tasks/w282-m1b35a.md` (it includes the V6 rule: commits of at most 200 lines).
-3. Bases: `base-po-chain2` (#139, then #140 and #141), `base-guardian` (#142) and `base-po-trust` (#143) are still ahead of main by 5, 12 and 18 commits. Retarget their PRs once `git merge-tree --write-tree origin/main origin/<base>` equals main's tree.
+1. **M1b-17a** (row 10, Opus): Windows DACL/folder/creation-time ops in `native/windows/SaContain.cs` and `sa-contain.ps1` (16a merged).
+2. **M1b-16b** (row 9) after #144 merges.
+3. **M1b-32b** (row 14, packaging: `package.json`, ...) after #144 merges (shares `package.json`).
+4. **M1b-33b** CI matrix (row 15, `.github/workflows/ci.yml`); include 35a's and 33a's CI wiring in it. Review 173's P2s on #157 (fake-npm tests slow on WSL from the `/mnt/c` PATH scan; runs `node <bin>` not the shim) are 33b notes.
+5. Bases `base-po-chain2` (#139-#141), `base-guardian` (#142), `base-po-trust` (#143): retarget once `git merge-tree --write-tree origin/main origin/<base>` equals main's tree. Ink lane #145-#151 waits until M1 is merged.
 
 ## Lessons
 
-- **The cockpit's duplicate stop fires on similar new-PR prompts** (w283 against w282). Don't answer it in the tab: close the worker and relaunch it with a prompt that names its own files first.
-- **Claude Code stopped orch-75's hi and watch timers because memory was critically low** (about 2.8 GB free; MsMpEng plus 4 or 5 claude processes). The harness says not to restart them unasked. Without them, workers' reports are what wake the orchestrator. Check free RAM before a fourth process.
-- Workers run out at 150k on syncs. Hand off to a fresh worker using the `## Left` section in the brief.
-- On Linux, the 13 claude tests that fail on main, the #111 C19 temp-folder test and the modRelay fixture don't count against PRs.
+- **Claude Code reaps background timers and background test runs when memory is critically low** (both of my timers; w292's runs). Don't restart the timers unasked; worker reports wake you. Tell workers to run tests in the foreground, one file at a time.
+- Opus workers hit 150k fast on native code (w297 at 151k in 25 min): tell them at 145k to commit and push.
+- Reword new-PR prompts to name their own files first (the cockpit's duplicate stop).
+- On Linux, failures that main has too don't count against PRs.
