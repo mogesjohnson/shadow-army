@@ -151,7 +151,8 @@ describe("M1-AC28: the audited change lands in the owner's folder, uncommitted",
     repo.write("src/b.ts", "not audited\n"); repo.git("commit", "-qam", "moved after the audit");
     repo.git("checkout", "-q", "main");
     const write = { applicable: true, start, tip, base: start, branch: "shadow/tank" } as WriteOutcome;
-    expect(await applyAudited(repo.dir, write)).toEqual({ applied: true, files: [{ change: "M", path: "src/a.ts" }] });
+    const harness = new HarnessGit({ repo: findRepo(repo.dir), hooksDir: mkdtempSync(join(tmpdir(), "sa-apply-hooks-")) });
+    expect(await applyAudited((args, kind) => harness.run(args, kind), write)).toEqual({ applied: true, files: [{ change: "M", path: "src/a.ts" }] });
     expect(await readFile(join(repo.dir, "src/a.ts"), "utf8")).toBe("audited\n");
     expect(await readFile(join(repo.dir, "src/b.ts"), "utf8")).toBe("b\n");
   });
@@ -213,11 +214,11 @@ describe("M1-AC28: the audited change lands in the owner's folder, uncommitted",
     await git(wt, ["commit", "-qm", "after the audit"]);
     const harness = new HarnessGit({ repo: findRepo(repo.dir), hooksDir: mkdtempSync(join(tmpdir(), "sa-apply-hooks-")) });
     const ran: string[] = [];
-    const run: RunGit = (args, kind, cwd) => { ran.push(args[0]!); return harness.run(args, kind, cwd); };
-    const write = { applicable: true, base, commit: audited, branch: "shadow/tank/t1" } as WriteOutcome;
+    const run: RunGit = (args, kind) => { ran.push(args[0]!); return harness.run(args, kind); };
+    const write = { applicable: true, base, start: base, tip: audited, branch: "shadow/tank/t1" } as WriteOutcome;
     // A changed id refuses before anything is applied: an abbreviation, or an id no commit has.
-    for (const commit of [audited.slice(0, 12), "0".repeat(40)]) {
-      expect(await applyAudited(run, { ...write, commit })).toMatchObject({ applied: false, reason: expect.stringContaining("is not a commit in the repository") });
+    for (const tip of [audited.slice(0, 12), "0".repeat(40)]) {
+      expect(await applyAudited(run, { ...write, tip })).toMatchObject({ applied: false, reason: expect.stringContaining("is not a commit in the repository") });
     }
     expect(await applyAudited(run, write)).toEqual({ applied: true, files: [{ change: "M", path: "src/a.ts" }] });
     expect(await readFile(join(repo.dir, "src/a.ts"), "utf8")).toBe("audited\n");
@@ -238,16 +239,16 @@ describe("M1-AC28: the audited change lands in the owner's folder, uncommitted",
     const commit = (await git(wt, ["rev-parse", "HEAD"])).trim();
     const harness = new HarnessGit({ repo: findRepo(repo.dir), hooksDir: mkdtempSync(join(tmpdir(), "sa-apply-hooks-")) });
     let applied = false;
-    const run: RunGit = async (args, kind, cwd) => {
+    const run: RunGit = async (args, kind) => {
       const before = fail(args, applied);
       if (before instanceof Error) throw before;
       if (before) return before;
-      const result = await harness.run(args, kind, cwd);
+      const result = await harness.run(args, kind);
       if (args[0] === "apply" && args.length === 3 && result.code === 0) { applied = true; const after = fail(["after", ...args], applied); if (after instanceof Error) throw after; }
       if (args[0] === "apply" && args[1] === "-R" && args.length === 4) { const after = fail(["after-undo"], applied); if (after instanceof Error) throw after; }
       return result;
     };
-    const result = await applyAudited(run, { applicable: true, base, commit, branch: "shadow/tank/t1" } as WriteOutcome);
+    const result = await applyAudited(run, { applicable: true, base, start: base, tip: commit, branch: "shadow/tank/t1" } as WriteOutcome);
     repo.git("worktree", "remove", "--force", wt);
     return { repo, result, a: await readFile(join(repo.dir, "src/a.ts"), "utf8") };
   }
