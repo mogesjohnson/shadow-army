@@ -1,8 +1,10 @@
 // Release reproducibility and supply-chain check (PO-20, M1-AC21).
 // Pure functions first; the command line at the bottom wires them to a build command and `npm audit`.
 import { createHash } from "node:crypto";
-import { readdirSync, readFileSync, statSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join, relative, sep } from "node:path";
+import { pathToFileURL } from "node:url";
 
 export const SUMS_NAME = "SHA256SUMS";
 
@@ -116,3 +118,45 @@ export function checkAdvisories(audit, bundled) {
 export function releaseNotesList(bundled) {
   return bundled.map((p) => `- ${p.name} ${p.version} (${p.license})\n`).join("");
 }
+
+// ---- Command line ----
+
+/** Run `command` twice, each time with SA_RELEASE_OUT set to a fresh folder; return both trees' problems. */
+export function buildTwice(command, outDir, run = spawnSync) {
+  const hashes = [];
+  for (const n of [1, 2]) {
+    const dir = join(outDir, `build-${n}`);
+    rmSync(dir, { recursive: true, force: true });
+    mkdirSync(dir, { recursive: true });
+    const r = run(command[0], command.slice(1), { env: { ...process.env, SA_RELEASE_OUT: dir }, encoding: "utf8" });
+    if (r.error || r.status !== 0) return { problems: [`build ${n} failed: ${r.error?.message ?? `exit ${r.status}`}`] };
+    hashes.push(hashTree(dir));
+  }
+  return { problems: compareTrees(hashes[0], hashes[1]), first: join(outDir, "build-1"), hashes: hashes[0] };
+}
+
+/** `check-release.mjs --out <dir> [--lock package-lock.json] [--audit audit.json] -- <build command...>` */
+export function main(argv) {
+  const dash = argv.indexOf("--");
+  const flag = (name) => argv[argv.indexOf(name) + 1];
+  const out = argv.includes("--out") ? flag("--out") : null;
+  if (!out || dash < 0 || dash === argv.length - 1) {
+    console.error("usage: check-release.mjs --out <dir> [--lock <file>] [--audit <file>] -- <build command...>");
+    return 2;
+  }
+  const lock = JSON.parse(readFileSync(argv.includes("--lock") ? flag("--lock") : "package-lock.json", "utf8"));
+  const bundled = bundledPackages(lock);
+  const problems = checkLicenses(bundled);
+  if (argv.includes("--audit")) problems.push(...checkAdvisories(JSON.parse(readFileSync(flag("--audit"), "utf8")), bundled));
+  const built = buildTwice(argv.slice(dash + 1), out);
+  problems.push(...built.problems);
+  if (built.first) {
+    writeFileSync(join(built.first, SUMS_NAME), formatSums(built.hashes));
+    problems.push(...verifySums(built.first));
+    writeFileSync(join(out, "release-notes-dependencies.md"), releaseNotesList(bundled));
+  }
+  for (const p of problems) console.error(`release check: ${p}`);
+  return problems.length === 0 ? 0 : 1;
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) process.exit(main(process.argv.slice(2)));
