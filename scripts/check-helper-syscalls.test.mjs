@@ -34,6 +34,10 @@ describe("helperCalls", () => {
     expect(helperCalls(trace).map((c) => c.name)).toContain("setsid");
     expect(helperCalls(trace).some((c) => c.name === "socket")).toBe(false);
   });
+  it("drops a child's calls after an exec that strace split across lines", () => {
+    const trace = `${start}\n101 execve("/bin/true", ["true"], 0 <unfinished ...>\n101 <... execve resumed>) = 0\n101 access("/etc/ld.so.preload", R_OK) = -1`;
+    expect(helperCalls(trace).some((c) => c.name === "access")).toBe(false);
+  });
   it("keeps a child's calls after a failed exec", () => {
     const trace = `${start}\n101 execve("/nope", ["x"], 0) = -1 ENOENT (No such file)\n101 socket(AF_INET, SOCK_STREAM, 0) = 5`;
     expect(helperCalls(trace).some((c) => c.name === "socket")).toBe(true);
@@ -76,6 +80,9 @@ describe("modeProblem", () => {
 });
 
 describe("ALLOWED_SYSCALLS", () => {
+  it("has the calls the helper makes on every run", () => {
+    for (const name of ["getpeername", "waitid", "getsockopt", "pidfd_send_signal"]) expect(ALLOWED_SYSCALLS.has(name)).toBe(true);
+  });
   it("has no call that opens a network connection, changes a file or its rights, or traces", () => {
     for (const name of ["socket", "connect", "bind", "listen", "accept", "unlink", "rename", "chmod", "setuid", "ptrace"]) {
       expect(ALLOWED_SYSCALLS.has(name)).toBe(false);

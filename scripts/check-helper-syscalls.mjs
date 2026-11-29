@@ -19,7 +19,7 @@ export const ALLOWED_SYSCALLS = new Set([
   "execve", "brk", "arch_prctl", "set_tid_address", "set_robust_list", "rseq", "prlimit64",
   "readlink", "readlinkat", "getrandom", "mprotect", "mmap", "munmap",
   "read", "write", "close", "open", "openat", "getdents64", "fstat", "newfstatat", "fstatfs",
-  "statfs", "fcntl", "getsockopt", "poll", "ppoll", "signalfd4", "rt_sigprocmask",
+  "statfs", "fcntl", "getsockopt", "getpeername", "waitid", "getsid", "uname", "poll", "ppoll", "signalfd4", "rt_sigprocmask",
   "rt_sigaction", "rt_sigreturn", "prctl", "clone", "clone3", "fork", "vfork", "wait4",
   "kill", "pidfd_open", "pidfd_send_signal", "setsid", "setpgid", "getpid", "getppid",
   "getpgid", "clock_gettime", "pipe2", "sendto", "exit", "exit_group",
@@ -45,6 +45,7 @@ export function helperCalls(trace) {
   let rootExecs = 0;
   for (const line of trace.split("\n")) {
     const call = parseLine(line);
+    if (call?.resumed && call.name === "execve" && /= 0$/.test(line) && call.pid !== root) execed.add(call.pid);
     if (!call || call.resumed) continue;
     root ??= call.pid;
     if (execed.has(call.pid)) continue;
@@ -119,6 +120,9 @@ export async function checkHelper(helper) {
       const { code, lines } = await traceRun(helper, args, trace, script);
       for (const p of traceProblems(readFileSync(trace, "utf8"))) problems.push(`${name}: ${p}`);
       if (code !== want) problems.push(`${name}: exit ${code}, wanted ${want}`);
+      if (name === "guard, start and kill" && !/execve\("\/bin\/true"/.test(readFileSync(trace, "utf8"))) {
+        problems.push(`${name}: the CLI was not exec'd`);
+      }
       if (name === "unknown operation" && !lines.some((l) => l.includes("unknown operation"))) {
         problems.push("unknown operation: no refusal reported");
       }
