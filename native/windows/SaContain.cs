@@ -73,6 +73,21 @@ public static class SaContain {
   }
   static string Stamp(long value) { return value.ToString(CultureInfo.InvariantCulture); }
 
+  // Every live process in the job (JobObjectBasicProcessIdList); a pid whose identity can't be read goes to unverified.
+  static List<object> Members(IntPtr job,List<uint> unverified) {
+    if(job==IntPtr.Zero) throw new Exception("the session job is closed");
+    for(int capacity=64;;capacity*=4) {
+      int bytes=8+capacity*IntPtr.Size; IntPtr buffer=Marshal.AllocHGlobal(bytes);
+      try {
+        if(!QueryInformationJobObject(job,3,buffer,(uint)bytes,IntPtr.Zero)) { int error=Marshal.GetLastWin32Error(); if(error==234 && capacity<65536) continue; throw new Win32Exception(error); }
+        int assigned=Marshal.ReadInt32(buffer,0),listed=Marshal.ReadInt32(buffer,4);
+        if(assigned>listed) { if(capacity<65536) continue; throw new Exception("the job holds more processes than one listing can read"); }
+        var found=new List<object>();
+        for(int i=0;i<listed;i++) { uint pid=(uint)Marshal.ReadIntPtr(buffer,8+i*IntPtr.Size).ToInt64(); long start=StartTimeOf(pid,job); if(start>0) found.Add(new Dictionary<string,object> { {"pid",pid}, {"creationTime",Stamp(start)} }); else if(start<0) unverified.Add(pid); }
+        return found;
+      } finally { Marshal.FreeHGlobal(buffer); }
+    }
+  }
 
   // PO-19: one line of JSON, read a byte at a time so nothing after it is taken from the CLI's standard input.
   static Dictionary<string,object> Bootstrap(Stream input) {
@@ -146,10 +161,26 @@ public static class SaContain {
     }
   }
 
-  static int Reason; // 0 running, 1 close, 2 kill
+  static int Reason, Listing; // Reason: 0 running, 1 close, 2 kill. Listing: 1 while a listing runs.
   static void Stop(ManualResetEvent stop,int reason) { if(reason==2) Interlocked.Exchange(ref Reason,2); else Interlocked.CompareExchange(ref Reason,reason,0); stop.Set(); }
   static void ReportExit(IntPtr root,bool killed) { uint code; Check(GetExitCodeProcess(root,out code)); var report=new Dictionary<string,object> { {"kind","exited"}, {"code",code} }; if(killed) report["killed"]=true; Report(report); }
 
+  // "list <id>" on its own thread, one at a time, so the control thread keeps reading close, kill and a lost connection.
+  static void List(string id,int delay) {
+    if(Interlocked.CompareExchange(ref Listing,1,0)!=0) { Report(new Dictionary<string,object> { {"kind","list"}, {"id",id}, {"message","another listing is still running"} }); return; }
+    var lister=new Thread(delegate() {
+      Dictionary<string,object> reply;
+      try {
+        if(delay>0) Thread.Sleep(delay);
+        var unverified=new List<uint>(); List<object> found;
+        lock(JobGate) { found=Members(Job,unverified); }
+        reply=new Dictionary<string,object> { {"kind","list"}, {"id",id}, {"processes",found}, {"unverified",unverified} };
+      } catch(Exception error) { reply=new Dictionary<string,object> { {"kind","list"}, {"id",id}, {"message",error.Message} }; }
+      Interlocked.Exchange(ref Listing,0);
+      try { Report(reply); } catch {}
+    });
+    lister.IsBackground=true; lister.Start();
+  }
 
   // PO-10: "close" gives the CLI up to the grace to exit by itself (the post office has closed its standard
   // input); "kill", any other line, and a connection that closes without "close" end the tree at once. Then the job is
@@ -162,7 +193,8 @@ public static class SaContain {
       try {
         var reader=new StreamReader(stream,new UTF8Encoding(false)); string line;
         while((line=reader.ReadLine())!=null) {
-          Stop(stop,line=="close" ? 1 : 2);
+          if(line.StartsWith("list ")) List(line.Substring(5),delay);
+          else Stop(stop,line=="close" ? 1 : 2);
         }
       } catch {}
       Interlocked.CompareExchange(ref Reason,2,0); stop.Set();
