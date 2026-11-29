@@ -942,6 +942,15 @@ describe("native persistent Claude channel (synthetic protocol; no provider call
     expect(events.find((event) => event.type === "closed")?.data).toMatchObject({ refusedStart: true });
   }, 15_000);
 
+  windowsOnly("still reads the refusal on stderr when a paused channel's CLI exits (PO-1 with PO-7's pause)", async () => {
+    const { channel, events } = await setup({ autonomy: "full", fakeArgs: ["--fake-refuse-managed"] });
+    channel.pause();
+    const result = await channel.send("hello");
+    expect(result.error?.message).toContain("disableBypassPermissionsMode");
+    await until(() => events.some((event) => event.type === "closed"));
+    expect(events.find((event) => event.type === "closed")?.data).toMatchObject({ refusedStart: true });
+  }, 15_000);
+
   it("ends a turn only on a result that names its message in either field (CH-2, M1-AC4)", async () => {
     const { events, emit, send } = await s6Protocol();
     const { pending, id } = await send("scoped");

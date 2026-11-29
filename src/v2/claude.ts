@@ -294,6 +294,10 @@ export class ClaudeChannel implements NativeChannel {
   /** The process or its output ended. Wait briefly for stderr, so a refusal's words are read before the reason is fixed. */
   private async ended(message: string): Promise<void> {
     if (this.closed) return;
+    // A CLI that exits while paused (PO-7) still has its last stderr and frames in the pipes: read them
+    // before the exit is classified, or a refusal or a login message looks like a crash.
+    this.paused = false;
+    this.stdout?.resume(); this.stderr?.resume();
     let timer: NodeJS.Timeout | undefined;
     await Promise.race([this.stderrDone, new Promise((resolve) => { timer = setTimeout(resolve, STDERR_DRAIN_MS); })]);
     clearTimeout(timer);
