@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { HarnessGitHeld, withConfig, type GitResult, type HarnessKind, type Retry } from "./harness.js";
 
@@ -42,6 +43,10 @@ export interface HarnessHoldOptions {
   statePath: string;
   /** The audit log. A promise is its acknowledgement: the row stays pending, in the record, until it resolves (PO-5, C48). */
   log?: (event: HoldEvent) => Promise<void> | void;
+  /** The environment `gitFor`'s git runs with (default `process.env`): it names the global and system config files. */
+  env?: NodeJS.ProcessEnv;
+  /** Reuse the scan's git output while what it read is unchanged (default true). Off only where a test fails the scan's own git. */
+  reuse?: boolean;
   /** The scan's bounds: entries in one repository's metadata, its submodules' included, and bytes in one file. */
   limits?: { entries?: number; bytes?: number };
 }
@@ -84,6 +89,85 @@ const same = (a: GitRepo, b: GitRepo) => keyOf(a) === keyOf(b) && canon(a.workTr
 const flat = (byRepo: Record<string, TrustedState>): TrustedState => Object.assign({}, ...Object.values(byRepo));
 const uncounted = /^(branch|remote)\./i;
 const LIMITS = { entries: 10_000, bytes: 16 * 1024 * 1024, repos: 1_000 };
+
+/**
+ * The scan's git output, reused while every file that output depends on holds the same bytes (WSP-10). A scan
+ * spawns git two or three times per repository, before and after every harness git command; the files are read
+ * instead, and git runs again the moment one differs. Content is hashed, never size or time. A file git read
+ * last time that is now missing or can't be read, or any input that can't be read, sends the call back to git.
+ */
+interface Inputs { watch: string[]; required: string[] }
+const CONFIG_LIST = "config\0--list\0--show-origin\0--show-scope\0-z";
+const INCLUDE = /^include(?:if\..*)?\.path\n(.+)$/is;
+
+/** The global config files git may read, there or not: a new one is a change too. */
+function globalConfigs(env: NodeJS.ProcessEnv): string[] {
+  if (env.GIT_CONFIG_GLOBAL) return [resolve(env.GIT_CONFIG_GLOBAL)];
+  const home = env.HOME || homedir();
+  return [join(home, ".gitconfig"), join(env.XDG_CONFIG_HOME || join(home, ".config"), "git", "config")];
+}
+
+/** What a scan's git call reads, from its own last output, or undefined for a call that isn't reused. */
+function inputsOf(env: NodeJS.ProcessEnv, repo: GitRepo, args: string[], result: GitResult): Inputs | undefined {
+  const joined = args.join("\0");
+  if (joined === "ls-files\0--stage\0-z") return { watch: [join(repo.gitDir, "index")], required: [] };
+  if (args.length === 5 && joined.startsWith("config\0--file\0") && joined.endsWith("\0--list\0-z")) return { watch: [args[2]!], required: [args[2]!] };
+  if (joined !== CONFIG_LIST) return undefined;
+  const required = new Set<string>(), watch = new Set([...globalConfigs(env), join(repo.commonDir, "config"), join(repo.gitDir, "config.worktree"), join(repo.gitDir, "HEAD")]);
+  if (env.GIT_CONFIG_SYSTEM) watch.add(resolve(env.GIT_CONFIG_SYSTEM));
+  const fields = result.stdout.split("\0");
+  for (let i = 0; i + 2 < fields.length; i += 3) {
+    const origin = fields[i + 1]!, entry = fields[i + 2]!;
+    if (!origin.startsWith("file:")) continue;
+    const file = resolve(repo.workTree, origin.slice("file:".length));
+    required.add(file);
+    // An include's target, there or not: its appearing changes what git reads.
+    const named = INCLUDE.exec(entry)?.[1];
+    if (named) watch.add(named.startsWith("~/") ? join(homedir(), named.slice(2)) : resolve(dirname(file), named));
+  }
+  return { watch: [...watch, ...required], required: [...required] };
+}
+
+/** The inputs' hash, or undefined when one can't be relied on. */
+function hashInputs(env: NodeJS.ProcessEnv, inputs: Inputs): string | undefined {
+  const parts = [Object.entries(env).filter(([name]) => /^(GIT_|HOME$|XDG_CONFIG_HOME$|USERPROFILE$)/.test(name)).sort().join("\0")];
+  for (const path of inputs.watch) {
+    try { parts.push(`${path}\0${sha(readFileSync(path))}`); } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (inputs.required.includes(path) || (code !== "ENOENT" && code !== "ENOTDIR")) return undefined;
+      parts.push(`${path}\0missing`);
+    }
+  }
+  return sha(parts.join("\0"));
+}
+
+export class GitMemo {
+  /** `env`: the environment the scan's git runs with, which names the global and system config files. */
+  constructor(private readonly env: NodeJS.ProcessEnv = process.env) {}
+  private readonly entries = new Map<string, { inputs: Inputs; hash: string; result: GitResult }>();
+  /** `gitFor`, with the scan's calls reused while their inputs hold. A call with command-line config always runs. */
+  gitFor(gitFor: HarnessHoldOptions["gitFor"]): HarnessHoldOptions["gitFor"] {
+    return (repo, config) => {
+      const git = gitFor(repo, config);
+      if (config?.length) return git;
+      return {
+        run: async (args, ...rest) => {
+          const key = `${keyOf(repo)}\0${canon(repo.workTree)}\0${args.join("\0")}`, last = this.entries.get(key);
+          if (last && hashInputs(this.env, last.inputs) === last.hash) return last.result;
+          this.entries.delete(key);
+          // What git may read, as known before it runs: a file among them that changes meanwhile isn't reused.
+          const known = last?.inputs ?? inputsOf(this.env, repo, args, { code: 0, stdout: "", stderr: "" });
+          const before = known && hashInputs(this.env, known);
+          const result = await git.run(args, ...rest);
+          const inputs = result.code === 0 ? inputsOf(this.env, repo, args, result) : undefined;
+          const hash = inputs && before !== undefined && hashInputs(this.env, known!) === before ? hashInputs(this.env, inputs) : undefined;
+          if (inputs && hash) this.entries.set(key, { inputs, hash, result });
+          return result;
+        },
+      };
+    };
+  }
+}
 
 /** A pointer file that doesn't match the tuple its repository registered with (WSP-10). */
 class PointerError extends Error {
@@ -355,7 +439,9 @@ export class HarnessHold {
   /** The record on disk holds every pending audit row: false after a write that failed, until one succeeds. */
   private recorded = true;
 
-  constructor(private readonly options: HarnessHoldOptions) { this.repos = [options.repo]; }
+  /** The scan's git, its calls reused while what they read holds the same bytes. */
+  private readonly scanGit: HarnessHoldOptions["gitFor"];
+  constructor(private readonly options: HarnessHoldOptions) { this.repos = [options.repo]; this.scanGit = options.reuse === false ? options.gitFor : new GitMemo(options.env).gitFor(options.gitFor); }
 
   get held() { return this.files !== undefined || this.timeout !== undefined; }
 
@@ -448,7 +534,7 @@ export class HarnessHold {
     this.write(() => { this.checking = true; }, [{ event: "inspecting" }]);
     let state: TrustedState = {};
     if (!baseline) {
-      const scan = await readState(this.options.repo, repo, this.options.gitFor, this.options.limits);
+      const scan = await readState(this.options.repo, repo, this.scanGit, this.options.limits);
       if (scan.problems.length) throw new Uninspectable(scan.problems.join(", "), "the repository can't be trusted");
       // The pointers the scan read are the ones checked against the tuple, not ones swapped in or added meanwhile (C15, C19).
       const moved = this.drift(pointers, scan.state);
@@ -721,7 +807,7 @@ export class HarnessHold {
         state[keyOf(repo)] = this.trusted?.[keyOf(repo)] ?? {};
         continue;
       }
-      const read = await readState(this.options.repo, repo, this.options.gitFor, this.options.limits);
+      const read = await readState(this.options.repo, repo, this.scanGit, this.options.limits);
       for (const label of pointers ? this.drift(pointers, read.state) : []) problems.add(label);
       state[keyOf(repo)] = read.state;
       for (const name of read.names) names.add(name);

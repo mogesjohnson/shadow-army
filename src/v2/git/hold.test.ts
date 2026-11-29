@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { PassThrough } from "node:stream";
@@ -26,8 +26,9 @@ function setup(limits?: { entries?: number; bytes?: number }) {
   /** `sink.fail`: the log throws EIO, as a full disk would (C36, C37). */
   const sink = { fail: false };
   const log = (event: HoldEvent) => { if (sink.fail) throw Object.assign(new Error("EIO: the log can't be written"), { code: "EIO" }); events.push(event); };
-  const open = (wrap?: (repo: GitRepo, runner: GitRunner) => GitRunner) =>
-    new HarnessHold({ repo: main, gitFor: (where, config) => (wrap ?? ((_, runner) => runner))(where, gitFor(where, config)), statePath, limits, log });
+  // A test that wraps git to fail the scan's own calls turns reuse off, so each check reaches the wrapped git.
+  const open = (wrap?: (repo: GitRepo, runner: GitRunner) => GitRunner, reuse = !wrap) =>
+    new HarnessHold({ repo: main, gitFor: (where, config) => (wrap ?? ((_, runner) => runner))(where, gitFor(where, config)), statePath, limits, log, env, reuse });
   return { base, repo, events, hooksDir, main, statePath, open, sink };
 }
 
@@ -1144,5 +1145,64 @@ describe("each attempt's gate, and the audit before git (C41-C45)", () => {
       input: Buffer.concat([Buffer.from(`160000 ${blob} 0\tsub`), Buffer.from([0xef, 0xbf, 0xbd]), Buffer.from("\0")]),
     });
     expect(await open().start()).toEqual({ held: false });
+  }, 60_000);
+});
+
+describe("a check reads files, not git, while what git read is unchanged", () => {
+  /** A hold whose scan calls (`config`, `ls-files`) are counted. */
+  function counted() {
+    const ctx = setup(), calls: string[] = [];
+    const hold = ctx.open((_, runner) => ({ run: (args, ...rest) => { if (args[0] === "config" || args[0] === "ls-files") calls.push(args.join(" ")); return runner.run(args, ...rest); } }), true);
+    return { ...ctx, hold, calls };
+  }
+
+  it("spawns no git for a check when nothing changed, and goes back to git for a config change between two checks", async () => {
+    const { repo, hold, calls } = counted();
+    await hold.start();
+    expect(await hold.check()).toEqual({ held: false });
+    calls.length = 0;
+    expect(await hold.check()).toEqual({ held: false });
+    expect(calls).toEqual([]);
+    const undo = plantChange(repo, "config");
+    expect(await hold.check()).toMatchObject({ held: true, files: [".git/config"] });
+    expect(calls.some((call) => call.startsWith("config --list"))).toBe(true);
+    undo();
+    expect(await hold.check()).toEqual({ held: false });
+  }, 60_000);
+
+  it("catches a config file changed with the same size and time, by its content", async () => {
+    const { repo, hold, calls } = counted();
+    writeFileSync(repo.globalConfig, "[user]\n\tname = aaaa\n");
+    await hold.start();
+    await hold.check();
+    calls.length = 0;
+    expect(await hold.check()).toEqual({ held: false });
+    expect(calls).toEqual([]); // reused: the change below is caught by the files, not by git running anyway
+    const { atime, mtime } = statSync(repo.globalConfig);
+    writeFileSync(repo.globalConfig, "[user]\n\tname = bbbb\n");
+    utimesSync(repo.globalConfig, atime, mtime);
+    const check = await hold.check();
+    expect(check.held && check.files.map((file) => file.split("/").pop())).toEqual(["global-config"]);
+    expect(calls.some((call) => call.startsWith("config --list"))).toBe(true);
+  }, 60_000);
+
+  it("goes back to git when a config file git read is gone or can't be read as a file", async () => {
+    const { base, repo, hold, calls } = counted();
+    const included = join(base, "included");
+    writeFileSync(included, "[user]\n\temail = a@b\n");
+    writeFileSync(repo.globalConfig, `[include]\n\tpath = ${included.replace(/\\/g, "/")}\n`);
+    await hold.start();
+    await hold.check();
+    for (const change of [() => rmSync(included), () => { rmSync(included); mkdirSync(included); }]) {
+      rmSync(included, { recursive: true, force: true });
+      writeFileSync(included, "[user]\n\temail = a@b\n");
+      expect(await hold.check()).toEqual({ held: false });
+      calls.length = 0;
+      expect(await hold.check()).toEqual({ held: false });
+      expect(calls).toEqual([]); // reused until the file changes
+      change();
+      expect(await hold.check()).toMatchObject({ held: true });
+      expect(calls.some((call) => call.startsWith("config --list"))).toBe(true);
+    }
   }, 60_000);
 });
