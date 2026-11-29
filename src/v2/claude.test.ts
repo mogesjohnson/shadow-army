@@ -1301,6 +1301,12 @@ describe("native persistent Claude channel (synthetic protocol; no provider call
 });
 
 describe("the Claude channel's tree (PO-9, PO-11)", () => {
+  // The channel reads `claude --version` first (CH-2), which spawns once before the session does.
+  const version = () => {
+    const output = new PassThrough();
+    output.end("2.1.295 (Claude Code)" + String.fromCharCode(10));
+    return { pid: 2, stdin: new PassThrough(), stdout: output, stderr: new PassThrough(), exited: Promise.resolve({ code: 0, signal: null }), close: async () => {}, droppedPath: [] };
+  };
   it("passes the driver's guardian identity and listing through", async () => {
     const stdin = new PassThrough(), stdout = new PassThrough(), stderr = new PassThrough();
     stdin.on("data", (chunk: Buffer) => {
@@ -1313,11 +1319,12 @@ describe("the Claude channel's tree (PO-9, PO-11)", () => {
     const guardian = { pid: 40, startTime: 1_795_000_000_000 };
     const incomplete = { status: "incomplete" as const, reason: "the query failed", lastVerified: tree };
     let reply: typeof tree | typeof incomplete = tree; // The Linux driver's plain array, then Windows' typed listing.
-    const injected = vi.spyOn(managedProcesses, "spawnManagedProcess").mockResolvedValueOnce({
-      pid: 41, stdin, stdout, stderr, exited: new Promise(() => {}), close: async () => {}, guardian, list: async () => reply,
+    const injected = vi.spyOn(managedProcesses, "spawnManagedProcess").mockResolvedValueOnce(version()).mockResolvedValueOnce({
+      droppedPath: [], pid: 41, stdin, stdout, stderr, exited: new Promise(() => {}), close: async () => {}, guardian, list: async () => reply,
     });
-    const channel = new ClaudeChannel({ cwd: tmpdir(), model: "synthetic", instructions: "", onEvent: () => {} });
+    const channel = new ClaudeChannel({ cwd: tmpdir(), model: "synthetic", instructions: "", onEvent: () => {}, command: { file: process.execPath } });
     channels.push(channel);
+    await until(() => channel.guardian !== undefined);
     injected.mockRestore();
     expect(await channel.list()).toEqual({ status: "listed", processes: tree });
     reply = incomplete;
@@ -1328,13 +1335,13 @@ describe("the Claude channel's tree (PO-9, PO-11)", () => {
 
   it("reports an incomplete listing, never an empty one, where the driver can't list", async () => {
     const stdin = new PassThrough(), stdout = new PassThrough(), stderr = new PassThrough();
-    const injected = vi.spyOn(managedProcesses, "spawnManagedProcess").mockResolvedValueOnce({
-      pid: 1, stdin, stdout, stderr, exited: new Promise(() => {}), close: async () => {},
+    const injected = vi.spyOn(managedProcesses, "spawnManagedProcess").mockResolvedValueOnce(version()).mockResolvedValueOnce({
+      pid: 1, stdin, stdout, stderr, exited: new Promise(() => {}), close: async () => {}, droppedPath: [],
     });
-    const channel = new ClaudeChannel({ cwd: tmpdir(), model: "synthetic", instructions: "", onEvent: () => {} });
+    const channel = new ClaudeChannel({ cwd: tmpdir(), model: "synthetic", instructions: "", onEvent: () => {}, command: { file: process.execPath } });
     channels.push(channel);
-    injected.mockRestore();
     expect(await channel.list()).toEqual({ status: "incomplete", reason: expect.stringContaining("cannot list"), lastVerified: [] });
+    injected.mockRestore(); // After list(): the version probe and the session spawn have both used their mocks.
     expect(channel.guardian).toBeUndefined();
   });
 
