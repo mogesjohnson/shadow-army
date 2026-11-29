@@ -76,3 +76,43 @@ export function verifySums(dir) {
   for (const file of actual.keys()) if (!hashes.has(file)) problems.push(`${file}: shipped but not in ${SUMS_NAME}`);
   return problems;
 }
+
+// ---- Bundled dependencies: advisories, licenses, release notes (PO-13, PO-20) ----
+
+export const DEFAULT_LICENSES = ["MIT", "ISC", "BSD-2-Clause", "BSD-3-Clause", "Apache-2.0", "0BSD", "BlueOak-1.0.0", "CC0-1.0"];
+
+/** Bundled (non-dev) packages of an npm lockfile v2/v3 as `{ name, version, license }`, sorted. */
+export function bundledPackages(lock) {
+  const out = [];
+  for (const [path, info] of Object.entries(lock.packages ?? {})) {
+    if (path === "" || info.dev || info.devOptional) continue;
+    const name = info.name ?? path.slice(path.lastIndexOf("node_modules/") + "node_modules/".length);
+    out.push({ name, version: info.version, license: info.license ?? "UNKNOWN" });
+  }
+  return out.sort((a, b) => (a.name + a.version < b.name + b.version ? -1 : 1));
+}
+
+/** Every license in an SPDX `OR`/`AND` expression must be on the allowlist, except that `OR` needs only one side. */
+export function licenseAllowed(expression, allowed) {
+  const ors = String(expression).replace(/[()]/g, " ").split(/\s+OR\s+/);
+  return ors.some((part) => part.split(/\s+AND\s+/).every((id) => allowed.includes(id.trim())));
+}
+
+export function checkLicenses(bundled, allowed = DEFAULT_LICENSES) {
+  return bundled
+    .filter((p) => !licenseAllowed(p.license, allowed))
+    .map((p) => `${p.name}@${p.version}: license ${p.license} is not on the allowlist`);
+}
+
+/** Advisories from `npm audit --json` that hit a bundled package; build-only tools are ignored. */
+export function checkAdvisories(audit, bundled) {
+  const names = new Set(bundled.map((p) => p.name));
+  return Object.entries(audit.vulnerabilities ?? {})
+    .filter(([name]) => names.has(name))
+    .map(([name, v]) => `${name}: ${v.severity ?? "unknown"} advisory`);
+}
+
+/** The release notes' list of every bundled dependency with its version and license. */
+export function releaseNotesList(bundled) {
+  return bundled.map((p) => `- ${p.name} ${p.version} (${p.license})\n`).join("");
+}
