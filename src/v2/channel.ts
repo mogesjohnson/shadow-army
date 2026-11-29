@@ -9,12 +9,23 @@ export interface NativeError {
   message: string;
   resetAt?: string;
 }
+/** One model's own figures for a turn, subagent models included (CH-2, OBS-3). */
+export interface ModelUsage {
+  inputTokens?: number;
+  cachedInputTokens?: number;
+  cacheCreationInputTokens?: number;
+  outputTokens?: number;
+  webSearchRequests?: number;
+  costUsd?: number;
+}
 export interface TurnUsage {
   inputTokens?: number;
   cachedInputTokens?: number;
   outputTokens?: number;
   costUsd?: number;
   costSource?: "native_cli_estimate";
+  /** The turn's figures by model, where the CLI reports them; absent where it gives only main-loop figures. */
+  models?: Record<string, ModelUsage>;
   raw: Record<string, unknown>;
 }
 /** What a turn with claims leaves in the soldier's worktree for the apply (B4) and the card. */
@@ -24,6 +35,10 @@ export interface WriteOutcome {
   base: string;
   /** Short sha of the branch tip when it holds any change. */
   commit?: string;
+  /** Full commit ID of the tip the audit committed; the apply uses it, never the movable branch name. */
+  tip?: string;
+  /** Full commit ID this turn started from: the previous turn's audited tip, or the base. Only `start..tip` is this turn's. */
+  start: string;
   claims: string[];
   inScope: string[];
   /** Changed outside the claims and reverted. */
@@ -32,7 +47,7 @@ export interface WriteOutcome {
   leaseLost: boolean;
   /** The owner's folder had uncommitted changes the worktree (made from HEAD) does not contain. */
   uncommittedIgnored: boolean;
-  /** The audited change: `git diff base HEAD` in the worktree, claimed files only. */
+  /** This turn's audited change: `git diff start tip` in the worktree, claimed files only. */
   diff: string;
   /** True only when the turn completed and passed the guard and the audit with a change to apply. */
   applicable: boolean;
@@ -51,9 +66,23 @@ export interface TurnResult {
   /** Office summaries are bounded independently of the native full reply retained in logs. */
   summary?: string;
   write?: WriteOutcome;
+  /**
+   * Something failed after the apply had already changed the owner's folder, so the turn is reported instead of thrown:
+   * the session log could not be written, a later record step failed, or the other running turns' guards were not moved
+   * past the apply. Reasons are joined with "; ". `write.apply` still says what the apply changed.
+   */
+  logFailure?: string;
+}
+/** The CLI is backing off before retrying its API call; not an error, the turn goes on (CH-2). */
+export interface RetryNotice {
+  attempt?: number;
+  maxRetries?: number;
+  retryDelayMs?: number;
+  errorStatus?: unknown;
+  error?: unknown;
 }
 export interface ChannelEvent {
-  type: "text" | "thinking" | "tool_call" | "tool_result" | "approval" | "usage" | "turn_end" | "error" | "closed" | "raw";
+  type: "text" | "thinking" | "tool_call" | "tool_result" | "approval" | "usage" | "turn_end" | "error" | "retry" | "closed" | "raw";
   data: unknown;
 }
 export interface ChannelOptions {
