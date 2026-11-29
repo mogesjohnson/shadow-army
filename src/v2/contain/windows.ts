@@ -1,9 +1,11 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { access, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { realpath as realpathCallback } from "node:fs";
+import { access, constants, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { createServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
-import { delimiter, extname, isAbsolute, join, resolve } from "node:path";
+import { delimiter, dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { promisify } from "node:util";
 import { Writable, type Readable } from "node:stream";
 
 export interface ProcessExit { code: number | null; signal: NodeJS.Signals | null }
@@ -21,12 +23,22 @@ export interface ManagedProcess {
    * exited) ends the whole tree at once, as loss of the owner does (PO-10).
    */
   close(options?: { grace?: boolean }): Promise<void>;
+  /** PO-14: kills the whole tree at once, with no shutdown grace. A driver without it leaves it out. */
+  kill?(): Promise<void>;
+  /** CH-1: the PATH entries left out of the lookup and the child's PATH. */
+  readonly droppedPath: string[];
+  /** #111 C19: after a confirmed close, what the driver's own cleanup left behind; a diagnostic, never a teardown failure. */
+  readonly cleanupDiagnostic?: string;
 }
 export interface ManagedProcessOptions {
   file: string;
   args?: string[];
   cwd: string;
   env?: NodeJS.ProcessEnv;
+  /** CH-1 (#111 C10): the real path an earlier `resolveLaunch` validated; the launch is refused if the file now resolves elsewhere. */
+  identity?: string;
+  /** Cancels a launch still in progress: it rejects, and anything it started is killed. */
+  signal?: AbortSignal;
   /** How long the CLI gets to exit after stdin EOF before its tree is ended. Defaults to PO-10's 10 s; tests inject less. */
   exitGraceMs?: number;
 }
@@ -46,15 +58,125 @@ export async function spawnManagedProcess(options: ManagedProcessOptions): Promi
   return spawnWindows(options);
 }
 
-async function resolveWindowsCommand(file: string, cwd: string, env: NodeJS.ProcessEnv): Promise<string> {
+// Real path with links, junctions and 8.3 short names followed (GetFinalPathNameByHandle on Windows).
+const realpath = promisify(realpathCallback.native);
+const comparable = (path: string) => process.platform === "win32" ? path.toLowerCase() : path;
+// Outside means a whole leading ".." segment: a child folder named "..bin" is still inside.
+const inside = (path: string, root: string) => { const rel = relative(root, path); return rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel); };
+
+/** The soldier's folder, its repository's checkout and every worktree of it, read from git's own files (no git run). */
+async function repositoryFolders(cwd: string): Promise<string[]> {
+  const folders = [cwd];
+  try {
+    let gitDir = join(cwd, ".git");
+    if ((await stat(gitDir)).isFile()) {
+      const pointer = /^gitdir:\s*(.+?)\s*$/m.exec(await readFile(gitDir, "utf8"));
+      if (!pointer) return folders;
+      gitDir = resolve(cwd, pointer[1]!);
+    }
+    const common = await readFile(join(gitDir, "commondir"), "utf8").then((text) => resolve(gitDir, text.trim()), () => gitDir);
+    folders.push(dirname(common));
+    for (const entry of await readdir(join(common, "worktrees")).catch(() => [] as string[])) {
+      const linked = (await readFile(join(common, "worktrees", entry, "gitdir"), "utf8").catch(() => "")).trim();
+      if (linked) folders.push(dirname(resolve(common, "worktrees", entry, linked)));
+    }
+  } catch { /* Not a repository: the folder itself is still excluded. */ }
+  return folders;
+}
+
+/**
+ * CH-1: the repository folders by real path. A folder that no longer exists (a stale worktree entry) holds nothing
+ * and keeps its lexical path; any other failure leaves the root unverified, so the launch is refused (C17).
+ */
+export async function verifiedRoots(folders: string[], real: (path: string) => Promise<string> = realpath): Promise<string[]> {
+  return Promise.all(folders.map(async (folder) => {
+    try { return comparable(await real(folder)); } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return comparable(resolve(folder));
+      throw Object.assign(new Error(`could not verify the real path of repository folder ${folder}: ${(error as Error).message}`), { code: "EACCES" });
+    }
+  }));
+}
+
+/**
+ * CH-1: the CLI's PATH is the caller's less every relative or empty entry, every entry that can't be
+ * resolved, and every entry in the folder, its checkout or a worktree, compared by real path.
+ */
+async function trustedPath(cwd: string, env: NodeJS.ProcessEnv): Promise<{ kept: string[]; dropped: string[]; roots: string[] }> {
   const pathValue = Object.entries(env).find(([key]) => key.toLowerCase() === "path")?.[1] ?? "";
-  const extensions = extname(file) ? [""] : ["", ...(env.PATHEXT ?? ".COM;.EXE;.BAT;.CMD").split(";")];
-  const directories = isAbsolute(file) || /[\\/]/.test(file) ? [""] : [cwd, ...pathValue.split(delimiter)];
-  for (const directory of directories) for (const extension of extensions) {
-    const candidate = directory ? join(directory, `${file}${extension}`) : resolve(cwd, `${file}${extension}`);
-    try { await access(candidate); return candidate; } catch { /* Try the next executable suffix. */ }
+  const roots = await verifiedRoots(await repositoryFolders(cwd));
+  const kept: string[] = [], dropped: string[] = [];
+  for (const entry of pathValue.split(delimiter)) {
+    const real = entry && isAbsolute(entry) ? await realpath(entry).catch(() => undefined) : undefined;
+    if (real && !roots.some((root) => inside(comparable(real), root))) kept.push(entry); else dropped.push(entry);
+  }
+  return { kept, dropped, roots };
+}
+
+/** A regular file, executable on POSIX: a folder with an executable's name is never a candidate (#111 CH-1). */
+async function isExecutableFile(path: string): Promise<boolean> {
+  try { if (!(await stat(path)).isFile()) return false; if (process.platform !== "win32") await access(path, constants.X_OK); return true; }
+  catch { return false; }
+}
+
+async function resolveCommand(file: string, env: NodeJS.ProcessEnv, path: string[]): Promise<string> {
+  // A bare name is looked up only in trusted PATH entries, on Windows with each PATHEXT suffix in order, never with none.
+  // A configured command is an absolute path; a relative one would come from the soldier's folder.
+  if (!isAbsolute(file) && /[\\/]/.test(file)) throw Object.assign(new Error(`executable ${file} must be a bare name or an absolute path`), { code: "ENOENT" });
+  const extensions = process.platform !== "win32" || extname(file) ? [""] : (env.PATHEXT ?? ".COM;.EXE;.BAT;.CMD").split(";").filter(Boolean);
+  for (const directory of isAbsolute(file) ? [""] : path) for (const extension of extensions) {
+    const candidate = directory ? join(directory, `${file}${extension}`) : `${file}${extension}`;
+    if (await isExecutableFile(candidate)) return candidate;
   }
   throw Object.assign(new Error(`could not find executable ${file}`), { code: "ENOENT" });
+}
+
+/** CH-1: the one validated launch: the trusted PATH, the environment the CLI gets, and the executable itself, checked by real path. */
+export interface LaunchTarget { file: string; real: string; env: NodeJS.ProcessEnv; dropped: string[] }
+
+/**
+ * CH-1: every check that decides what a soldier's CLI is and what it inherits. The post office calls this once per
+ * soldier (#111 C8: the version probe and the session start the same target); each spawn re-checks the absolute file.
+ */
+export async function resolveLaunch(file: string, cwd: string, inherited: NodeJS.ProcessEnv = process.env): Promise<LaunchTarget> {
+  const path = await trustedPath(cwd, inherited);
+  const pathKey = Object.keys(inherited).find((key) => key.toLowerCase() === "path") ?? "Path";
+  // cmd.exe would otherwise search the current folder before PATH for every name a shim runs.
+  const env: NodeJS.ProcessEnv = { ...Object.fromEntries(Object.entries(inherited).filter(([key]) => key.toLowerCase() !== "path" && key.toLowerCase() !== "nodefaultcurrentdirectoryinexepath")),
+    [pathKey]: path.kept.join(delimiter), ...(process.platform === "win32" ? { NoDefaultCurrentDirectoryInExePath: "1" } : {}) };
+  const executable = await resolveCommand(file, env, path.kept);
+  return { file: executable, real: await verifyExecutable(executable, path.roots), env, dropped: path.dropped };
+}
+
+/**
+ * CH-1: the selected file itself, links followed, must lie outside the checkout and its worktrees.
+ * The check needs the real path: one that can't be read refuses the launch, never falls back to the lexical path (C17).
+ * Returns that real path: the identity that is launched (#111 C10).
+ */
+export async function verifyExecutable(executable: string, roots: string[], real: (path: string) => Promise<string> = realpath): Promise<string> {
+  let resolved: string;
+  try { resolved = await real(executable); } catch (error) {
+    throw Object.assign(new Error(`could not verify the real path of executable ${executable}: ${(error as Error).message}`), { code: "EACCES" });
+  }
+  if (roots.some((root) => inside(comparable(resolved), root))) throw Object.assign(new Error(`executable ${executable} is inside the soldier's repository`), { code: "EACCES" });
+  return resolved;
+}
+
+/**
+ * PO-1 (#111 C11): the launch checks failed before any process started, so the caller can report a refused start.
+ * Failures after the supervisor starts are containment failures and carry no such flag.
+ */
+/** #111 C16: keeps the error and its flags, and names a temp folder that could not be removed as a secondary detail. */
+const withRemoval = (error: Error, removal: Error | undefined): Error => removal
+  ? Object.assign(error, { message: `${error.message} (its temp folder could not be removed: ${removal.message})`, removalError: removal })
+  : error;
+const refuse = (error: unknown) => Object.assign(error instanceof Error ? error : new Error(String(error)), { launchRefused: true });
+async function checkedLaunch(options: ManagedProcessOptions): Promise<LaunchTarget> {
+  let launch: LaunchTarget;
+  try { launch = await resolveLaunch(options.file, options.cwd, options.env ?? process.env); } catch (error) { throw refuse(error); }
+  if (options.identity !== undefined && comparable(options.identity) !== comparable(launch.real)) {
+    throw refuse(Object.assign(new Error(`executable ${options.file} changed since it was checked: it was ${options.identity}, now ${launch.real}`), { code: "EACCES" }));
+  }
+  return launch;
 }
 
 /** Windows argv quoting for native executables, including embedded quotes and trailing backslashes. */
@@ -77,14 +199,23 @@ function windowsCommand(file: string, args: string[], env: NodeJS.ProcessEnv): {
 }
 
 async function spawnWindows(options: ManagedProcessOptions): Promise<ManagedProcess> {
-  const env = options.env ?? process.env;
-  const command = windowsCommand(await resolveWindowsCommand(options.file, options.cwd, env), options.args ?? [], env);
+  // C10 (#123): every setup step can resume after the abort, so each one checks before the next and nothing is spawned.
+  const stopIfCancelled = () => { if (options.signal?.aborted) throw new Error("the launch was cancelled"); };
+  stopIfCancelled();
+  // C10 (#111): start the real path just validated, not the lexical name an alias could move to another target.
+  // This closes the gap between the probe and the session; the file can still change before CreateProcess.
+  const { real: executable, env, dropped } = await checkedLaunch(options);
+  stopIfCancelled();
+  // C11: everything up to the supervisor's spawn runs before any process exists, so its failures are refusals too.
+  let command: ReturnType<typeof windowsCommand>;
+  try { command = windowsCommand(executable, options.args ?? [], env); } catch (error) { throw refuse(error); }
   const exitGraceMs = exitGraceFor(options);
   const pipeName = `shadow-army-${randomUUID()}`;
   const token = randomUUID();
-  const directory = await mkdtemp(join(tmpdir(), "shadow-job-"));
+  const directory = await mkdtemp(join(tmpdir(), "shadow-job-")).catch((error: unknown) => { throw refuse(error); });
   const script = join(directory, "supervisor.ps1");
-  await writeFile(script, WINDOWS_SUPERVISOR, { encoding: "utf8", mode: 0o600 });
+  // #111 C16: removal never throws over the launch's outcome; its failure comes back to be attached as a detail.
+  const removeDirectory = () => rm(directory, { recursive: true, force: true }).then(() => undefined, (error: unknown) => error instanceof Error ? error : new Error(String(error)));
   let control: Socket | undefined;
   let treeClosed = false;
   let rootPid: number | undefined;
@@ -93,6 +224,11 @@ async function spawnWindows(options: ManagedProcessOptions): Promise<ManagedProc
   let started!: () => void;
   let failed!: (error: Error) => void;
   const ready = new Promise<void>((done, fail) => { started = done; failed = fail; });
+  ready.catch(() => {});
+  // A cancelled launch fails like any other: the catch below kills the supervisor, and its kill-on-close job the tree.
+  const cancel = () => failed(new Error("the launch was cancelled"));
+  options.signal?.addEventListener("abort", cancel, { once: true });
+  if (options.signal?.aborted) cancel();
   const server = createServer((socket) => {
     let buffer = "";
     let authenticated = false;
@@ -118,7 +254,10 @@ async function spawnWindows(options: ManagedProcessOptions): Promise<ManagedProc
   });
   let child: ChildProcessWithoutNullStreams | undefined;
   try {
+    await writeFile(script, WINDOWS_SUPERVISOR, { encoding: "utf8", mode: 0o600 });
+    stopIfCancelled();
     await new Promise<void>((done, fail) => { server.once("error", fail); server.listen(`\\\\.\\pipe\\${pipeName}`, done); });
+    stopIfCancelled();
     const powershell = join(process.env.SystemRoot ?? "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
     child = spawn(powershell, ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", script], {
       cwd: options.cwd, env, windowsHide: true, stdio: "pipe",
@@ -136,36 +275,47 @@ async function spawnWindows(options: ManagedProcessOptions): Promise<ManagedProc
     }));
     wrapper.stdin.write(`${JSON.stringify({ ...command, cwd: options.cwd, pipeName, token, exitGraceMs })}\n`);
     const launchTimer = setTimeout(() => failed(new Error(`Windows supervisor did not launch within 15 seconds${diagnostic ? `: ${diagnostic}` : ""}`)), 15_000);
-    try { await ready; } finally { clearTimeout(launchTimer); }
+    try { await ready; } finally { clearTimeout(launchTimer); options.signal?.removeEventListener("abort", cancel); }
     wrapper.stderr.off("data", captureDiagnostic);
     let closing: Promise<void> | undefined;
+    let cleanupDiagnostic: string | undefined;
+    const close = ({ grace = true }: { grace?: boolean } = {}) => {
+      if (closing && !grace) control?.write("kill\n"); // Escalates a graceful close in progress.
+      return closing ??= closeOnce(grace);
+    };
+    const closeOnce = async (grace: boolean) => {
+      // The supervisor may wait up to a grace for EOF to reach a CLI that is not reading,
+      // then the grace itself, then its tree-empty wait; this timer is only the last resort.
+      const killed = setTimeout(() => wrapper.kill(), (grace ? 2 * exitGraceMs : 0) + 15_000);
+      if (!grace) control?.write("kill\n");
+      wrapper.stdin.end();
+      if (grace) control?.write("close\n");
+      try { await wrapperClosed; } finally { clearTimeout(killed); control?.destroy(); server.close(); }
+      // #111 C16, C19: the cleanup proof alone decides confirmed or unconfirmed; a folder that cannot be removed
+      // after the proof is a separate diagnostic, never a teardown failure.
+      const removal = await removeDirectory();
+      if (!treeClosed) throw withRemoval(new Error("Windows supervisor ended without confirming session process-tree cleanup"), removal);
+      if (removal) cleanupDiagnostic = `the session process tree was confirmed stopped, but its temp folder could not be removed: ${removal.message}`;
+    };
     return {
-      pid: rootPid!, stdin: wrapper.stdin, stdout: wrapper.stdout, stderr: wrapper.stderr, exited,
-      close({ grace = true }: { grace?: boolean } = {}) {
-        if (closing && !grace) control?.write("kill\n"); // Escalates a graceful close in progress.
-        return closing ??= (async () => {
-          // The supervisor may wait up to a grace for EOF to reach a CLI that is not reading,
-          // then the grace itself, then its tree-empty wait; this timer is only the last resort.
-          const killed = setTimeout(() => wrapper.kill(), (grace ? 2 * exitGraceMs : 0) + 15_000);
-          if (!grace) control?.write("kill\n");
-          wrapper.stdin.end();
-          if (grace) control?.write("close\n");
-          try { await wrapperClosed; } finally {
-            clearTimeout(killed); control?.destroy(); server.close();
-            await rm(directory, { recursive: true, force: true });
-          }
-          if (!treeClosed) throw new Error("Windows supervisor ended without confirming session process-tree cleanup");
-        })();
-      },
+      pid: rootPid!, stdin: wrapper.stdin, stdout: wrapper.stdout, stderr: wrapper.stderr, exited, droppedPath: dropped,
+      get cleanupDiagnostic() { return cleanupDiagnostic; },
+      close,
+      // PO-14: "kill" makes the supervisor terminate the job with no grace, even during a close.
+      kill: () => close({ grace: false }),
     };
   } catch (error) {
+    options.signal?.removeEventListener("abort", cancel);
     control?.destroy(); server.close();
     if (child && child.exitCode === null) {
       child.kill();
       await new Promise<void>((done) => { child!.once("close", done); setTimeout(done, exitGraceMs).unref(); });
     }
-    await rm(directory, { recursive: true, force: true });
-    throw error;
+    // No supervisor process (the pipe could not listen, or PowerShell never spawned): a refused start (C11).
+    // A supervisor that ran and then failed, even before CreateProcess, leaves its cleanup unconfirmed (#111 C12, PO-15).
+    // #111 C16: that outcome is classified before the folder's removal, which can only add a detail, never replace it.
+    const failure = child?.pid !== undefined ? Object.assign(error instanceof Error ? error : new Error(String(error)), { containmentFailed: true }) : refuse(error);
+    throw withRemoval(failure, await removeDirectory());
   }
 }
 

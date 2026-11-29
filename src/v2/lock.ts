@@ -18,9 +18,15 @@ export type StaleReason = "no process has its pid" | "its pid now has another st
 
 export interface HeldLock { record: LockRecord; release(): Promise<void> }
 
+/**
+ * A generation this start published but couldn't take back. It stays this start's own, and live to
+ * other starts, until `retry` resolves; `retry` rejects while it still can't be taken back.
+ */
+export interface PendingRollback { path: string; error: string; retry(): Promise<void> }
+
 export type AcquireResult =
   | { ok: true; lock: HeldLock; replaced?: { reason: StaleReason; previous?: LockRecord; logLine: string } }
-  | { ok: false; kind: "running" | "closing" | "not-written"; message: string; holder?: LockRecord };
+  | { ok: false; kind: "running" | "closing" | "not-written"; message: string; holder?: LockRecord; rollback?: PendingRollback };
 
 export const lockMessages = {
   running: (pid: number) => `the army is already running in this folder (pid ${pid})`,
@@ -78,16 +84,13 @@ export async function acquireLock(dir: string, record: LockRecord, startTimeOf: 
   if (!isProcessId(record) || !isProcessId(record.starter) || !Number.isInteger(record.port)) throw new Error("lock record needs pid, start time, port and starter");
   const body = JSON.stringify(record);
   const tmp = join(dir, `.tmp-${record.pid}-${randomBytes(6).toString("hex")}`);
+  const notWritten = (error: unknown): AcquireResult => ({ ok: false, kind: "not-written", message: lockMessages.notWritten(writeReason(error)) });
+  let staged = false;
   try {
-    await mkdir(dir, { recursive: true });
-    await writeFile(tmp, body, { flag: "wx", mode: 0o600 });
-  } catch (error) {
-    await unlink(tmp).catch(() => undefined);
-    return { ok: false, kind: "not-written", message: lockMessages.notWritten(writeReason(error)) };
-  }
-  try {
+    try { await mkdir(dir, { recursive: true }); } catch (error) { return notWritten(error); }
     for (let attempt = 0; attempt < ATTEMPTS; attempt++) {
-      const existing = await generations(dir);
+      let existing: number[];
+      try { existing = await generations(dir); } catch (error) { return notWritten(error); }
       const top = existing.at(-1) ?? 0;
       let replaced: { reason: StaleReason; previous?: LockRecord } | undefined;
       if (top > 0) {
@@ -98,20 +101,36 @@ export async function acquireLock(dir: string, record: LockRecord, startTimeOf: 
           replaced = { reason: now === null ? "no process has its pid" : "its pid now has another start time", previous: read.record };
         } else if ("stale" in read) replaced = { reason: read.stale };
       }
+      // Staged only once no live holder is found, so a write failure never hides a live lock.
+      if (!staged) {
+        try { await writeFile(tmp, body, { flag: "wx", mode: 0o600 }); } catch (error) { return notWritten(error); }
+        staged = true;
+      }
       const mine = join(dir, `${top + 1}.lock`);
       try { await link(tmp, mine); } catch (error) {
         if ((error as NodeJS.ErrnoException).code === "EEXIST") continue;
-        return { ok: false, kind: "not-written", message: lockMessages.notWritten(writeReason(error)) };
+        return notWritten(error);
       }
       // A start that read an old generation can fill a hole below the top; it loses to the top.
-      if ((await generations(dir)).some((n) => n > top + 1)) { await unlink(mine).catch(() => undefined); continue; }
+      // If that check fails, this start takes back only the generation it published, and keeps it
+      // (with the cleanup error) when it can't, so the caller can retry rather than meet its own lock.
+      let after: number[];
+      try { after = await generations(dir); } catch (error) {
+        try { await takeBack(dir, mine); } catch (cleanup) {
+          const reason = (cleanup as Error).message;
+          return { ok: false, kind: "not-written", rollback: { path: mine, error: reason, retry: once(() => takeBack(dir, mine, true)) },
+            message: `${lockMessages.notWritten(writeReason(error))}; its own lock ${top + 1}.lock can't be taken back: ${reason}` };
+        }
+        return notWritten(error);
+      }
+      if (after.some((n) => n > top + 1)) { await takeBack(dir, mine).catch(() => undefined); continue; }
       for (const n of existing) await unlink(join(dir, `${n}.lock`)).catch(() => undefined);
       const lock: HeldLock = { record, release: () => release(dir, mine) };
       if (!replaced) return { ok: true, lock };
       const who = replaced.previous ? `pid ${replaced.previous.pid}, start ${replaced.previous.startTime}` : `${top}.lock`;
       return { ok: true, lock, replaced: { ...replaced, logLine: `lock: replaced a stale lock (${who}): ${replaced.reason}` } };
     }
-    return { ok: false, kind: "not-written", message: lockMessages.notWritten(`still contended after ${ATTEMPTS} tries`) };
+    return notWritten(new Error(`still contended after ${ATTEMPTS} tries`));
   } finally {
     await unlink(tmp).catch(() => undefined);
   }
@@ -122,6 +141,30 @@ async function refusal(holder: LockRecord, starter: ProcessId, startTimeOf: Star
   const starterAlive = ours || (await startTimeOf(holder.starter.pid)) === holder.starter.startTime;
   if (ours || !starterAlive) return { ok: false, kind: "closing", message: lockMessages.closing(), holder };
   return { ok: false, kind: "running", message: lockMessages.running(holder.pid), holder };
+}
+
+/**
+ * Removes this start's own generation, or else marks it released; throws when neither works.
+ * With `keepNumber` (a retry handed to the caller) it marks first, so the number stays used and no
+ * later start can take it while a handle still names it (C6).
+ */
+async function takeBack(dir: string, path: string, keepNumber = false): Promise<void> {
+  const remove = async () => { await unlink(path).catch((error: NodeJS.ErrnoException) => { if (error.code !== "ENOENT") throw error; }); };
+  const steps = keepNumber ? [() => release(dir, path), remove] : [remove, () => release(dir, path)];
+  let first: unknown;
+  try { await steps[0]!(); return; } catch (error) { first = error; }
+  try { await steps[1]!(); } catch (error) { throw new Error(`${writeReason(first)}, then ${writeReason(error)}`); }
+}
+
+/** A retry that runs one attempt at a time and, once one succeeds, does nothing more. */
+function once(run: () => Promise<void>): () => Promise<void> {
+  let done = false;
+  let running: Promise<void> | undefined;
+  return () => {
+    if (done) return Promise.resolve();
+    running ??= run().then(() => { done = true; }, (error: unknown) => { running = undefined; throw error; });
+    return running;
+  };
 }
 
 async function release(dir: string, path: string): Promise<void> {
