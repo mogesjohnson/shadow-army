@@ -1345,7 +1345,8 @@ describe("the Claude channel's tree (PO-9, PO-11)", () => {
     expect(channel.guardian).toBeUndefined();
   });
 
-  windowsOnly("lists the real fake CLI under a live guardian on Windows", async () => {
+  // A guardian is Windows' alone; Linux's containment has none, so `windowsOnly` (any containment) is too wide here.
+  it.runIf(process.platform === "win32")("lists the real fake CLI under a live guardian on Windows", async () => {
     const { channel } = await setup();
     const { pid } = JSON.parse((await channel.send("inspect")).text) as { pid: number };
     const listing = await channel.list();
