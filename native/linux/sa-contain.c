@@ -691,7 +691,7 @@ static int parse_number(const char *text, unsigned long long max, unsigned long 
 
 /* Fields 5 (process group) and 22 (start time) of /proc/<pid>/stat. Returns 0,
  * or the errno of the read (ENOENT/ESRCH: gone), or EINVAL if unparsable. */
-static int read_stat(pid_t pid, long *pgrp, unsigned long long *start) {
+static int read_end_stat(pid_t pid, long *pgrp, unsigned long long *start) {
   char path[64];
   char buf[1024];
   snprintf(path, sizeof path, "/proc/%d/stat", (int)pid);
@@ -743,7 +743,7 @@ static int op_end(int argc, char **argv) {
   }
   long pgrp = 0;
   unsigned long long now = 0;
-  int err = read_stat(pid, &pgrp, &now);
+  int err = read_end_stat(pid, &pgrp, &now);
   if (err == ENOENT || err == ESRCH) { close(pidfd); return end_result("gone"); }
   if (err != 0) { close(pidfd); fail("end", "stat", err); return 1; }
   if (now != start) { close(pidfd); return end_result("other"); }
