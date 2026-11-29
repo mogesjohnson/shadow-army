@@ -10,7 +10,7 @@ import { ensureShadowRoot, openWriteSession, type WriteSession } from "../worksp
 import { createSnapshot } from "../workspace/worktree.js";
 import type { ChannelEvent, ChannelFactory, NativeChannel, RetryNotice, TurnResult, WriteOutcome } from "./channel.js";
 import { ClaudeChannel } from "./claude.js";
-import { buildStandingInstructions, InstructionsTooLargeError, MAX_INSTRUCTION_TOKENS, shadowName } from "./instructions.js";
+import { buildStandingInstructions, InstructionsTooLargeError, MAX_INSTRUCTION_TOKENS } from "./instructions.js";
 import { redact, REDACTED, SessionLogs } from "./logs.js";
 import { containmentFailedMessage, DownSoldiers, type TreeRecord } from "./contain/trees.js";
 import type { LeaseRecord } from "./lease.js";
@@ -47,6 +47,10 @@ const blockScope = (event: ChannelEvent): BlockScope | undefined => {
 };
 
 export type LeaseEndReason = "Claude Code ended" | "the owner logged out" | "no renewal from the mod for 30 s";
+/** PO-7: what started the shutdown; the watch gives the last one. */
+export type ShutdownReason = LeaseEndReason | "the process that started it ended";
+/** PO-7: the post office's exit code names the shutdown's reason. */
+export const SHUTDOWN_EXIT: Readonly<Record<ShutdownReason, number>> = { "Claude Code ended": 0, "the owner logged out": 10, "no renewal from the mod for 30 s": 11, "the process that started it ended": 12 };
 export interface OfficeEvent { soldier?: string; type: string; data: unknown; }
 export interface OfficeOptions {
   cwd: string;
@@ -739,7 +743,7 @@ export class PostOffice {
     if (session.containmentFailed) {
       // PO-15: the tree record stays for the next start's sweep (PO-16), and the soldier stays down.
       this.downSoldiers.fail(key);
-      this.record({ soldier: key, type: "containment_failed", data: { message: containmentFailedMessage(shadowName(key), failure ? { reason: failure } : { leftovers: "unknown" }) } }, session);
+      this.record({ soldier: key, type: "containment_failed", data: { message: containmentFailedMessage(this.names.get(key) ?? key, failure ? { reason: failure } : { leftovers: "unknown" }) } }, session);
       throw new Error(`native descendants for ${key} were not confirmed stopped`);
     }
     // PO-16: the tree has ended, so its entry goes. A failed removal is logged; the next sweep finds an empty tree.
@@ -769,6 +773,13 @@ export class PostOffice {
   /** PO-7: the shutdown's reason, which tells the owner's logout from Claude Code ending and from a lapsed lease. */
   leaseEnded(session: string, reason: LeaseEndReason): void {
     this.record({ type: "lease_ended", data: { session, reason } });
+  }
+
+  /** PO-7: the shutdown's reason and time, in the office's log and in each soldier's, and as one event. */
+  shutdownStarted(reason: ShutdownReason): void {
+    const data = { reason, at: new Date().toISOString() };
+    this.record({ type: "shutdown", data });
+    for (const session of this.sessions.values()) this.record({ soldier: session.spec.key, type: "shutdown", data }, session, true);
   }
 
   /** PO-7: the lease's start, each long step and each refusal go to the redacting log; renewals are never logged one by one. */

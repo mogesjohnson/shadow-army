@@ -3,6 +3,7 @@ import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { processStartTime, startOfficeServer, type OfficeServer, type ServerOptions } from "./server.js";
 import { eventWriter, watchStarter } from "./watch.js";
+import { SHUTDOWN_EXIT, type ShutdownReason } from "./postOffice.js";
 import { redact } from "./logs.js";
 import { memoryProtection, readBootstrap } from "./credential.js";
 import { assertSessionId, type LeaseOptions } from "./lease.js";
@@ -21,11 +22,12 @@ export function bootstrapLease(parsed: unknown): { lease?: LeaseOptions; live?: 
 }
 
 /** Bootstrap is written once then closed, as the mod contract specifies. Shutdown is authenticated. */
-export async function runPostOffice(settings: Partial<Omit<ServerOptions, "credential">> = {}, io: { stdin?: NodeJS.ReadableStream & { destroy(): void }; protect?: () => Promise<string> } = {}): Promise<OfficeServer | undefined> {
+export async function runPostOffice(settings: Partial<Omit<ServerOptions, "credential">> = {}, io: { stdin?: NodeJS.ReadableStream & { destroy(): void }; protect?: () => Promise<string>; watch?: typeof watchStarter } = {}): Promise<OfficeServer | undefined> {
   const stdin = io.stdin ?? process.stdin;
   // PO-3: stdin stays unread until memory protection is taken; the pipe holds a line written and closed meanwhile.
   let input: Interface | undefined;
   let office: OfficeServer | undefined;
+  let watch: { stop(): void } | undefined;
   let credential = "";
   let ended = false;
   let errorsLost = false;
@@ -33,9 +35,14 @@ export async function runPostOffice(settings: Partial<Omit<ServerOptions, "crede
   const diagnostic = (error: unknown) => {
     if (!errorsLost) process.stderr.write(`${JSON.stringify(redact({ error: String(error) }, [credential]))}\n`);
   };
-  const stop = () => closing ??= (async () => {
+  // PO-7: one shutdown path. A known reason is recorded with its time, and the exit code names it once every session closed.
+  const stop = (reason?: ShutdownReason) => closing ??= (async () => {
     ended = true;
-    try { await office?.close(); } catch (error) {
+    if (reason) office?.office.shutdownStarted(reason);
+    try {
+      await office?.close();
+      if (reason) process.exitCode = SHUTDOWN_EXIT[reason];
+    } catch (error) {
       diagnostic(error);
       process.exitCode = 1;
     } finally {
@@ -51,14 +58,6 @@ export async function runPostOffice(settings: Partial<Omit<ServerOptions, "crede
     onBacklog: (full) => office?.office.logRecord({ type: "events_backlog", full }),
   });
   process.stderr.on("error", () => { errorsLost = true; });
-  // The mod closes bootstrap stdin immediately, so EOF cannot mean its session has ended. PO-7's watch: the
-  // process that started this one ends, or its pid now names another process, and the shutdown starts.
-  const starter = process.ppid;
-  let watch: { stop(): void } | undefined;
-  const stamped = processStartTime(starter).then((startTime) => {
-    if (startTime === null) { void stop(); return; }
-    if (!ended) watch = watchStarter({ pid: starter, startTime, startTimeOf: processStartTime, onEnded: () => { void stop(); } });
-  });
   process.once("SIGINT", () => { void stop(); });
   process.once("SIGTERM", () => { void stop(); });
   try {
@@ -72,12 +71,20 @@ export async function runPostOffice(settings: Partial<Omit<ServerOptions, "crede
     const boot = await readBootstrap(input);
     credential = boot.credential;
     const launcher = settings.lease || settings.live ? {} : bootstrapLease(JSON.parse(bootLine));
+    // #133 C2: the starter (Claude Code's pid from the bootstrap, else the parent) and its stamp are resolved once, and
+    // that one identity goes to both the lock and the watch. A failed probe throws, so the start is refused, never
+    // taken as an ended starter; only null, a pid confirmed gone, means it ended.
+    const startTimeOf = settings.startTimeOf ?? processStartTime;
+    const starter = settings.starter ?? boot.starter ?? process.ppid;
+    const starterStartTime = await startTimeOf(starter);
+    if (starterStartTime === null) throw new Error(`post office refuses to start: the process that started it (pid ${starter}) has ended`);
     const cwdIndex = process.argv.indexOf("--cwd");
-    office = await startOfficeServer({ ...settings, ...launcher, starter: settings.starter ?? boot.starter, memoryProtection: settings.memoryProtection ?? protection, cwd: settings.cwd ?? (cwdIndex >= 0 ? process.argv[cwdIndex + 1] ?? "" : process.cwd()), credential,
+    office = await startOfficeServer({ ...settings, ...launcher, starter, starterStartTime, startTimeOf, memoryProtection: settings.memoryProtection ?? protection, cwd: settings.cwd ?? (cwdIndex >= 0 ? process.argv[cwdIndex + 1] ?? "" : process.cwd()), credential,
       onEvent: (event) => events.write(`${JSON.stringify(event)}\n`),
       onShutdown: () => { void stop(); },
     });
-    await stamped;
+    // PO-7's watch: the starter ends, or its pid now names another process, and the shutdown starts with that reason.
+    if (!ended) watch = (io.watch ?? watchStarter)({ pid: starter, startTime: starterStartTime, startTimeOf, onEnded: () => { void stop("the process that started it ended"); } });
     if (ended) await office.close();
     else events.write(`${JSON.stringify({ type: "ready", data: { url: office.url, pid: process.pid } })}\n`);
     return office;
