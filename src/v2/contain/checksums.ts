@@ -52,28 +52,33 @@ export const sha256 = (bytes: Uint8Array): string => createHash("sha256").update
 export interface VerifyOptions {
   root?: string;
   sums?: Readonly<Record<string, string>>;
-  read?: (path: string) => Promise<Uint8Array>;
+  read?: (path: string, options: { signal?: AbortSignal }) => Promise<Uint8Array>;
+  /** PO-14's 10-second limit: an aborted check stops reading and fails. */
+  signal?: AbortSignal;
 }
 
 /**
  * PO-14 step 2: each file's SHA-256 against the one in this module. Hashes every time it is called,
  * with no cache, so a file replaced under a running post office is refused at its next run (PO-13).
- * Returns the first failure, or null when every file matches.
+ * Returns the first failure, or null when every file matches. A file swapped between this check and
+ * its run is not caught here; the check guards against an update, not a racing local writer.
  */
 export async function verifyShipped(files: readonly Shipped[], options: VerifyOptions = {}): Promise<Failure | null> {
-  const { root = PACKAGE_ROOT, sums = CHECKSUMS, read = readFile } = options;
+  const { root = PACKAGE_ROOT, sums = CHECKSUMS, read = readFile, signal } = options;
   for (const file of files) {
-    const expected = Object.hasOwn(sums, file) ? sums[file] : undefined;
+    // Nothing unrecorded ever runs; a build that skipped write-checksums says so.
+    if (!Object.hasOwn(sums, file)) return { cause: "cannot-run", detail: `${file} has no recorded checksum` };
     let bytes: Uint8Array;
     try {
-      bytes = await read(join(root, file));
+      signal?.throwIfAborted();
+      bytes = await read(join(root, file), { signal });
     } catch (err) {
       const code = (err as NodeJS.ErrnoException).code;
-      const detail = code === "ENOENT" ? `${file} is missing` : `${file} can't be read (${code ?? String(err)})`;
+      const detail = signal?.aborted ? `${file}'s checksum check was stopped`
+        : code === "ENOENT" ? `${file} is missing` : `${file} can't be read (${code ?? String(err)})`;
       return { cause: "cannot-run", detail };
     }
-    // No recorded sum is refused like a changed file: nothing unrecorded ever runs.
-    if (expected === undefined || sha256(bytes) !== expected) return { cause: "changed", file };
+    if (sha256(bytes) !== sums[file]) return { cause: "changed", file };
   }
   return null;
 }

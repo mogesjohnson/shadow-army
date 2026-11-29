@@ -64,13 +64,25 @@ describe("verifyShipped (PO-14 step 2)", () => {
 
   it("refuses a file with no recorded sum", async () => {
     const root = pkg({ [helper]: "helper" });
-    expect(await verifyShipped([helper], { root, sums: {} })).toEqual({ cause: "changed", file: helper });
+    expect(await verifyShipped([helper], { root, sums: {} }))
+      .toEqual({ cause: "cannot-run", detail: `${helper} has no recorded checksum` });
   });
 
   it("does not take a sum from the prototype chain", async () => {
     const root = pkg({ [helper]: "helper" });
     const sums = Object.create({ [helper]: sum("helper") }) as Record<string, string>;
-    expect(await verifyShipped([helper], { root, sums })).toEqual({ cause: "changed", file: helper });
+    expect(await verifyShipped([helper], { root, sums }))
+      .toEqual({ cause: "cannot-run", detail: `${helper} has no recorded checksum` });
+  });
+
+  it("stops reading when the check is aborted (PO-14's 10 s)", async () => {
+    const controller = new AbortController();
+    const read = (_: string, { signal }: { signal?: AbortSignal }) => new Promise<Uint8Array>((_r, reject) => {
+      signal?.addEventListener("abort", () => reject(signal.reason));
+    });
+    const pending = verifyShipped([helper], { root: "/x", sums: { [helper]: sum("h") }, read, signal: controller.signal });
+    controller.abort();
+    expect(await pending).toEqual({ cause: "cannot-run", detail: `${helper}'s checksum check was stopped` });
   });
 
   it("reports a missing file as one that can't run", async () => {
@@ -95,7 +107,7 @@ describe("verifyShipped (PO-14 step 2)", () => {
 
   it("stops at the first failure", async () => {
     const root = pkg({ [dll]: "dll" });
-    const result = await verifyShipped([script, dll], { root, sums: { [dll]: sum("dll") } });
+    const result = await verifyShipped([script, dll], { root, sums: { [script]: sum("s"), [dll]: sum("dll") } });
     expect(result).toEqual({ cause: "cannot-run", detail: `${script} is missing` });
   });
 

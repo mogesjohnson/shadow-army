@@ -4,7 +4,7 @@
 // A checkout has only its own system's files and records those; `--all` (the release) fails when
 // any file of SHIPPED is missing.
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -30,12 +30,21 @@ export const sha256 = (bytes) => createHash("sha256").update(bytes).digest("hex"
 export function hashFiles(dir, files = SHIPPED, read = readFileSync) {
   const sums = {};
   const missing = [];
+  const unreadable = [];
   for (const file of files) {
     const path = join(dir, file);
-    if (!existsSync(path)) missing.push(file);
-    else sums[file] = sha256(read(path));
+    const stat = statSync(path, { throwIfNoEntry: false });
+    if (!stat) missing.push(file);
+    else if (!stat.isFile()) unreadable.push(`${file} (not a file)`);
+    else {
+      try {
+        sums[file] = sha256(read(path));
+      } catch (err) {
+        unreadable.push(`${file} (${err.code ?? err.message})`);
+      }
+    }
   }
-  return { sums, missing };
+  return { sums, missing, unreadable };
 }
 
 /** The compiled module with its one recorded literal replaced by `sums`. */
@@ -53,7 +62,11 @@ export function main({ argv = process.argv.slice(2), cwd = root, log = console.l
     error(`write-checksums: ${TARGET} is missing; run tsc first.`);
     return 1;
   }
-  const { sums, missing } = hashFiles(cwd);
+  const { sums, missing, unreadable } = hashFiles(cwd);
+  if (unreadable.length > 0) {
+    error(`write-checksums: can't hash ${unreadable.join(", ")}.`);
+    return 1;
+  }
   if (all && missing.length > 0) {
     error(`write-checksums: the release needs every shipped file; missing ${missing.join(", ")}.`);
     return 1;
@@ -67,13 +80,22 @@ export function main({ argv = process.argv.slice(2), cwd = root, log = console.l
   }
   // Written beside the target and renamed over it, so a reader never sees half a module.
   const tmp = `${target}.${process.pid}.tmp`;
-  writeFileSync(tmp, next);
-  renameSync(tmp, target);
+  try {
+    writeFileSync(tmp, next);
+    renameSync(tmp, target);
+  } catch (err) {
+    error(`write-checksums: can't write ${TARGET}: ${err.code ?? err.message}.`);
+    return 1;
+  } finally {
+    rmSync(tmp, { force: true }); // never leave a stray file in dist/ to be packed
+  }
   const names = Object.keys(sums);
   log(`write-checksums: recorded ${names.length ? names.join(", ") : "no files"} in ${TARGET}.`);
   return 0;
 }
 
-if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
+// Compared by real path: a checkout reached through a link must still run main().
+const real = (path) => { try { return realpathSync(path); } catch { return path; } };
+if (process.argv[1] && real(fileURLToPath(import.meta.url)) === real(process.argv[1])) {
   process.exitCode = main();
 }

@@ -87,6 +87,13 @@ describe("write-checksums", () => {
     expect(readFileSync(join(dir, TARGET), "utf8")).toBe(before);
   });
 
+  it("fails on a shipped path it can't hash, in any mode", () => {
+    const dir = checkout({ "native/darwin/sa-contain/x": "a folder, not a file" });
+    const io = quiet();
+    expect(main({ argv: [], cwd: dir, ...io })).toBe(1);
+    expect(io.lines[0]).toMatch(/native\/darwin\/sa-contain \(not a file\)/);
+  });
+
   it("fails before tsc has run", () => {
     const io = quiet();
     expect(main({ argv: [], cwd: checkout({}, { compile: false }), ...io })).toBe(1);
