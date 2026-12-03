@@ -34,13 +34,13 @@ const CARD_ASCII: Record<string, string> = {
   "━": "=", "┃": "|", "┄": ".", "┆": ":", "▶": ">", "✓": "v", "−": "-",
 };
 const ascii = (text: string): string => toAscii(Array.from(text, (c) => CARD_ASCII[c] ?? c).join(""));
-const seg = (text: string, tone?: Tone, bold?: boolean): Seg => ({ text, tone, bold });
-
 /** Under 40 columns the role leaves the title and leads the task line (the "needs 110" frame). */
 const NARROW = 40;
 const MIN_WIDTH = 12;
 
-function stateRow(s: Soldier, elapsed: string | undefined, inner: number): Row {
+type Mk = (text: string, tone?: Tone, bold?: boolean) => Seg;
+
+function stateRow(s: Soldier, elapsed: string | undefined, inner: number, seg: Mk): Row {
   const look = STATES[s.state];
   const left = [seg(`${look.glyph} ${look.word}`, look.tone, look.bold)];
   if (elapsed) left.push(seg(`  ${safeText(elapsed)}`, "dm"));
@@ -52,7 +52,7 @@ function stateRow(s: Soldier, elapsed: string | undefined, inner: number): Row {
 }
 
 /** Ten cells to the 200k handoff line. */
-function meterRow(tokensK: number): Row {
+function meterRow(tokensK: number, seg: Mk): Row {
   if (!tokensK) return [];
   const f = Math.min(1, tokensK / 200);
   const n = Math.round(f * 10);
@@ -60,7 +60,7 @@ function meterRow(tokensK: number): Row {
   return [seg("▓".repeat(n), tone), seg("░".repeat(10 - n), "fa"), seg(` ${tokensK}k/200k handoff`, "dm")];
 }
 
-/** Replace the cell at `col`, where a stem to the Monarch leaves the border. A wide grapheme there keeps its width. */
+/** Replace the cell at `col`, where a stem to the Monarch leaves the border. A wide grapheme there is blanked to its other cell; the rest of the row stays. */
 function stamp(row: Row, col: number, ch: string): Row {
   const out: Row = [];
   let at = 0;
@@ -68,7 +68,7 @@ function stamp(row: Row, col: number, ch: string): Row {
     let text = "";
     for (const { segment } of segmenter.segment(s.text)) {
       const c = cells(segment);
-      text += c > 0 && at <= col && col < at + c ? ch + " ".repeat(c - 1) : segment;
+      text += c > 0 && at <= col && col < at + c ? " ".repeat(col - at) + ch + " ".repeat(at + c - col - 1) : segment;
       at += c;
     }
     out.push({ ...s, text });
@@ -93,11 +93,13 @@ function wrap(text: string, width: number): string[] {
   }
   return line ? [...lines, line] : lines;
 }
-const wrapped = (text: string, width: number, tone: Tone, bold?: boolean): Row[] =>
-  wrap(text, width).map((t) => [seg(t, tone, bold)]);
+const wrapped = (text: string, width: number, tone: Tone, mk: Mk, bold?: boolean): Row[] =>
+  wrap(text, width).map((t) => [mk(t, tone, bold)]);
 
 export function cardRows(s: Soldier, info: CardInfo, opts: CardOpts): Row[] {
   const w = Math.max(MIN_WIDTH, opts.width);
+  // The ASCII profile is applied to each text before it is measured, so wrapping, fitting and padding see its widths.
+  const seg: Mk = (text, tone, bold) => ({ text: opts.ascii ? ascii(text) : text, tone, bold });
   const inner = w - 4;
   const narrow = w < NARROW;
   const edge = cardEdge(s.state);
@@ -114,30 +116,33 @@ export function cardRows(s: Soldier, info: CardInfo, opts: CardOpts): Row[] {
   const task = seg(safeText(info.task ?? s.task), "tx");
   const third: Row = info.tool
     ? [seg("↳", "in"), seg(` ${safeText(info.tool)}`, "dm")]
-    : info.note ? [{ ...info.note, text: safeText(info.note.text) }] : [];
-  const meter = meterRow(s.tokensK);
+    : info.note ? [{ ...seg(safeText(info.note.text)), tone: info.note.tone, bold: info.note.bold }] : [];
+  const meter = meterRow(s.tokensK, seg);
   const win: Row = info.windowPct === undefined ? [] : [seg(`${" ".repeat(11)}· ${info.windowPct}% window`, "dm")];
   // A card that needs the owner keeps its whole question and keys in view (VIS-3): they wrap and the card grows.
-  const decision = needs(s.state) && !info.tool;
+  // A card carrying an answer prompt takes this layout even with a tool label, which then comes after the keys.
+  const decision = needs(s.state) && (!info.tool || !!info.note);
   let body: Row[];
   if (decision) {
     const q = safeText(info.task ?? s.task);
     const lines = [
-      ...wrapped(narrow ? `${role} · ${q}` : q, inner, "tx"),
-      ...(info.note ? wrapped(safeText(info.note.text), inner, info.note.tone ?? "wn", info.note.bold) : []),
+      ...wrapped(narrow ? `${role} · ${q}` : q, inner, "tx", seg),
+      ...(info.note ? wrapped(safeText(info.note.text), inner, info.note.tone ?? "wn", seg, info.note.bold) : []),
     ];
-    const tail = [meter, win].filter((r) => r.length);
-    body = [stateRow(s, info.elapsed, inner), ...lines, ...tail];
+    const tail = [info.tool ? third : [], meter, win].filter((r) => r.length);
+    body = [stateRow(s, info.elapsed, inner, seg), ...lines, ...tail];
     while (body.length < 5) body.push([]);
   } else {
-    body = [stateRow(s, info.elapsed, inner), narrow ? [seg(`${role} · `, "dm"), task] : [task], third, meter, win];
+    body = [stateRow(s, info.elapsed, inner, seg), narrow ? [seg(`${role} · `, "dm"), task] : [task], third, meter, win];
   }
 
   const col = Math.floor((w - 1) / 2);
+  const ascii_ = !!opts.ascii;
   const rows: Row[] = [
-    opts.notch === "top" ? stamp(top, col, "┴") : top,
+    opts.notch === "top" ? stamp(top, col, ascii_ ? "+" : "┴") : top,
     ...body.map((r) => [seg(v, tone), seg(" "), ...fit(r, inner), seg(" "), seg(v, tone)]),
-    opts.notch === "bottom" ? stamp(bottom, col, "┬") : bottom,
+    opts.notch === "bottom" ? stamp(bottom, col, ascii_ ? "+" : "┬") : bottom,
   ];
-  return opts.ascii ? rows.map((r) => r.map((x) => ({ ...x, text: ascii(x.text) }))) : rows;
+  // fit adds its ellipsis after the profile was applied; the ASCII stand-in is one cell too.
+  return opts.ascii ? rows.map((r) => r.map((x) => ({ ...x, text: x.text.replaceAll("…", "~") }))) : rows;
 }

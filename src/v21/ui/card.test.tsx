@@ -230,4 +230,42 @@ describe("v2.1 War Table cards", () => {
     expect(body.join(" ")).toContain("1 run  2 skip  3 ask me later");
     expect(rows.length).toBeGreaterThan(7);
   });
+
+  it("measures the ASCII profile before it wraps and pads (C1): a family emoji and CJK keep every border", () => {
+    const family = "\u{1F468}\u200D\u{1F469}\u200D\u{1F467}\u200D\u{1F466}";
+    for (const width of [46, 35, 25]) {
+      for (const notch of ["top", "bottom"] as const) {
+        const s = who("iron", { name: "森林", task: `${"a".repeat(40)}${family}` });
+        const rows = text(s, { role: "build", tool: `${"b".repeat(40)}${family}` }, { width, ascii: true, notch });
+        for (const row of rows) expect(row, row).toMatch(new RegExp(`^[\x20-\x7e]{${width}}$`));
+        expect(rows[0][0] + rows[0].slice(-1)).toBe("++");
+        for (const row of rows.slice(1, 6)) expect(row[0] + row.slice(-1), row).toBe("||");
+      }
+    }
+  });
+
+  it("puts the stem's junction on the target cell even over a wide character (C1)", () => {
+    for (const width of [35, 34, 33]) {
+      for (const name of ["Ir森林", "森林森林森林森林"]) {
+        const rows = text(who("iron", { name }), { role: "build" }, { width, notch: "top" });
+        expect(rows[0], rows[0]).toContain("┴");
+        let at = 0;
+        for (const ch of Array.from(rows[0])) { if (ch === "┴") break; at += cells(ch); }
+        expect(at, rows[0]).toBe(Math.floor((width - 1) / 2));
+        expect(cells(rows[0])).toBe(width);
+      }
+    }
+  });
+
+  it("keeps the question and its keys ahead of a retained tool line (C2)", () => {
+    const q = "Run the tests before publishing, or skip them for now?";
+    const info: CardInfo = { role: "build", task: `asks: ${q}`, note: hint("1 run  2 skip  3 ask me later"), tool: "Bash npm test" };
+    for (const width of [46, 35, 25]) {
+      const rows = text(who("beru"), info, { width });
+      for (const row of rows) expect(cells(row), row).toBe(width);
+      const body = rows.slice(1, -1).map((r) => r.slice(2, -2).trim()).join(" ");
+      expect(body).toContain("1 run  2 skip  3 ask me later");
+      expect(body.indexOf("3 ask me later")).toBeLessThan(body.indexOf("Bash npm test"));
+    }
+  });
 });

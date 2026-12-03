@@ -42,8 +42,34 @@ describe("v2.1 strip (HOST-6)", () => {
     expect(strip(44, false, late)).toEqual([" army  ! Be waiting  ! Bl waiting  +4 more"]);
     const rows = strip(30, false, late);
     expect(rows[0]).toContain("/decisions");
-    expect(rows[0]).toMatch(/\+\d+ · \/decisions/);
+    expect(rows[0]).toMatch(/\+\d+ (· )?\/decisions/);
     expect(Array.from(rows[0]).length).toBeLessThanOrEqual(30);
+  });
+
+  it("keeps both overflow counts and the decisions link with one idle and eight waiting soldiers (C1)", () => {
+    const army = Array.from({ length: 9 }, (_, i) => ({ ...ROSTER[0], id: `s${i}`, name: `Soldier${i}`, tag: `S${i}`, state: i === 0 ? ("idle" as const) : ("wait" as const) }));
+    const right = [{ text: "x".repeat(26) }];
+    for (const [w, r] of [[44, []], [44, right], [60, right]] as const) {
+      for (const ascii of [false, true]) {
+        const row = plain(stripRow(warTable(w, ascii, army), [...r]));
+        expect(stringWidth(row)).toBe(w);
+        expect(row).toMatch(/\+1(?!\d)/);
+        expect(row).toMatch(/\+\d+ ([·.] )?\/decisions/);
+        if (r.length) expect(row.endsWith("x".repeat(26))).toBe(true);
+      }
+    }
+  });
+
+  it("keeps the whole /decisions link with ten waiting soldiers beside a 26-cell segment at 44 columns", () => {
+    for (const waiting of [10, 11]) {
+      const army = Array.from({ length: waiting + 1 }, (_, i) => ({ ...ROSTER[0], id: `s${i}`, name: `Soldier${i}`, tag: `S${i}`, state: i === 0 ? ("idle" as const) : ("wait" as const) }));
+      for (const ascii of [false, true]) {
+        const row = plain(stripRow(warTable(44, ascii, army), [{ text: "x".repeat(26) }]));
+        expect(stringWidth(row)).toBe(44);
+        expect(row.trimEnd().endsWith("x".repeat(26))).toBe(true);
+        expect(row).toContain(`+1 +${waiting} /decisions`);
+      }
+    }
   });
 
   it("keeps the right-hand segment when the strip folds", () => {
@@ -73,16 +99,34 @@ describe("v2.1 pane header (HOST-4)", () => {
       expect(rows[0]).toMatch(/^ Igris · igris · gpt-6\.1-sol · 2 queued +⚠ near handoff$/);
     }
     expect(header("igris", 50)).toEqual([" Igris · igris · gpt-6… · 2 queued ⚠ near handoff"]);
-    expect(header("tusk", 80)[0]).toMatch(/^ Tusk · tusk · gemini-3\.1-pro-high +○ idle$/);
+    expect(header("tusk", 80)[0]).toMatch(/^ Tusk · tusk · gemini-3\.1-pro-high · 0 queued +○ idle$/);
   });
 
   it("keeps id, model and queue count across two lines at 44 columns", () => {
-    expect(header("tusk", 44)).toEqual([" Tusk                                ○ idle", " tusk · gemini-3.1-pro-high"]);
+    expect(header("tusk", 44)).toEqual([" Tusk                                ○ idle", " tusk · gemini-3.1-pro-high · 0 queued"]);
     expect(header("igris", 44, true)).toEqual([" Igris                       ! near handoff", " igris . gpt-6.1-sol . 2 queued"]);
   });
 
+  it("budgets name, id, model and queue as separate fields, keeping state and a whole queue count (C2)", () => {
+    const long = { ...ROSTER[1], name: "Release Validation", id: "release-validation", queued: 2 };
+    const intl = { ...ROSTER[1], name: "Igris", id: "international-release-check", queued: 2 };
+    const none = { ...long, queued: 0 };
+    for (const s of [long, intl, none]) {
+      for (const w of [50, 44]) {
+        for (const ascii of [false, true]) {
+          const rows = headerRows(s, w, ascii).map(plain);
+          for (const r of rows) expect(stringWidth(r)).toBe(w);
+          const text = rows.join(" | ");
+          expect(text).toContain(`${s.queued} queued`);
+          expect(text).toMatch(/near handoff/);
+          expect(text).toContain("gpt");
+        }
+      }
+    }
+  });
+
   it("cuts a long model with an ellipsis below 50 columns, never the name or the queue count", () => {
-    expect(header("tusk", 24)[1]).toBe(" tusk · gemini-3.1-pro…");
+    expect(header("tusk", 30)[1]).toMatch(/^ tusk · gemini-3.1… · 0 queued$/);
     expect(header("beru", 30)[1]).toMatch(/^ beru · grok-4\.7 · 1 queued$/);
     expect(header("igris", 28)[1]).toMatch(/… · 2 queued$/);
   });
