@@ -600,7 +600,11 @@ export class PostOffice {
     let wsRepo: GitRepo | undefined;
     try {
       // WSP-10: the worktree's git identity is read now, before the soldier runs, and used for its audit.
-      if (ws) wsRepo = findRepo(ws.cwd);
+      if (ws) {
+        wsRepo = findRepo(ws.cwd);
+        // WSP-10: one harness command here registers the worktree and trusts its metadata as made, so a change the soldier makes later is held at the audit.
+        await this.harness(wsRepo).run(["rev-parse", "--git-dir"], "other");
+      }
       // WSP-11: a soldier whose snapshot can't be made does not start, and never runs in the folder itself.
       if (!ws && !this.snapshots.ok) throw new Error(`${key} can't start: ${this.snapshots.reason}`);
       if (!ws && this.snapshots.ok) snapshot = await openSnapshot({ root: this.snapshots.root, folder: this.root, sessionId: id, repo: this.repo, git: this.harness });

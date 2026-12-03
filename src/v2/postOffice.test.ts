@@ -2,7 +2,7 @@ import * as fsPromises from "node:fs/promises";
 import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import { existsSync, linkSync, mkdtempSync, readdirSync, rmSync, symlinkSync } from "node:fs";
+import { existsSync, linkSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync } from "node:fs";
 import { PassThrough } from "node:stream";
 import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
 import { armyMark, type GitFactory } from "./snapshot.js";
@@ -1263,6 +1263,23 @@ describe("M1b-26 review 11: write sessions on harness git, and reconnect cleanup
     rmSync(hook);
     const result = await post.send("tank", "edit", { claims: ["src/a.ts"] });
     expect(result.status).toBe("completed");
+  }, 60_000);
+
+  it("holds harness git when the soldier changes its worktree's metadata during the turn, as the worktree was trusted before it started (w311 P1)", async () => {
+    const repo = makeRepo(); repos.push(repo);
+    const events: OfficeEvent[] = [];
+    const post = await PostOffice.create({ cwd: repo.dir, credential, roster: builders, onEvent: (event) => events.push(event), channelFactory: (options): NativeChannel => ({
+      async send() {
+        const gitDir = readFileSync(join(options.cwd, ".git"), "utf8").replace(/^gitdir:\s*/, "").trim();
+        await mkdir(join(gitDir, "info"), { recursive: true });
+        await writeFile(join(gitDir, "info", "attributes"), "*.ts filter=evil\n");
+        return { status: "completed", text: "done", refusal: false };
+      }, async interrupt() {}, async respondApproval() {}, async close() {} }) });
+    offices.push(post);
+    await post.open("tank", { claims: ["src/a.ts"] });
+    const result = await post.send("tank", "edit", { claims: ["src/a.ts"] }).catch((error: unknown) => ({ error: String(error) }));
+    const text = JSON.stringify(result) + JSON.stringify(events);
+    expect(text).toMatch(/held/);
   }, 60_000);
 
   it("keeps a down session and its snapshot when reconnecting can't remove it, and the next reconnect does", async () => {
