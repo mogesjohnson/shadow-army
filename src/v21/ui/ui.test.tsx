@@ -60,6 +60,18 @@ describe("v2.1 strip (HOST-6)", () => {
     }
   });
 
+  it("keeps the whole /decisions link with ten waiting soldiers beside a 26-cell segment at 44 columns", () => {
+    for (const waiting of [10, 11]) {
+      const army = Array.from({ length: waiting + 1 }, (_, i) => ({ ...ROSTER[0], id: `s${i}`, name: `Soldier${i}`, tag: `S${i}`, state: i === 0 ? ("idle" as const) : ("wait" as const) }));
+      for (const ascii of [false, true]) {
+        const row = plain(stripRow(warTable(44, ascii, army), [{ text: "x".repeat(26) }]));
+        expect(stringWidth(row)).toBe(44);
+        expect(row.trimEnd().endsWith("x".repeat(26))).toBe(true);
+        expect(row).toContain(`+1 +${waiting} /decisions`);
+      }
+    }
+  });
+
   it("keeps the right-hand segment when the strip folds", () => {
     const right = [{ text: "$1.2" }];
     for (const w of [44, 30]) {

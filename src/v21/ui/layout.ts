@@ -7,10 +7,10 @@ export type Row = Seg[];
 
 const seg = (text: string, tone?: Tone, bold?: boolean): Seg => ({ text, tone, bold });
 /** Terminal cells, the same measure Ink uses (wide CJK and emoji are two, combining marks none). */
-const cells = (s: string): number => stringWidth(s);
+export const cells = (s: string): number => stringWidth(s);
 const segmenter = new Intl.Segmenter(undefined, { granularity: "grapheme" });
 /** The longest grapheme prefix of s that is at most max cells wide. */
-function takeCells(s: string, max: number): string {
+export function takeCells(s: string, max: number): string {
   let out = "", used = 0;
   for (const { segment } of segmenter.segment(s)) {
     const c = cells(segment);
@@ -130,7 +130,9 @@ export function stripRow(view: ArmyView, right: Row = []): Row {
     const row = stripAt([], "tag", ascii, marker);
     if (rowWidth(row) <= room) return done(row);
   }
-  return done(stripAt([], "tag", ascii, last[last.length - 1], false));
+  // Last resort: the leading space goes before the link would clip (`+1 +10 /decisions` beside a 26-cell segment at 44).
+  const bare = stripAt([], "tag", ascii, last[last.length - 1], false);
+  return done(rowWidth(bare) - 1 <= room ? bare.slice(1) : bare);
 }
 
 /** Cells for each field when they share `total`: one cell at a time to the fields still short, so none starves. */
