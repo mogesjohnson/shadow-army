@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { link, lstat, mkdtemp, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { renameSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { createConnection, type AddressInfo, type Socket } from "node:net";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
@@ -41,7 +41,14 @@ async function launch(script: string, exitGraceMs: number) {
   sessions.push(session); session.stdout.resume(); session.stderr.resume();
   return session;
 }
-const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } };
+// EPERM means the process exists but refuses us: the guardian shields itself with the post office's DACL (PO-3).
+const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch (error) { return (error as NodeJS.ErrnoException).code === "EPERM"; } };
+/** The shielded guardian refuses Get-Process and hides its path; the CIM service still reads its name and start time. */
+const shieldedFacts = (pid: number) => {
+  const [name = "", creationTime = ""] = execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command",
+    `$p = Get-CimInstance Win32_Process -Filter 'ProcessId=${pid}'; "$($p.Name)|$($p.CreationDate.ToFileTimeUtc())"`], { encoding: "utf8", windowsHide: true }).trim().split("|");
+  return { name, creationTime };
+};
 async function gone(pid: number, withinMs: number) {
   for (const started = Date.now(); Date.now() - started < withinMs;) {
     if (!alive(pid)) return true;
@@ -190,7 +197,8 @@ describe("Windows tree listing (PO-11) and guardian identity (PO-9)", () => {
     const guardian = session.guardian!;
     expect(guardian).toBeDefined();
     expect(alive(guardian.pid)).toBe(true);
-    expect(guardian.creationTime).toBe(creationTimeOf(guardian.pid));
+    // CIM rounds the start time to microseconds, so allow 1 ms (10,000 ticks) either way.
+    expect(Math.abs(Number(BigInt(guardian.creationTime) - BigInt(shieldedFacts(guardian.pid).creationTime)))).toBeLessThan(10_000);
     expect(first.some((entry) => entry.pid === guardian.pid)).toBe(false); // It holds the job; it is not in it.
 
     process.kill(childPid);
@@ -376,8 +384,8 @@ describe("the packaged Windows launcher (PO-19, checked before every launch as P
       setTimeout(() => fail(new Error("the CLI did not start its child")), 15_000);
     });
     stray.push(child);
-    const guardianPath = execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", `(Get-Process -Id ${session.guardian!.pid}).Path`], { encoding: "utf8", windowsHide: true }).trim();
-    expect(guardianPath.toLowerCase()).toBe(built.toLowerCase());
+    // Its DACL hides the image path (PO-3), so only the image name can be checked; the checksum tests cover which file launches.
+    expect(shieldedFacts(session.guardian!.pid).name.toLowerCase()).toBe(basename(built).toLowerCase());
     await session.close({ grace: false });
     expect(await gone(session.pid, 5_000)).toBe(true);
     expect(await gone(child, 5_000)).toBe(true);
