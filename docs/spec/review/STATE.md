@@ -2,7 +2,7 @@
 
 A short current state, rewritten at each orchestrator handoff. The working detail is in [`handoffs/LATEST.md`](handoffs/LATEST.md). The log up to 2026-11-25 is in git: `git show 013be2e:docs/spec/review/STATE.md`.
 
-- **orch-78 (2026-12-03):** resumed after the owner's stop; #160 (M1b-18a) and #144 (Windows spawn) merged, main `71ecb09`. Running at handoff: w302-fix136 (#136 start stamp). Reviews go back to Codex (the owner, 2026-12-03); next review file 179. Detail in `handoffs/LATEST.md`.
+- **orch-79 (2026-12-03):** macOS on hold by the owner; #161 (M1b-17a) open with review file 179; running at handoff: w303-fix136, w308-m1b16b, w309-m1b32b; next review file 180. Detail in `handoffs/LATEST.md`.
 - **Order (the owner, 2026-11-26): bottom-first, merge on approval without asking, orchestrators merge from their own Bash.**
 - **Spec:** v0.29 (2026-11-25): D-40 and D-41 applied (v2.1's standalone `shadow` app; PO-22, the viewer's read-only feed, milestone M7; open Q11). D-42 (2026-11-27, `410961e`): the Linux helper needs Linux 5.1. Frozen for the build since v0.28 (D-39, prototype first); M1 is cut to M1a (Windows-only slice) and M1b (the rest of M1).
 - **Build:** M1a on PRs #89 to #104; M1b on #105 to #144, stacked on `claude/63-m1b` and its `claude/63-m1b-base-*` branches. 25 PRs open (2026-11-29 06:45); bottom PRs retargeted to main as their bases empty.

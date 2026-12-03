@@ -1,46 +1,44 @@
-# Handoff: orchestrator 78 (`1fe0a583`, address `aiconnections-03`) to the next orchestrator (2026-12-03)
+# Handoff: orchestrator 79 (`65a34a2f`, address `aiconnections-c0`) to orchestrator 80 (2026-12-03)
 
 This file is self-contained: do not read older handoffs.
 
-## Why it stopped
+## Owner's instructions in force (2026-12-03)
 
-The owner's laptop battery ran low (2026-12-03), so the owner asked for a handoff once the running sessions finish. Start when the owner's prompt says so.
+- **macOS is on hold** until the owner's explicit go-ahead: "have the MAC os stuff as future- unforseen (only do on my explicit go-ahead)". Rows 8, 11, 12 and the macOS half of 13 of `.shadow/v2-tools/tasks/m1-next-plan.md` wait. `claude/63-m1b-macos-helper2` (`af7f98e`) holds only a discontinuation commit with w305's design; keep it.
+- **Reviews go to Codex.** No Claude reviewer tabs. For each new PR or pushed fix, write the next file in `C:/Users/johns/codex-reviews/shadow-army/` (copy `12-03-2026-codex-review-179.md`, cut after `## Result`) and give the owner its **path in chat with the PR and head**; the owner passes it to Codex. **Next number: 180.**
+- `REVIEW-RULES.md` there has a new **rule 0** (owner, 2026-12-03): round 1 lists every finding at once; later rounds see fixes and new commits only.
+- Merge on approval at the exact head, unasked, bottom-up (`gh pr ready`, `gh pr merge <n> --merge --match-head-commit <sha>`).
+- Workers stop at 150k; the orchestrator hands off at 175k. At most three workers. Workers start at about 70-80k, so a task gets about 70k: brief them to read files in parts.
 
-## Reviews: back to Codex (the owner, 2026-12-03)
+## Main is `71ecb09`
 
-"codex is back, we will implement codex after all the reveiw sessions are done". So **open no new Claude reviewer tabs.** For each new PR or pushed fix, write the next review file in `C:/Users/johns/codex-reviews/shadow-army/` (copy `12-03-2026-codex-review-178.md`, cut it after `## Result`) and post its path in chat. The owner hands it to Codex. **Next number: 179.** The standing yes holds: once an approval lands at the exact head, add a `Review:` line to the body, then `gh pr ready` and `gh pr merge <n> --merge --match-head-commit <sha>`, bottom-up, without asking.
+## Running workers (all report to `aiconnections-c0`; SendMessage each your own address)
 
-## Main is `71ecb09`: #160 (M1b-18a, Claude review 177) and #144 (Windows spawn speed, Claude review 178) merged 2026-12-03
-
-## Open PRs and their next step
-
-| PR | Head | State | Next |
+| Worker | Session | Task | Files |
 |---|---|---|---|
-| #136 post office onto harness git (base main) | `ecead33` at launch | w302-fix136 (Opus medium, brief `.shadow/v2-tools/tasks/w302-fix136.md`). Problem: Windows `postOffice.test.ts` times out. w302 found the cause is not `osStartStamp`, which is off this path. It is the old PowerShell supervisor in `windows.ts`, about 440 ms per git, and `harnessState` runs about 8 harness gits per check. #144's fast launcher replaced that supervisor and is now on main, **w302 stopped for the shutdown.** It merged main `71ecb09` locally at `60f46f8` in `AIConnections-worktrees/w278-fix136`, **not pushed**. Build and tsc pass, and git now starts through `shadow-supervisor.exe`. Next: a fresh Opus-medium worker reruns the Windows `postOffice.test.ts` timing there. If it takes about 106 s, push and update `Validation:`. If it is still slow, cut gits in `harnessState`. See `## Left` in `w302-fix136.md`. No timeout raises. | Read its report or `## Left` in its brief. Then write review file 179 for Codex (round 4, P0 only), merge, and retarget #137 to main. |
-| #137 PO-1 startup (on po-chain1) | `1425660` | Waits for #136. | Retarget to main after #136 merges. |
-| #139-#143 (base-po-chain2, base-guardian, base-po-trust) | | Stacked. | Retarget once `git merge-tree --write-tree origin/main origin/<base>` gives main's tree. |
-| #145-#151 Ink v2.1 lane | | Waiting. | Wait until M1 is merged. |
-| #75, #83, #81, #87, #88, #98, #100 | | Old drafts. | Leave them. |
+| w303-fix136 | `503576a5` | Finish #136: main merge `60f46f8` (local in `AIConnections-worktrees/w278-fix136`), time Windows `postOffice.test.ts`, fix mocks for git now spawning through `spawnManagedProcess`, push to `claude/63-m1b-po-chain1` | #136's files, `src/v2/git/harness*` |
+| w308-m1b16b | `8ab1f022` | Finish M1b-16b from w306's `## Left` (branch `claude/63-m1b-win-wiring` at `5941598`): C2 dead code in `claude.ts`, tests, draft PR. Orchestrator's decision: the guardian stays an exe compiled from `SaContain.cs` (75 ms vs 320 ms), stated in the PR body as a PO-19 deviation | `src/v2/contain/windows*`, `scripts/build-windows-launcher.mjs`, `src/v2/claude.ts` |
+| w309-m1b32b | `3747ae64` | New PR M1b-32b packaging, branch `claude/63-m1b-packaging` | `package.json`, `.claude-plugin/marketplace.json`, `scripts/bundle*` |
 
-No session is running: w302, r303 and r304 have all stopped.
+Briefs: `.shadow/v2-tools/tasks/<name>.md`; launch scripts in `tasks/launch/`.
 
-## Queue toward M1 (new PRs; rows of `.shadow/v2-tools/tasks/m1-next-plan.md`)
+## Open PRs
 
-1. M1b-17a (row 10, Opus): Windows DACL, folder and creation-time ops in `native/windows/SaContain.cs` and `sa-contain.ps1`. It can start now.
-2. M1b-18b (row 8, Opus), now that #160 is in. Review 177's C1 and C2 (zombie status, `members` errno) are its build notes. Also add `native/darwin/sa-contain` to `.gitignore`.
-3. M1b-16b (row 9) and M1b-32b (row 14): #144 is in, so they can start. Review 178's notes: C1 (move a running launcher aside before `renameSync`) and C2 (`cleanupDiagnostic` in `claude.ts` is dead code) go to 16b, and C3 (the same-user swap) to PO-20.
-4. 19 (row 11) after 18b. 35b (row 12) can start now. 20b (row 13) after 16b and 19.
-5. 33b CI matrix (row 15), then 34b release (row 16).
+| PR | Head | Next |
+|---|---|---|
+| #161 M1b-17a Windows script ops (dacl, folders) | `658b6b2` | Review file 179 given to the owner. Read its `## Result`; merge on approval. 16b must rebuild and rerun `windows.test.ts` after it merges. |
+| #136 post office onto harness git | `ecead33` pushed | When w303 pushes: review file 180 (round 4, P0 only), then merge and retarget #137 to main. |
+| #137, #139-#143 | | Stacked on #136; retarget after it merges. |
+| #145-#151 Ink lane; #75, #83, #81, #87, #88, #98, #100 old drafts | | Leave. |
 
-After those, M1 is left with the owner's checks: AC8, AC14's live half, AC22.
+## Queue after these (Windows and Linux only)
 
-## Rules in force
-
-- One lane until M1 is merged. Bottom-first. At most three sessions besides the orchestrator. Workers stop at 150k, and the orchestrator hands off at 175k.
-- To launch a tab, write `.shadow/v2-tools/tasks/launch/<name>.ps1`, then run from PowerShell: `Get-ChildItem Env:CLAUDE* | % { Remove-Item "Env:$($_.Name)" }; wt.exe -w 0 new-tab -p "Windows PowerShell" --title <name> powershell -NoExit -ExecutionPolicy Bypass -File <ps1>`.
-- **Your SendMessage address is your cockpit session name** (`ListAgents` shows it, for example `aiconnections-03`), not `orch-<n>`. Send it to every worker after launch.
+1. M1b-20b Windows half (row 13), after 16b.
+2. M1b-33b CI matrix without macOS legs (row 15), after 16b.
+3. M1b-34b release (row 16), after 32b and 33b.
+Then the owner's checks: AC8, AC14's live half, AC22. M1's macOS ACs stay open by the owner's hold; say so when closing.
 
 ## Lessons
 
-- Claude Code reaps background timers and test runs when memory is low. Workers run tests in the foreground, one file at a time.
-- On Linux, failures that main also has don't count against a PR.
+- Claude Code reaps background tests when memory is low (3 GB free today). Tests run in the foreground, one file at a time.
+- A brief's branch name can collide with a merged branch (17c's `claude/63-m1b-win-ops`); check `git ls-remote` first.
