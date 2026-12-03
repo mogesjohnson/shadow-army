@@ -88,8 +88,13 @@ function start(options: WindowsOpsOptions, op: string, request: Line): { child: 
 const isString = (value: unknown): value is string => typeof value === "string" && value.length > 0;
 const isBool = (value: unknown): value is boolean => typeof value === "boolean";
 
-/** Runs a one-shot operation and returns its result lines; kills it past the timeout. */
-async function oneShot(options: WindowsOpsOptions, op: string, request: Line, want: number): Promise<Line[]> {
+const optionalString = (value: unknown) => value === undefined || typeof value === "string";
+
+/**
+ * Runs a one-shot operation and returns its result lines; kills it past the timeout. An error line fails the operation,
+ * unless `own` says it is one item's result (a folder that can't be read is its own line, PO-5).
+ */
+async function oneShot(options: WindowsOpsOptions, op: string, request: Line, want: number, own?: (line: Line) => boolean): Promise<Line[]> {
   const { child, lines } = start(options, op, request);
   const limit = options.timeoutMs ?? 10_000;
   const timer = setTimeout(() => { lines.fail(`no answer within ${limit} ms`); child.kill(); }, limit);
@@ -97,21 +102,33 @@ async function oneShot(options: WindowsOpsOptions, op: string, request: Line, wa
   try {
     const got: Line[] = [];
     for (let line = await lines.next(); line; line = await lines.next()) got.push(line);
-    const failed = got.find((line) => typeof line.error === "string");
+    const failed = got.find((line) => typeof line.error === "string" && !own?.(line));
     if (failed) throw new WindowsOpError(String(failed.error), op);
     if (got.length !== want) throw new WindowsOpError(`expected ${want} line(s), got ${got.length}`, op);
     return got;
   } finally { clearTimeout(timer); child.kill(); }
 }
 
-export interface DaclResult { process: boolean; threads: number }
+export interface DaclResult {
+  process: boolean;
+  threads: number;
+  /** Threads that kept their default DACL. */
+  open?: number;
+  /** Why the process DACL wasn't set. */
+  reason?: string;
+  /** The thread listing failed or stopped early; `threads` and `open` count what it saw. */
+  threadError?: string;
+}
 
 /** PO-3: the post office's DACL and its threads' DACLs. The caller logs the result and goes on without a protection that wasn't set. */
 export async function setProcessDacl(options: WindowsOpsOptions): Promise<DaclResult> {
   const [line] = await oneShot(options, "dacl", {}, 1);
-  const threads = line!.threads;
-  if (!isBool(line!.process) || typeof threads !== "number" || !Number.isInteger(threads) || threads < 0) throw new WindowsOpError("malformed result", "dacl");
-  return { process: line!.process, threads };
+  const { process: set, threads, open, reason, threadError } = line!;
+  const count = (value: unknown): value is number => typeof value === "number" && Number.isInteger(value) && value >= 0;
+  if (!isBool(set) || !count(threads) || !(open === undefined || count(open)) || !optionalString(reason) || !optionalString(threadError)) {
+    throw new WindowsOpError("malformed result", "dacl");
+  }
+  return { process: set, threads, ...(open === undefined ? {} : { open }), ...(reason === undefined ? {} : { reason }), ...(threadError === undefined ? {} : { threadError }) };
 }
 
 export interface FolderRequest { path: string; /** Create it, with PO-5's owner and ACL, when missing. */ create: boolean }
@@ -123,18 +140,31 @@ export interface FolderResult {
   created: boolean;
   /** The script removed grants beyond the owner's. */
   narrowed: boolean;
+  /** The folder is missing and wasn't made. */
+  exists?: false;
+  /** Why it is a reparse point when a folder above it is one. */
+  reason?: string;
+  /** The folder couldn't be read: its own refusal, while the other folders keep their results. */
+  error?: string;
 }
 
-/** PO-5: one result per folder, in the order asked. A reparse point or a folder another user owns is the caller's refusal. */
+/**
+ * PO-5: one result per folder, in the order asked. A reparse point, a folder another user owns, a missing one or one with
+ * an `error` is the caller's refusal.
+ */
 export async function checkFolders(options: WindowsOpsOptions, folders: FolderRequest[]): Promise<FolderResult[]> {
   if (folders.length === 0) return [];
-  const lines = await oneShot(options, "folders", { folders }, folders.length);
+  const lines = await oneShot(options, "folders", { folders }, folders.length, (line) => typeof line.path === "string");
   return lines.map((line, index) => {
-    const { path, ownedByUser, reparsePoint, created, narrowed } = line;
-    if (path !== folders[index]!.path || !isBool(ownedByUser) || !isBool(reparsePoint) || !isBool(created) || !isBool(narrowed)) {
+    const { path, ownedByUser, reparsePoint, created, narrowed, exists, reason, error } = line;
+    if (path !== folders[index]!.path || !isBool(ownedByUser) || !isBool(reparsePoint) || !isBool(created) || !isBool(narrowed)
+      || !(exists === undefined || exists === false) || !optionalString(reason) || !optionalString(error)) {
       throw new WindowsOpError(`malformed result for ${folders[index]!.path}`, "folders");
     }
-    return { path, ownedByUser, reparsePoint, created, narrowed };
+    return {
+      path, ownedByUser, reparsePoint, created, narrowed,
+      ...(exists === false ? { exists } : {}), ...(reason === undefined ? {} : { reason }), ...(error === undefined ? {} : { error }),
+    };
   });
 }
 
@@ -183,7 +213,7 @@ export function watchProcess(options: WindowsOpsOptions, pid: number, expectedCr
           began(line.created);
           if (line.created !== expectedCreated) return finish("pid reused");
         } else if (line.event === "gone" && !seen) {
-          refused(new WindowsOpError("the starter could not be opened", "watch"));
+          refused(new WindowsOpError(`the starter could not be opened${isString(line.reason) ? `: ${line.reason}` : ""}`, "watch"));
           return finish("ended");
         } else if (line.event === "ended" && seen) return finish("ended");
         else throw new WindowsOpError("unexpected line", "watch");

@@ -1,3 +1,6 @@
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { checkFolders, creationTimes, defaultLaunch, setProcessDacl, watchProcess, type WindowsOpsOptions } from "./windowsOps.js";
@@ -36,6 +39,41 @@ describe("PO-19 Windows ops client", () => {
   it("a missing folder result is a failure, not a pass (PO-5)", async () => {
     reset();
     await expect(checkFolders(via("short"), [{ path: "a", create: false }, { path: "b", create: false }])).rejects.toThrow(/expected 2 line/);
+  });
+
+  it("keeps each folder's error, exists and reason, the DACL's open, reason and threadError, and the starter's reason", async () => {
+    // A script that answers with the native script's detail fields, written for this test.
+    const dir = mkdtempSync(join(tmpdir(), "sa-ops-")), script = join(dir, "details.mjs");
+    writeFileSync(script, `const answers = ${JSON.stringify({
+      folders: [
+        { path: "a", ownedByUser: true, reparsePoint: false, created: false, narrowed: false },
+        { path: "missing", ownedByUser: false, reparsePoint: false, created: false, narrowed: false, exists: false },
+        { path: "file", ownedByUser: false, reparsePoint: false, created: false, narrowed: false, error: "file is not a folder" },
+        { path: "under", ownedByUser: false, reparsePoint: true, created: false, narrowed: false, exists: false, reason: "a folder above it is a reparse point: up" },
+      ],
+      dacl: [{ process: false, threads: 2, open: 1, reason: "Access is denied", threadError: "the thread listing stopped early" }],
+      watch: [{ event: "gone", reason: "the starter can't be opened: Access is denied" }],
+    })};
+process.stdin.once("data", (text) => { for (const line of answers[JSON.parse(String(text)).op]) process.stdout.write(JSON.stringify(line) + "\\n"); process.exit(0); });
+`);
+    const options: WindowsOpsOptions = { script, launch: (file) => ({ file: process.execPath, args: [file] }) };
+    try {
+      expect(await checkFolders(options, ["a", "missing", "file", "under"].map((path) => ({ path, create: true })))).toEqual([
+        { path: "a", ownedByUser: true, reparsePoint: false, created: false, narrowed: false },
+        { path: "missing", ownedByUser: false, reparsePoint: false, created: false, narrowed: false, exists: false },
+        { path: "file", ownedByUser: false, reparsePoint: false, created: false, narrowed: false, error: "file is not a folder" },
+        { path: "under", ownedByUser: false, reparsePoint: true, created: false, narrowed: false, exists: false, reason: "a folder above it is a reparse point: up" },
+      ]);
+      expect(await setProcessDacl(options)).toEqual({ process: false, threads: 2, open: 1, reason: "Access is denied", threadError: "the thread listing stopped early" });
+      const watch = watchProcess(options, 77, "ct-77");
+      await expect(watch.started).rejects.toThrow(/could not be opened: the starter can't be opened: Access is denied/);
+      expect(await watch.ended).toBe("ended");
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it("a script-wide error line still fails the folders operation", async () => {
+    reset();
+    await expect(checkFolders(via("error"), [{ path: "a", create: false }])).rejects.toThrow(/access denied/);
   });
 
   it("process operation: creation time per pid, null when none (PO-1)", async () => {

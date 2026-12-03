@@ -322,7 +322,7 @@ process.stdout.write(run() + run()); setInterval(() => {}, 1000);`;
       symlinkSync(target, logs, "junction");
       const before = [v2, trees, target, join(target, "old.log")].map(sddl);
       const results = await checkFolders(ops, [{ path: v2, create: false }, { path: logs, create: true }, { path: trees, create: true }, { path: made, create: true }]);
-      expect(results).toEqual([result(v2), result(logs, { reparsePoint: true }), result(trees), result(made, { ownedByUser: false })]);
+      expect(results).toEqual([result(v2), result(logs, { reparsePoint: true }), result(trees), result(made, { ownedByUser: false, exists: false })]);
       expect(existsSync(made)).toBe(false);
       expect([v2, trees, target, join(target, "old.log")].map(sddl)).toEqual(before);
     });
