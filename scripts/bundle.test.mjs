@@ -167,6 +167,7 @@ describe("main's outputs", () => {
     const hook = readFileSync(join(dir, "plugin/hooks/register.js"), "utf8");
     expect(hook).not.toContain("node:module");
     expect(hook).toContain("export const register =");
+    expect(JSON.parse(readFileSync(join(dir, "plugin/.claude-plugin/plugin.json"), "utf8")).version).toBe(read("package.json").version);
     const cache = mkdtempSync(join(tmpdir(), "sa-cache-"));
     dirs.push(cache);
     cpSync(join(dir, "plugin"), join(cache, "shadow-army"), { recursive: true });

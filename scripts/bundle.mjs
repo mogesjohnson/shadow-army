@@ -191,6 +191,9 @@ async function buildPlugin(esbuild, cwd, pkg, log) {
   await staged(join(cwd, "plugin"), async (out) => {
     mkdirSync(join(out, "hooks"), { recursive: true });
     cpSync(join(modDir, ".claude-plugin"), join(out, ".claude-plugin"), { recursive: true });
+    // The plugin's version is the package's, so an upgraded package never leaves Claude's cache on the old runtime.
+    const manifest = join(out, ".claude-plugin", "plugin.json");
+    writeFileSync(manifest, `${JSON.stringify({ ...JSON.parse(readFileSync(manifest, "utf8")), version: pkg.version }, null, 2)}\n`);
     cpSync(join(modDir, "README.md"), join(out, "README.md"));
     const hooks = rewriteHooks(JSON.parse(readFileSync(join(modDir, "hooks", "hooks.json"), "utf8")));
     writeFileSync(join(out, "hooks", "hooks.json"), `${JSON.stringify(hooks, null, 2)}\n`);
