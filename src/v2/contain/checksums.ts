@@ -18,6 +18,13 @@ export const SHIPPED = [
 
 export type Shipped = (typeof SHIPPED)[number];
 
+/**
+ * The Windows guardian's launcher, compiled by `npm run build` (scripts/build-windows-launcher.mjs). It is
+ * not a SHIPPED file: it is built after tsc, so that script records its SHA-256 in LAUNCHER_SUM's literal
+ * (PO-13, PO-14 step 2), and verifyLauncher checks it against that.
+ */
+export const LAUNCHER = "dist/native/windows/shadow-supervisor.exe";
+
 /** The string literal the build script replaces; keep it the only one of its kind in this file. */
 export const MARKER = "sa-checksums:";
 
@@ -41,6 +48,16 @@ export function parseRecorded(literal: string): Readonly<Record<string, string>>
   return Object.freeze(sums);
 }
 
+const LAUNCHER_DIGEST = /^sa-launcher:([0-9a-f]{64})$/;
+
+/** The launcher's recorded SHA-256, or undefined when the literal holds none (`sa-launcher:none`). */
+export function parseLauncherSum(literal: string): string | undefined {
+  return LAUNCHER_DIGEST.exec(literal)?.[1];
+}
+
+/** Written at build by build-windows-launcher.mjs. In source, and where no launcher was built, there is none. */
+export const LAUNCHER_SUM = parseLauncherSum("sa-launcher:none");
+
 /** The sums written at build. In source, and in a checkout built without the script, there are none. */
 export const CHECKSUMS = parseRecorded("sa-checksums:{}");
 
@@ -63,7 +80,7 @@ export interface VerifyOptions {
  * Returns the first failure, or null when every file matches. A file swapped between this check and
  * its run is not caught here; the check guards against an update, not a racing local writer.
  */
-export async function verifyShipped(files: readonly Shipped[], options: VerifyOptions = {}): Promise<Failure | null> {
+export async function verifyShipped(files: readonly (Shipped | typeof LAUNCHER)[], options: VerifyOptions = {}): Promise<Failure | null> {
   const { root = PACKAGE_ROOT, sums = CHECKSUMS, read = readFile, signal } = options;
   for (const file of files) {
     // Nothing unrecorded ever runs; a build that skipped write-checksums says so.
@@ -81,4 +98,12 @@ export async function verifyShipped(files: readonly Shipped[], options: VerifyOp
     if (sha256(bytes) !== sums[file]) return { cause: "changed", file };
   }
   return null;
+}
+
+/**
+ * PO-14 step 2 for the Windows launcher: its bytes against the sum build-windows-launcher.mjs wrote into
+ * this module. A launcher built without that sum (an unbuilt checkout) has none, and is refused.
+ */
+export function verifyLauncher(options: VerifyOptions = {}): Promise<Failure | null> {
+  return verifyShipped([LAUNCHER], { ...options, sums: options.sums ?? (LAUNCHER_SUM ? { [LAUNCHER]: LAUNCHER_SUM } : {}) });
 }

@@ -18,6 +18,17 @@ const sha256 = (bytes) => createHash("sha256").update(bytes).digest("hex");
 /** The record's `from`: src/v2/contain/windows.ts refuses a launcher whose record names other source. */
 export const GUARDIAN_SOURCE = "native/windows/SaContain.cs";
 
+/** The compiled checksums module; the launcher's own sum goes in its `sa-launcher:` literal (PO-13, PO-14 step 2). */
+export const CHECKSUMS_TARGET = join("dist", "v2", "contain", "checksums.js");
+const SUM_LITERAL = /"sa-launcher:(?:none|[0-9a-f]{64})"/g;
+
+/** The compiled module with its one `sa-launcher:` literal set to `digest`. */
+export function embedLauncherSum(code, digest) {
+  const found = code.match(SUM_LITERAL) ?? [];
+  if (found.length !== 1) throw new Error(`expected one "sa-launcher:" literal, found ${found.length}`);
+  return code.replace(SUM_LITERAL, () => `"sa-launcher:${digest}"`);
+}
+
 /** The Framework 4 compiler in the Windows folder, 64-bit first; undefined when neither is there. */
 export function frameworkCompiler(windows = process.env.SystemRoot ?? "C:\\Windows", exists = existsSync) {
   return ["Framework64", "Framework"].map((dir) => join(windows, "Microsoft.NET", dir, "v4.0.30319", "csc.exe")).find((path) => exists(path));
@@ -49,6 +60,11 @@ export async function main({ platform = process.platform, cwd = root } = {}) {
     console.error("build-windows-launcher: the .NET Framework 4 csc.exe is not in the Windows folder, so the launcher was not built and no soldier can start from this checkout.");
     return 1;
   }
+  const checksums = join(cwd, CHECKSUMS_TARGET);
+  if (!existsSync(checksums)) {
+    console.error(`build-windows-launcher: ${CHECKSUMS_TARGET} is missing; run tsc first.`);
+    return 1;
+  }
   const out = join(cwd, "dist", "native", "windows");
   mkdirSync(out, { recursive: true });
   const work = mkdtempSync(join(out, "build-"));
@@ -61,6 +77,8 @@ export async function main({ platform = process.platform, cwd = root } = {}) {
     }
     const record = join(work, "shadow-supervisor.json");
     writeFileSync(record, `${JSON.stringify({ from: GUARDIAN_SOURCE, source: sha256(readFileSync(source)), sha256: sha256(readFileSync(binary)) })}\n`);
+    // The sum goes into the code first: a launcher without its sum is refused, so a half-finished build fails closed.
+    writeFileSync(checksums, embedLauncherSum(readFileSync(checksums, "utf8"), sha256(readFileSync(binary))));
     replaceLauncher(binary, join(out, "shadow-supervisor.exe"));
     renameSync(record, join(out, "shadow-supervisor.json"));
   } finally {

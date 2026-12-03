@@ -2,7 +2,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { CHECKSUMS, MARKER, SHIPPED, parseRecorded, sha256, verifyShipped } from "./checksums.js";
+import { CHECKSUMS, LAUNCHER, LAUNCHER_SUM, MARKER, SHIPPED, parseLauncherSum, parseRecorded, sha256, verifyLauncher, verifyShipped } from "./checksums.js";
 
 const dirs: string[] = [];
 afterEach(() => {
@@ -119,5 +119,39 @@ describe("verifyShipped (PO-14 step 2)", () => {
       "native/windows/SaContain.dll",
       "native/windows/sa-contain.ps1",
     ]);
+  });
+});
+
+describe("the Windows launcher's sum (PO-13, PO-14 step 2)", () => {
+  const digest = "a".repeat(64);
+
+  it("reads a recorded 64-hex sum, and nothing else", () => {
+    expect(parseLauncherSum(`sa-launcher:${digest}`)).toBe(digest);
+    for (const bad of ["sa-launcher:none", "sa-launcher:", `sa-launcher:${digest}0`, `sa-launcher:${"A".repeat(64)}`, `x sa-launcher:${digest}`, digest]) expect(parseLauncherSum(bad)).toBeUndefined();
+  });
+
+  it("is recorded in no source: an unbuilt checkout has no sum, so the launcher is refused", () => {
+    expect(LAUNCHER_SUM).toBeUndefined();
+    expect(LAUNCHER).toBe("dist/native/windows/shadow-supervisor.exe");
+  });
+
+  it("is checked on its own sum: a planted launcher or a missing sum is refused, even with a record rewritten to match", async () => {
+    const root = pkg({ [LAUNCHER]: "MZ launcher" });
+    const sums = { [LAUNCHER]: sum("MZ launcher") };
+    expect(await verifyLauncher({ root, sums })).toBeNull();
+    expect(await verifyLauncher({ root, sums: { [LAUNCHER]: sum("MZ planted") } })).toEqual({ cause: "changed", file: LAUNCHER });
+    expect(await verifyLauncher({ root })).toMatchObject({ cause: "cannot-run", detail: expect.stringContaining("no recorded checksum") });
+    expect(await verifyLauncher({ root: pkg({}), sums })).toMatchObject({ cause: "cannot-run", detail: expect.stringContaining("is missing") });
+  });
+
+  it("is set by the build script in the one literal, and a second or missing literal throws", async () => {
+    const script = "../../../scripts/build-windows-launcher.mjs";
+    const { embedLauncherSum } = await import(/* @vite-ignore */ script) as { embedLauncherSum(code: string, digest: string): string };
+    const code = 'a = parseLauncherSum("sa-launcher:none"); m = "sa-launcher:";';
+    const set = embedLauncherSum(code, digest);
+    expect(set).toBe(`a = parseLauncherSum("sa-launcher:${digest}"); m = "sa-launcher:";`);
+    expect(embedLauncherSum(set, "b".repeat(64))).toContain(`"sa-launcher:${"b".repeat(64)}"`);
+    expect(() => embedLauncherSum("no literal", digest)).toThrow(/found 0/);
+    expect(() => embedLauncherSum('"sa-launcher:none" "sa-launcher:none"', digest)).toThrow(/found 2/);
   });
 });
