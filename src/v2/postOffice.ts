@@ -260,8 +260,12 @@ export class PostOffice {
   private readonly secrets: string[];
   /** Applies and guard captures take turns, so no guard reads the owner's folder halfway through an apply. */
   private applying = Promise.resolve();
-  /** WSP-10's hold on harness git, set at create. */
+  /** WSP-10's hold on harness git, set at prepare and started by the recovery. */
   private hold?: HarnessHold;
+  /** PO-1's recovery: the one running, whether it is done, and whether the hold has started. */
+  private recovery?: Promise<void>;
+  private recovered = false;
+  private holdStarted = false;
   /** One harness git for the folder, so a guard timed out twice stays held (WSP-10). */
   private readonly officeGit: { run: RunGit };
   /** WSP-10: harness git for any repository, each command between a hold check before and one after (once the hold is set). */
@@ -428,7 +432,15 @@ export class PostOffice {
     this.toolInputs.delete(session.id);
   }
 
+  /** The office with PO-1's recovery tried, for callers that hold the folder themselves. A held recovery resumes at the next open. */
   static async create(options: OfficeOptions): Promise<PostOffice> {
+    const office = await PostOffice.prepare(options);
+    await office.recover().catch(() => {});
+    return office;
+  }
+
+  /** The office before PO-1's recovery: it changes nothing an earlier post office left, so a caller that loses the folder lock touched none of it. */
+  static async prepare(options: OfficeOptions): Promise<PostOffice> {
     if (!/^[a-f0-9]{64}$/i.test(options.credential)) throw new Error("post office requires a credential of 32 random bytes");
     const found = findRepo(options.cwd);
     // WSP-10: an empty hooks folder Shadow Army keeps; PATH may not name the folder or the snapshots.
@@ -456,9 +468,28 @@ export class PostOffice {
     // WSP-10: every office-side git call checks the repository's git state against the trusted one, before and after.
     // Its state sits beside the logs, not in them: a log folder that breaks must not take the hold's record with it.
     office.hold = new HarnessHold({ repo, gitFor, statePath: join(root, ".shadow", "v2", "git-hold.json"), log: (event) => office.record({ type: "git_hold", data: event }) });
-    const held = await office.hold.start();
-    if (held.held) office.record({ type: "git_hold", data: { held: true, line: held.line } });
     return office;
+  }
+
+  /**
+   * PO-1: the lock holder's one recovery of what earlier post offices left; channel opens wait for it. A recovery that
+   * fails stays pending, and the next call (the next open) tries it again.
+   */
+  recover(): Promise<void> {
+    if (this.recovered) return Promise.resolve();
+    return this.recovery ??= (async () => {
+      try {
+        if (!this.holdStarted) {
+          const held = await this.hold!.start();
+          this.holdStarted = true;
+          if (held.held) this.record({ type: "git_hold", data: { held: true, line: held.line } });
+        }
+        this.recovered = true;
+      } catch (error) {
+        this.record({ type: "startup", data: { finished: false, pending: true, reason: String(error) } });
+        throw error;
+      } finally { this.recovery = undefined; }
+    })();
   }
 
   /** The worktree a held `worktree add` made: its registration and its folder, each only inside its own root. Its branch stays, recorded. */
@@ -580,6 +611,8 @@ export class PostOffice {
   }
 
   private async makeSession(key: string, claims?: string[]): Promise<Session> {
+    // PO-1: no channel opens before the recovery of earlier post offices is done.
+    await this.recover();
     const spec = this.roster.soldiers.get(key);
     if (!spec) throw new Error(`unknown soldier ${key}`);
     if (spec.cli !== "claude") throw new Error(`${key}: ${spec.cli} live channels are not implemented in M1`);
@@ -1043,6 +1076,7 @@ export class PostOffice {
   close(): Promise<void> {
     return this.closePromise ??= (async () => {
       this.closed = true;
+      await this.recovery?.catch(() => {});
       await Promise.allSettled(this.opening.values());
       const ended = await Promise.allSettled([...this.sessions.keys()].map((key) => this.closeSession(key)));
       await this.logPending;

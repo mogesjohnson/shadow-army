@@ -1127,6 +1127,19 @@ describe("shadow names and the size refusal through the office (ARM-3, SI-3; Cod
 });
 
 describe("M1b-26 harness git and outside snapshots", () => {
+  it("prepares an office without starting the hold, and runs its one recovery before the first channel opens (PO-1)", async () => {
+    const repo = makeRepo(); repos.push(repo);
+    const state = join(repo.dir, ".shadow", "v2", "git-hold.json");
+    let starts = 0;
+    const office = await PostOffice.prepare({ cwd: repo.dir, credential, roster, channelFactory: (options) => { starts++; return factory(options); } }); offices.push(office);
+    expect(existsSync(state)).toBe(false);
+    const first = office.recover();
+    expect(office.recover()).toBe(first);
+    await office.open("scout");
+    expect(existsSync(state)).toBe(true);
+    expect(starts).toBe(1);
+  }, 30_000);
+
   it("opens a read-only session in a snapshot outside the folder, under the army's mark, and removes it at close", async () => {
     const { repo, office, events } = await setup();
     const opened = await office.open("scout");
