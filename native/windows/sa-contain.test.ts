@@ -7,7 +7,7 @@ import { copyFileSync, existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, 
 import net from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { checkFolders, creationTimes, watchProcess } from "../../src/v2/contain/windowsOps.js";
 // @ts-expect-error: a plain .mjs script with no declarations
 import { cscFrom, compileArgs, main, OUT_DIR, peProblem } from "../../scripts/build-native-windows.mjs";
@@ -34,9 +34,19 @@ describe("build-native-windows (pure)", () => {
   });
 });
 
-const run = (args: string[], options: { command?: string } = {}) => spawnSync(powershell, options.command
+// Windows PowerShell 5.1 can't load its own modules from PowerShell 7's module path, which a pwsh terminal passes down.
+const psEnv = Object.fromEntries(Object.entries(process.env).filter(([name]) => name.toLowerCase() !== "psmodulepath"));
+const run = (args: string[], options: { command?: string; input?: string } = {}) => spawnSync(powershell, options.command
   ? ["-NoProfile", "-NonInteractive", "-Command", options.command]
-  : ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", script, ...args], { encoding: "utf8", input: "" });
+  : ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", script, ...args], { encoding: "utf8", input: options.input ?? "", env: psEnv });
+/** A probe's output; a probe that fails throws with its standard error, never reads as an empty answer. */
+const probe = (command: string) => {
+  const result = run([], { command });
+  if (result.status !== 0) throw new Error(`probe failed (${result.status}): ${result.stderr}`);
+  return result.stdout.trim();
+};
+/** The script's folders operation, run directly, its lines parsed. */
+const folderLines = (folders: unknown) => run([], { input: `${JSON.stringify({ op: "folders", folders })}\n` }).stdout.trim().split("\n").map((line) => JSON.parse(line));
 const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } };
 /** "read" when this user's process can read the pid's main module (PROCESS_VM_READ), "denied" when its DACL refuses: Windows PowerShell's MainModule is then null. */
 const moduleOf = (pid: number) => run([], { command: `try { if ([Diagnostics.Process]::GetProcessById(${pid}).MainModule) { 'read' } else { 'denied' } } catch { 'denied' }` }).stdout.trim();
@@ -62,7 +72,7 @@ async function guard(env: Record<string, string> = {}, start: Record<string, unk
   });
   await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
   const port = (server.address() as net.AddressInfo).port;
-  const child = spawn(powershell, ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", script, "guard"], { stdio: "pipe", windowsHide: true });
+  const child = spawn(powershell, ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", script, "guard"], { stdio: "pipe", windowsHide: true, env: psEnv });
   let out = "";
   child.stdout.on("data", (chunk) => { out += chunk.toString(); });
   const code = new Promise<number | null>((done) => child.on("close", (c) => { server.close(); done(c); }));
@@ -260,7 +270,7 @@ describe.skipIf(!live)("sa-contain.ps1 operations, through 17c's client (Windows
     // A stand-in post office: it runs the op twice, prints both lines, and idles.
     const runner = `const run = () => require("child_process").spawnSync(process.argv[1], ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", process.argv[2]], { input: '{"op":"dacl"}\\n', encoding: "utf8" }).stdout;
 process.stdout.write(run() + run()); setInterval(() => {}, 1000);`;
-    const office = spawn(process.execPath, ["-e", runner, powershell, script], { stdio: ["ignore", "pipe", "ignore"], windowsHide: true });
+    const office = spawn(process.execPath, ["-e", runner, powershell, script], { stdio: ["ignore", "pipe", "ignore"], windowsHide: true, env: psEnv });
     try {
       expect(moduleOf(process.pid)).toBe("read"); // The probe reads an unshielded process.
       let out = "";
@@ -273,34 +283,79 @@ process.stdout.write(run() + run()); setInterval(() => {}, 1000);`;
       expect(second).toEqual({ process: false, threads: 0, open: expect.any(Number), reason: expect.any(String) });
       expect(moduleOf(office.pid!)).toBe("denied");
       expect((await creationTimes(ops, [office.pid!])).get(office.pid!)).toMatch(/^[1-9]\d+$/);
+      // The manual stop sa-contain.ps1 documents: a handle with PROCESS_TERMINATE alone, which the shield grants.
+      expect(run([], { command: `taskkill /F /PID ${office.pid}; exit $LASTEXITCODE` }).status).not.toBe(0);
       const end = exited(office);
-      office.kill();
+      probe(`[Diagnostics.Process]::GetProcessById(${office.pid}).Kill()`);
       await end;
       expect((await creationTimes(ops, [office.pid!])).get(office.pid!)).toBeNull(); // process.kill(pid, 0) is refused, not a test.
     } finally { office.kill(); }
   });
 
-  it("folders: creates, narrows, reports a junction, and changes nothing after it (PO-5)", async () => {
-    const base = mkdtempSync(join(tmpdir(), "sa-folders-"));
-    const sddl = (path: string) => run([], { command: `(Get-Acl -LiteralPath '${path}').Sddl` }).stdout.trim();
-    // Protected, and exactly the user, SYSTEM and Administrators with full control, in Windows' own order.
-    const narrow = /D:PA?I?(?=.*\(A;OICI;FA;;;SY\))(?=.*\(A;OICI;FA;;;BA\))(?=.*\(A;OICI;FA;;;S-1-5-21-[\d-]+\))(\(A;OICI;FA;;;[^)]+\)){3}$/;
-    try {
-      const [made, wide, link, after] = ["made", "wide", "link", "after"].map((name) => join(base, name)) as [string, string, string, string];
+  describe("folders (PO-5)", () => {
+    let base = "";
+    let user = "";
+    const sddl = (path: string) => probe(`(Get-Acl -LiteralPath '${path}').Sddl`);
+    // Owned by this user, protected, and exactly the user, SYSTEM and Administrators with full control, in Windows' own order.
+    const narrow = () => new RegExp(`^O:${user}G:[^D]+D:PA?I?(?=.*\\(A;OICI;FA;;;SY\\))(?=.*\\(A;OICI;FA;;;BA\\))(?=.*\\(A;OICI;FA;;;${user}\\))(\\(A;OICI;FA;;;[^)]+\\)){3}$`);
+    const result = (path: string, rest: object = {}) => ({ path, ownedByUser: true, reparsePoint: false, created: false, narrowed: false, ...rest });
+    beforeAll(() => { user = probe("[Security.Principal.WindowsIdentity]::GetCurrent().User.Value"); });
+    beforeEach(() => { base = mkdtempSync(join(tmpdir(), "sa-folders-")); });
+    afterEach(() => { rmSync(base, { recursive: true, force: true }); });
+
+    it("creates and narrows when every folder passes, then has nothing left to do", async () => {
+      const [made, wide, after] = ["made", "wide", "after"].map((name) => join(base, name)) as [string, string, string];
       mkdirSync(wide); // It inherits the temp folder's entries.
-      symlinkSync(wide, link, "junction");
-      const results = await checkFolders(ops, [{ path: made, create: true }, { path: wide, create: false }, { path: link, create: false }, { path: after, create: true }]);
-      const result = (path: string, rest: object) => ({ path, ownedByUser: true, reparsePoint: false, created: false, narrowed: false, ...rest });
-      expect(results).toEqual([
-        result(made, { created: true }), result(wide, { narrowed: true }), result(link, { reparsePoint: true }), result(after, { ownedByUser: false }),
-      ]);
-      expect(existsSync(after)).toBe(false);
-      expect(sddl(made)).toMatch(narrow);
-      expect(sddl(wide)).toMatch(narrow);
-      // Nothing left to narrow; a missing folder not asked for says so.
+      expect(await checkFolders(ops, [{ path: made, create: true }, { path: wide, create: false }])).toEqual([result(made, { created: true }), result(wide, { narrowed: true })]);
+      expect(sddl(made)).toMatch(narrow());
+      expect(sddl(wide)).toMatch(narrow());
       const again = await checkFolders(ops, [{ path: made, create: true }, { path: wide, create: false }]);
       expect(again.map((r) => [r.created, r.narrowed])).toEqual([[false, false], [false, false]]);
-      const raw = spawnSync(powershell, ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", script], { encoding: "utf8", input: `${JSON.stringify({ op: "folders", folders: [{ path: after, create: false }] })}\n` });
-      expect(JSON.parse(raw.stdout)).toEqual({ ...result(after, { ownedByUser: false }), exists: false });    } finally { rmSync(base, { recursive: true, force: true }); }
+      expect(folderLines([{ path: after, create: false }])).toEqual([{ ...result(after, { ownedByUser: false }), exists: false }]);
+    });
+
+    it("a junction anywhere in the batch means nothing is created or narrowed, before or after it", async () => {
+      const v2 = join(base, "v2"), logs = join(v2, "logs"), trees = join(v2, "trees"), made = join(v2, "made"), target = join(base, "target");
+      mkdirSync(trees, { recursive: true });
+      mkdirSync(target);
+      writeFileSync(join(target, "old.log"), "kept\n");
+      symlinkSync(target, logs, "junction");
+      const before = [v2, trees, target, join(target, "old.log")].map(sddl);
+      const results = await checkFolders(ops, [{ path: v2, create: false }, { path: logs, create: true }, { path: trees, create: true }, { path: made, create: true }]);
+      expect(results).toEqual([result(v2), result(logs, { reparsePoint: true }), result(trees), result(made, { ownedByUser: false })]);
+      expect(existsSync(made)).toBe(false);
+      expect([v2, trees, target, join(target, "old.log")].map(sddl)).toEqual(before);
+    });
+
+    it("narrowing a folder leaves what is already inside it as it was (no propagation)", async () => {
+      const v2 = join(base, "v2"), logs = join(v2, "logs"), old = join(v2, "old.log"), inner = join(logs, "inner");
+      mkdirSync(inner, { recursive: true });
+      writeFileSync(old, "kept\n");
+      const before = [old, inner].map(sddl);
+      expect(await checkFolders(ops, [{ path: v2, create: false }, { path: logs, create: false }])).toEqual([result(v2, { narrowed: true }), result(logs, { narrowed: true })]);
+      expect([old, inner].map(sddl)).toEqual(before);
+    });
+
+    it("a folder reached through a junction above it is a reparse point, and device paths are refused", async () => {
+      const real = join(base, "real"), up = join(base, "up");
+      mkdirSync(join(real, "inner"), { recursive: true });
+      symlinkSync(real, up, "junction");
+      const before = sddl(join(real, "inner"));
+      const [line] = folderLines([{ path: join(up, "inner"), create: false }]);
+      expect(line).toMatchObject({ path: join(up, "inner"), reparsePoint: true, narrowed: false, reason: expect.stringContaining(join(real, "inner")) });
+      expect(sddl(join(real, "inner"))).toBe(before);
+      for (const path of [`\\\\?\\${base}`, `\\\\.\\${base}`, "C:relative", "\\rooted"]) {
+        expect(folderLines([{ path, create: true }])).toEqual([{ error: expect.stringContaining("not a folder request") }]);
+      }
+    });
+
+    it("a folder that can't be read is its own line, after the lines before it", () => {
+      const v2 = join(base, "v2"), file = join(base, "file");
+      mkdirSync(v2);
+      writeFileSync(file, "");
+      const lines = folderLines([{ path: v2, create: false }, { path: file, create: false }, { path: join(base, "later"), create: true }]);
+      expect(lines).toEqual([result(v2), { ...result(file, { ownedByUser: false }), error: expect.stringContaining("is not a folder") }, { ...result(join(base, "later"), { ownedByUser: false }), exists: false }]);
+      expect(existsSync(join(base, "later"))).toBe(false);
+    });
   });
 });
