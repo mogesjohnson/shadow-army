@@ -37,8 +37,6 @@ export interface ManagedProcess {
   kill?(): Promise<void>;
   /** CH-1: the PATH entries left out of the lookup and the child's PATH. */
   readonly droppedPath: string[];
-  /** After a confirmed close, what the driver's own cleanup left behind; a diagnostic, never a teardown failure. The Windows driver leaves nothing (PO-19: no temp folder); other drivers may set it. */
-  readonly cleanupDiagnostic?: string;
 }
 
 /**
