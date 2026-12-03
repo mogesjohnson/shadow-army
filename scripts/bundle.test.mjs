@@ -1,0 +1,130 @@
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { afterEach, describe, expect, it } from "vitest";
+import {
+  RELAY_IN_PACKAGE, RELAY_IN_REPO, REQUIRED_FILES, jsFiles, main, marketplaceProblems, packageProblems, rewriteHooks, rewriteRelay,
+} from "./bundle.mjs";
+
+const repo = join(dirname(fileURLToPath(import.meta.url)), "..");
+const read = (name) => JSON.parse(readFileSync(join(repo, name), "utf8"));
+const dirs = [];
+afterEach(() => {
+  for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+});
+
+/** A small package: dist with two files, one npm dependency with an internal import, and the mod. */
+function fixture(extra = {}) {
+  const dir = mkdtempSync(join(tmpdir(), "sa-bundle-"));
+  dirs.push(dir);
+  const files = {
+    "package.json": JSON.stringify({ ...read("package.json"), ...extra }),
+    ".claude-plugin/marketplace.json": readFileSync(join(repo, ".claude-plugin/marketplace.json"), "utf8"),
+    "dist/cli.js": '#!/usr/bin/env node\nimport { greet } from "tiny";\nimport { helper } from "./v2/helper.js";\nconsole.log(greet(helper()));\n',
+    "dist/v2/helper.js": 'import { greet } from "tiny";\nexport const helper = () => greet("x");\n',
+    "dist/native/windows/probe.js": "throw new Error('data, not code');\n",
+    "node_modules/tiny/package.json": '{"name":"tiny","type":"module","exports":"./index.js"}',
+    "node_modules/tiny/index.js": 'import { word } from "./word.js";\nexport const greet = (n) => word + n;\n',
+    "node_modules/tiny/word.js": 'export const word = "hi ";\n',
+    "plugins/shadow-army/.claude-plugin/plugin.json": '{"name":"shadow-army"}',
+    "plugins/shadow-army/README.md": "mod\n",
+    "plugins/shadow-army/hooks/hooks.json": '{"modules":["./register.ts"]}',
+    "plugins/shadow-army/hooks/register.ts": `import { greet } from "tiny";\nexport const entry = \`\${greet("a")}${RELAY_IN_REPO}\`;\n`,
+  };
+  for (const [name, text] of Object.entries(files)) {
+    mkdirSync(dirname(join(dir, name)), { recursive: true });
+    writeFileSync(join(dir, name), text);
+  }
+  return dir;
+}
+
+describe("the repository's own manifests (HOST-1, PO-13)", () => {
+  it("package.json declares no dependencies, no install script, and lists what ships", () => {
+    expect(packageProblems(read("package.json"))).toEqual([]);
+  });
+  it("marketplace.json is a directory marketplace for ./plugin", () => {
+    expect(marketplaceProblems(read(".claude-plugin/marketplace.json"))).toEqual([]);
+  });
+  it("lists no macOS binary while the hold stands", () => {
+    expect(REQUIRED_FILES.some((f) => f.includes("darwin"))).toBe(false);
+  });
+});
+
+describe("packageProblems", () => {
+  const good = { files: REQUIRED_FILES, scripts: {} };
+  it("accepts a clean manifest", () => expect(packageProblems(good)).toEqual([]));
+  it.each(["dependencies", "optionalDependencies", "peerDependencies"])("refuses %s", (field) => {
+    expect(packageProblems({ ...good, [field]: { zod: "^4" } })).toEqual([expect.stringContaining(field)]);
+  });
+  it.each(["preinstall", "install", "postinstall"])("refuses a %s script", (name) => {
+    expect(packageProblems({ ...good, scripts: { [name]: "node x" } })).toEqual([expect.stringContaining(name)]);
+  });
+  it("refuses gypfile, os and cpu", () => {
+    expect(packageProblems({ ...good, gypfile: true, os: ["win32"] })).toHaveLength(2);
+  });
+  it("names each required file the list lacks", () => {
+    expect(packageProblems({ ...good, files: ["dist"] })).toHaveLength(REQUIRED_FILES.length - 1);
+  });
+});
+
+describe("marketplaceProblems", () => {
+  const good = read(".claude-plugin/marketplace.json");
+  it("refuses a plugin from another place, a second plugin, and a dependency", () => {
+    expect(marketplaceProblems({ ...good, plugins: [{ name: "shadow-army", source: { source: "github", repo: "x/y" } }] })).toHaveLength(1);
+    expect(marketplaceProblems({ ...good, plugins: [good.plugins[0], good.plugins[0]] })).toHaveLength(1);
+    expect(marketplaceProblems({ ...good, dependencies: ["other"] })).toHaveLength(1);
+    expect(marketplaceProblems({})).toHaveLength(3);
+  });
+});
+
+describe("rewrites", () => {
+  it("moves the relay path once, and fails when it is not found exactly once", () => {
+    expect(rewriteRelay(`a${RELAY_IN_REPO}b`)).toBe(`a${RELAY_IN_PACKAGE}b`);
+    expect(() => rewriteRelay("none")).toThrow(/found 0/);
+    expect(() => rewriteRelay(RELAY_IN_REPO + RELAY_IN_REPO)).toThrow(/found 2/);
+  });
+  it("points hook modules at the bundled js", () => {
+    expect(rewriteHooks({ modules: ["./register.ts"], other: 1 })).toEqual({ modules: ["./register.js"], other: 1 });
+  });
+  it("lists js files sorted", () => {
+    const tree = { "": [{ name: "b.js" }, { name: "v", isDir: true }, { name: "a.txt" }], v: [{ name: "c.js" }] };
+    expect(jsFiles("", (d) => tree[d.replace(/^[\\/]/, "")] ?? tree[""])).toEqual(["b.js", "v/c.js"]);
+  });
+});
+
+describe("main", () => {
+  it("bundles the dependency into dist, keeps relative imports, builds ./plugin, and is safe to rerun", async () => {
+    const dir = fixture({ dependencies: undefined });
+    const pkg = JSON.parse(readFileSync(join(dir, "package.json"), "utf8"));
+    delete pkg.dependencies;
+    writeFileSync(join(dir, "package.json"), JSON.stringify(pkg));
+    const lines = [];
+    await main({ cwd: dir, log: (l) => lines.push(l) });
+    const cli = readFileSync(join(dir, "dist/cli.js"), "utf8");
+    expect(cli.startsWith("#!/usr/bin/env node")).toBe(true);
+    expect(cli).not.toMatch(/from "tiny"/);
+    expect(cli).toContain('"./v2/helper.js"');
+    expect(readFileSync(join(dir, "dist/native/windows/probe.js"), "utf8")).toContain("data, not code");
+    expect(readFileSync(join(dir, "plugin/hooks/register.js"), "utf8")).toContain(RELAY_IN_PACKAGE);
+    expect(JSON.parse(readFileSync(join(dir, "plugin/hooks/hooks.json"), "utf8")).modules).toEqual(["./register.js"]);
+    expect(readFileSync(join(dir, "plugin/.claude-plugin/plugin.json"), "utf8")).toContain("shadow-army");
+    const first = readFileSync(join(dir, "dist/v2/helper.js"), "utf8");
+    await main({ cwd: dir, log: (l) => lines.push(l) });
+    expect(readFileSync(join(dir, "dist/v2/helper.js"), "utf8")).toBe(first);
+    expect(lines).toContain("bundled 0 files of dist/");
+  });
+  it("refuses a package that still declares dependencies, before it writes anything", async () => {
+    const dir = fixture({ dependencies: { tiny: "1" } });
+    await expect(main({ cwd: dir, log: () => {} })).rejects.toThrow(/declares dependencies/);
+    expect(readFileSync(join(dir, "dist/cli.js"), "utf8")).toContain('from "tiny"');
+  });
+  it("fails when dist/ is missing", async () => {
+    const dir = fixture();
+    rmSync(join(dir, "dist"), { recursive: true });
+    const pkg = JSON.parse(readFileSync(join(dir, "package.json"), "utf8"));
+    delete pkg.dependencies;
+    writeFileSync(join(dir, "package.json"), JSON.stringify(pkg));
+    await expect(main({ cwd: dir, log: () => {} })).rejects.toThrow(/dist\/ is missing/);
+  });
+});
