@@ -130,7 +130,9 @@ export function stripRow(view: ArmyView, right: Row = []): Row {
     const row = stripAt([], "tag", ascii, marker);
     if (rowWidth(row) <= room) return done(row);
   }
-  return done(stripAt([], "tag", ascii, last[last.length - 1], false));
+  // Last resort: the leading space goes before the link would clip (`+1 +10 /decisions` beside a 26-cell segment at 44).
+  const bare = stripAt([], "tag", ascii, last[last.length - 1], false);
+  return done(rowWidth(bare) - 1 <= room ? bare.slice(1) : bare);
 }
 
 /** Cells for each field when they share `total`: one cell at a time to the fields still short, so none starves. */
