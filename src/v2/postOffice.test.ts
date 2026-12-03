@@ -1336,6 +1336,39 @@ describe("M1b-26 PO-1 recovery of earlier offices' trees, turns and snapshots (f
     expect(events.some((event) => event.type === "late_guard" && /checked after its post office stopped/.test((event.data as { line: string }).line))).toBe(true);
     await second.close();
   }, 60_000);
+
+  it("keeps each turn's baseline on disk while it runs, records the finished turn by its ID, and sends nothing when the baseline can't be written (PO-1)", async () => {
+    const repo = makeRepo(); repos.push(repo);
+    const seen: boolean[] = [];
+    const made = await PostOffice.create({ cwd: repo.dir, credential, roster, processOps: fakeOps(new Map()), channelFactory: (options) => ({ ...idle(options),
+      async send(text) { seen.push(readdirSync(v2(repo.dir, "turns")).length === 1); return { status: "completed", text, refusal: false }; } }) }); offices.push(made);
+    await made.send("scout", "first");
+    expect(seen).toEqual([true]);
+    expect(readdirSync(v2(repo.dir, "turns"))).toEqual([]);
+    const [first] = await completions(repo.dir);
+    expect(first!.turn).toMatch(/^[0-9a-f-]{36}$/);
+    rmSync(v2(repo.dir, "turns"), { recursive: true });
+    await writeFile(v2(repo.dir, "turns"), "a file where the folder goes");
+    const blocked = await made.send("scout", "second");
+    expect(seen).toEqual([true]);
+    expect(blocked.status).not.toBe("completed");
+    expect(blocked.error?.message).toMatch(/baseline could not be written/);
+  });
+
+  it("keeps the turn's baseline pending, with no completion, when the guard comparison can't run (C6, PO-1)", async () => {
+    const repo = makeRepo(); repos.push(repo);
+    const made = await PostOffice.create({ cwd: repo.dir, credential, roster, processOps: fakeOps(new Map()), channelFactory: (options) => ({ ...idle(options),
+      async send(text) {
+        // The checkout's index is unreadable afterwards, so the end-of-turn state can't be read.
+        await writeFile(join(repo.dir, ".git", "index"), "not an index");
+        return { status: "completed", text, refusal: false };
+      } }) }); offices.push(made);
+    const result = await made.send("scout", "break");
+    expect(result.status).toBe("failed");
+    expect(result.error?.message).toMatch(/checkout guard could not complete/);
+    expect(readdirSync(v2(repo.dir, "turns"))).toHaveLength(1);
+    expect(existsSync(v2(repo.dir, "completed-turns.jsonl"))).toBe(false);
+  });
 });
 
 describe("M1b-26 review 11: write sessions on harness git, and reconnect cleanup", () => {

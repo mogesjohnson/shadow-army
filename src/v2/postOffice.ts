@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmdirSync, rmSync, statSync } from "node:fs";
-import { mkdir, open, readdir, readFile, stat, unlink } from "node:fs/promises";
+import { mkdir, open, readdir, readFile, rename, stat, unlink } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import type { Roster, SoldierSpec } from "../core/roster.js";
@@ -85,6 +85,14 @@ const stateToJson = (state: RepoState) => ({ ...state, dirty: [...state.dirty], 
 const stateFromJson = (value: ReturnType<typeof stateToJson>): RepoState => ({ head: value.head, branch: value.branch, dirty: new Map(value.dirty), index: new Map(value.index), refs: new Map(value.refs) });
 /** PO-1: one line per finished turn, by turn ID, flushed before its baseline goes; a later start never reports it twice. */
 const completedFile = (root: string) => join(root, ".shadow", "v2", "completed-turns.jsonl");
+/** Writes a whole file or none of it: a flushed temporary file renamed over the target. */
+async function writeAtomic(file: string, text: string): Promise<void> {
+  await mkdir(dirname(file), { recursive: true });
+  const temp = `${file}.${randomUUID()}.tmp`;
+  const handle = await open(temp, "w", 0o600);
+  try { await handle.writeFile(text); await handle.sync(); } finally { await handle.close(); }
+  await rename(temp, file).catch(async (error: unknown) => { await unlink(temp).catch(() => {}); throw error; });
+}
 /** The turn IDs whose completion is on disk; a line that doesn't parse is skipped (PO-5). */
 async function completedTurns(root: string): Promise<Set<string>> {
   const text = await readFile(completedFile(root), "utf8").catch((error: NodeJS.ErrnoException) => { if (error.code === "ENOENT") return ""; throw error; });
@@ -297,6 +305,8 @@ export class PostOffice {
   private readonly ops: SweepOps | undefined;
   /** C1: earlier trees verified and swept with nothing left; until then the recovery fails and no new soldier starts. */
   private swept = false;
+  /** How many turns have their guard open (PO-8): the hold keeps its trusted state while any is (WSP-10). */
+  private openTurns = 0;
   /** What the recovery reads once: the last log's end, and earlier offices' tree records as read before the sweep. */
   private lastLogEnd?: string;
   private earlierTrees?: VerifiedTree[];
@@ -1008,6 +1018,22 @@ export class PostOffice {
       session.guardBase = undefined;
       throw new Error(`message not sent: the session log could not record the turn's start (${String(redact(opened.error?.message ?? "unknown error", this.secrets))})`);
     }
+    // PO-1: the baseline, under the turn's own ID, is on disk whole before anything is sent. It is written after the
+    // opening, so a turn refused before that (a lost lease, a failed opening) leaves no baseline behind.
+    const turnFile = join(turnsDir(this.root), `${session.id}.json`), turnId = randomUUID();
+    let baselineWritten = false;
+    if (session.guardBase) {
+      try {
+        await writeAtomic(turnFile, JSON.stringify({ turn: turnId, soldier: session.spec.key, time: new Date().toISOString(), base: stateToJson(session.guardBase) }));
+        baselineWritten = true;
+      } catch (error) {
+        startFailure ??= `the turn's baseline could not be written: ${String(error)}`;
+        session.stopRequested = true;
+        this.record({ soldier: session.spec.key, type: "turn_baseline", data: { written: false, reason: String(error) } }, session);
+      }
+    }
+    // WSP-10: an office that stops with a turn open leaves the next one the state trusted before it, not the state it finds.
+    await this.hold?.setTurnOpen(++this.openTurns > 0).catch((error: unknown) => { startFailure ??= `the hold could not mark the turn open: ${String(error)}`; session.stopRequested = true; });
     let result: TurnResult;
     try {
       this.check();
@@ -1028,14 +1054,29 @@ export class PostOffice {
     const changes: string[] = startFailure ? [`checkout guard could not start: ${startFailure}`] : [];
     const start = session.turnStart;
     session.turnStart = undefined;
+    // C6: true only once the baseline was compared with the state now; a failed or held comparison keeps the turn pending.
+    let compared = false;
     try {
       // The baseline is read and cleared under the lock, so an apply queued ahead of this guard still carries into it (W12-3).
       if (session.guardBase) changes.push(...await this.exclusive(async () => {
         const base = session.guardBase;
         session.guardBase = undefined;
-        return base ? diffState(base, await this.guardState()) : [];
+        if (!base) return [];
+        const found = diffState(base, await this.guardState());
+        compared = true;
+        return found;
       }));
     } catch (error) { changes.push(`checkout guard could not complete: ${String(error)}`); }
+    // PO-1: the baseline goes only once the turn's guard outcome is on disk under its ID. If it can't be, or the comparison
+    // never ran (C6), the baseline stays as evidence for the next start, and the session goes down so no later turn writes over it.
+    if (baselineWritten && !compared) changes.push(`the turn's guard comparison did not run, so its baseline is kept at ${turnFile}`);
+    else if (baselineWritten) {
+      try {
+        await completeTurn(this.root, { turn: turnId, session: session.id, soldier: session.spec.key, changes });
+        await unlink(turnFile).catch(() => {});
+      } catch (error) { changes.push(`the turn's completion could not be recorded, so its baseline is kept at ${turnFile}: ${String(error)}`); }
+    }
+    await this.hold?.setTurnOpen(--this.openTurns > 0).catch((error: unknown) => { changes.push(`the hold could not mark the turn closed: ${String(error)}`); });
     // WSP-11: the snapshot's writes are a read-violation, reported, then discarded before its next turn.
     // A failed guard keeps them instead, as the partial work its line names.
     if (session.snapshot && start) {
