@@ -1,11 +1,11 @@
 import { execFileSync, spawn } from "node:child_process";
-import { link, lstat, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { link, lstat, mkdtemp, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
-import { windowsOnly } from "../windowsOnly.testutil.js";
-import { DEFAULT_EXIT_GRACE_MS, endWindowsProcess, exitGraceFor, listingFrom, openSweepSession, ownedByCurrentUser, probeWindowsProcess, spawnManagedProcess, systemDirectoryOf, systemPowerShell, windowsLeft, type ManagedProcess, type TreeListing } from "./windows.js";
+import { DEFAULT_EXIT_GRACE_MS, endWindowsProcess, exitGraceFor, listingFrom, openSweepSession, ownedByCurrentUser, packagedSupervisor, probeWindowsProcess, spawnManagedProcess, supervisorBinary, SUPERVISOR_SOURCE_SHA256, systemDirectoryOf, systemPowerShell, windowsLeft, type ManagedProcess, type TreeListing } from "./windows.js";
 
 // These drive the Windows supervisor itself; the shared windowsOnly also runs on Linux since M1b-15.
 const windowsOnly = it.runIf(process.platform === "win32");
@@ -266,6 +266,83 @@ describe("reading the supervisor's listing reply (PO-11)", () => {
     expect(listingFrom({ processes: [{ pid: 8, creationTime: "134394736000080001" }], unverified: [9] }, last))
       .toEqual({ status: "incomplete", reason: expect.stringContaining("pid 9"), lastVerified: last });
   });
+});
+
+describe("the packaged Windows launcher (PO-19, checked before every launch as PO-14 steps 1 and 2 say)", () => {
+  const hashOf = (bytes: string | Buffer) => createHash("sha256").update(bytes).digest("hex");
+  // A launcher and record as the build writes them, in a folder of the test's own.
+  const packaged = async (bytes = "MZ launcher", ...record: unknown[]) => {
+    const folder = await directory();
+    const files = { binary: join(folder, "shadow-supervisor.exe"), record: join(folder, "shadow-supervisor.json") };
+    await writeFile(files.binary, bytes);
+    await writeFile(files.record, JSON.stringify(record.length ? record[0] : { source: SUPERVISOR_SOURCE_SHA256, sha256: hashOf(bytes) }));
+    return files;
+  };
+
+  it("accepts the launcher its record names, built from this source", async () => {
+    const files = await packaged();
+    expect(await supervisorBinary(files)).toBe(files.binary);
+  });
+
+  it("refuses a missing launcher or record, and writes or compiles nothing in their place", async () => {
+    const files = await packaged();
+    await rm(files.binary);
+    await expect(supervisorBinary(files)).rejects.toThrow(/no soldier can start: the packaged launcher .*shadow-supervisor\.exe is missing/);
+    expect(await readdir(dirname(files.binary))).toEqual(["shadow-supervisor.json"]);
+    const other = await packaged();
+    await rm(other.record);
+    await expect(supervisorBinary(other)).rejects.toThrow(/shadow-supervisor\.json is missing/);
+    expect(await readdir(dirname(other.binary))).toEqual(["shadow-supervisor.exe"]);
+  });
+
+  it("refuses an altered launcher, a record for other source, and a record that names no hash", async () => {
+    const altered = await packaged();
+    await writeFile(altered.binary, "MZ planted");
+    await expect(supervisorBinary(altered)).rejects.toThrow(/does not match its recorded SHA-256/);
+    await expect(supervisorBinary(await packaged("MZ old", { source: "0".repeat(64), sha256: hashOf("MZ old") }))).rejects.toThrow(/built from other source/);
+    for (const record of [null, [], { source: SUPERVISOR_SOURCE_SHA256 }, { source: SUPERVISOR_SOURCE_SHA256, sha256: "X".repeat(64) }]) {
+      await expect(supervisorBinary(await packaged("MZ launcher", record))).rejects.toThrow(/built from other source|names no SHA-256/);
+    }
+    const unreadable = await packaged();
+    await writeFile(unreadable.record, "{");
+    await expect(supervisorBinary(unreadable)).rejects.toThrow(/is not readable JSON/);
+  });
+
+  it("refuses a launcher or record behind a link or junction", async () => {
+    const real = await packaged();
+    const linked = await directory();
+    const files = { binary: join(linked, "shadow-supervisor.exe"), record: real.record };
+    await symlink(await directory(), files.binary, "junction"); // Needs no privilege on Windows.
+    await expect(supervisorBinary(files)).rejects.toThrow(/is not a plain file/);
+    await expect(supervisorBinary({ binary: real.binary, record: files.binary })).rejects.toThrow(/is not a plain file/);
+  });
+
+  // The launcher only: the sweep helper's Add-Type predates this PR (PO-16), a separate build note.
+  it("has no run-time launcher compile left in the module (PO-19)", async () => {
+    const source = await readFile(new URL("./windows.ts", import.meta.url), "utf8");
+    expect(source).not.toMatch(/OutputAssembly|mkdtemp|writeFile/); // It writes no file at all.
+    expect(packagedSupervisor().binary).toMatch(/[\\/]dist[\\/]native[\\/]windows[\\/]shadow-supervisor\.exe$/);
+  });
+
+  windowsOnly("runs containment from the built, checked package launcher, which still kills the whole tree", async () => {
+    const built = await supervisorBinary(); // Fails here when `npm run build` has not built it.
+    const session = await spawnManagedProcess({
+      file: process.execPath, cwd: await directory(), exitGraceMs: 0,
+      args: ["-e", "const c=require('child_process').spawn(process.execPath,['-e','setInterval(()=>{},1000)'],{stdio:'ignore'});console.log('child:'+c.pid);process.stdin.resume();setInterval(()=>{},1000);"],
+    });
+    sessions.push(session); session.stderr.resume();
+    const child = await new Promise<number>((done, fail) => {
+      let text = "";
+      session.stdout.on("data", (chunk: Buffer) => { text += chunk.toString(); const match = /child:(\d+)/.exec(text); if (match) done(Number(match[1])); });
+      setTimeout(() => fail(new Error("the CLI did not start its child")), 15_000);
+    });
+    stray.push(child);
+    const guardianPath = execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", `(Get-Process -Id ${session.guardian!.pid}).Path`], { encoding: "utf8", windowsHide: true }).trim();
+    expect(guardianPath.toLowerCase()).toBe(built.toLowerCase());
+    await session.close({ grace: false });
+    expect(await gone(session.pid, 5_000)).toBe(true);
+    expect(await gone(child, 5_000)).toBe(true);
+  }, 60_000);
 });
 
 const filetimeOf = (pid: number): string => execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", `(Get-Process -Id ${pid}).StartTime.ToFileTimeUtc()`], { encoding: "utf8" }).trim();

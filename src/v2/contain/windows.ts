@@ -1,11 +1,12 @@
 import { spawn, type ChildProcess, type ChildProcessWithoutNullStreams } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import type { BigIntStats } from "node:fs";
 import { realpath as realpathCallback } from "node:fs";
-import { access, constants, lstat, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
+import { access, constants, lstat, readFile, readdir, stat } from "node:fs/promises";
 import { createServer, type Socket } from "node:net";
-import { tmpdir } from "node:os";
+import { release } from "node:os";
 import { delimiter, dirname, extname, isAbsolute, join, relative, resolve, sep, win32 } from "node:path";
+import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { Writable, type Readable } from "node:stream";
 import { windowsIdentity, type Identity } from "./trees.js";
@@ -36,7 +37,7 @@ export interface ManagedProcess {
   kill?(): Promise<void>;
   /** CH-1: the PATH entries left out of the lookup and the child's PATH. */
   readonly droppedPath: string[];
-  /** #111 C19: after a confirmed close, what the driver's own cleanup left behind; a diagnostic, never a teardown failure. */
+  /** After a confirmed close, what the driver's own cleanup left behind; a diagnostic, never a teardown failure. The Windows driver leaves nothing (PO-19: no temp folder); other drivers may set it. */
   readonly cleanupDiagnostic?: string;
 }
 
@@ -207,10 +208,6 @@ export async function verifyExecutable(executable: string, roots: string[], real
  * PO-1 (#111 C11): the launch checks failed before any process started, so the caller can report a refused start.
  * Failures after the supervisor starts are containment failures and carry no such flag.
  */
-/** #111 C16: keeps the error and its flags, and names a temp folder that could not be removed as a secondary detail. */
-const withRemoval = (error: Error, removal: Error | undefined): Error => removal
-  ? Object.assign(error, { message: `${error.message} (its temp folder could not be removed: ${removal.message})`, removalError: removal })
-  : error;
 const refuse = (error: unknown) => Object.assign(error instanceof Error ? error : new Error(String(error)), { launchRefused: true });
 async function checkedLaunch(options: ManagedProcessOptions): Promise<LaunchTarget> {
   let launch: LaunchTarget;
@@ -254,10 +251,9 @@ async function spawnWindows(options: ManagedProcessOptions): Promise<ManagedProc
   const exitGraceMs = exitGraceFor(options);
   const pipeName = `shadow-army-${randomUUID()}`;
   const token = randomUUID();
-  const directory = await mkdtemp(join(tmpdir(), "shadow-job-")).catch((error: unknown) => { throw refuse(error); });
-  const script = join(directory, "supervisor.ps1");
-  // #111 C16: removal never throws over the launch's outcome; its failure comes back to be attached as a detail.
-  const removeDirectory = () => rm(directory, { recursive: true, force: true }).then(() => undefined, (error: unknown) => error instanceof Error ? error : new Error(String(error)));
+  // PO-19: the packaged launcher, checked on every launch; a missing or altered one is a refused start (C11), before any process exists.
+  const supervisor = await supervisorBinary().catch((error: unknown) => { throw refuse(error); });
+  stopIfCancelled();
   let control: Socket | undefined;
   let treeClosed = false;
   let rootPid: number | undefined;
@@ -315,12 +311,9 @@ async function spawnWindows(options: ManagedProcessOptions): Promise<ManagedProc
     : { status: "incomplete", reason: "Windows supervisor stopped without confirming the tree ended", lastVerified };
   let child: ChildProcessWithoutNullStreams | undefined;
   try {
-    await writeFile(script, WINDOWS_SUPERVISOR, { encoding: "utf8", mode: 0o600 });
-    stopIfCancelled();
     await new Promise<void>((done, fail) => { server.once("error", fail); server.listen(`\\\\.\\pipe\\${pipeName}`, done); });
     stopIfCancelled();
-    const powershell = join(process.env.SystemRoot ?? "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
-    child = spawn(powershell, ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", script], {
+    child = spawn(supervisor, [], {
       cwd: options.cwd, env, windowsHide: true, stdio: "pipe",
     });
     const wrapper = child;
@@ -344,7 +337,6 @@ async function spawnWindows(options: ManagedProcessOptions): Promise<ManagedProc
     try { await ready; } finally { clearTimeout(launchTimer); options.signal?.removeEventListener("abort", cancel); }
     wrapper.stderr.off("data", captureDiagnostic);
     let closing: Promise<void> | undefined;
-    let cleanupDiagnostic: string | undefined;
     const close = ({ grace = true }: { grace?: boolean } = {}) => {
       if (closing && !grace) control?.write("kill\n"); // Escalates a graceful close in progress.
       return closing ??= closeOnce(grace);
@@ -357,15 +349,10 @@ async function spawnWindows(options: ManagedProcessOptions): Promise<ManagedProc
       wrapper.stdin.end();
       if (grace) control?.write("close\n");
       try { await wrapperClosed; } finally { clearTimeout(killed); control?.destroy(); server.close(); }
-      // #111 C16, C19: the cleanup proof alone decides confirmed or unconfirmed; a folder that cannot be removed
-      // after the proof is a separate diagnostic, never a teardown failure.
-      const removal = await removeDirectory();
-      if (!treeClosed) throw withRemoval(new Error("Windows supervisor ended without confirming session process-tree cleanup"), removal);
-      if (removal) cleanupDiagnostic = `the session process tree was confirmed stopped, but its temp folder could not be removed: ${removal.message}`;
+      if (!treeClosed) throw new Error("Windows supervisor ended without confirming session process-tree cleanup");
     };
     return {
       pid: rootPid!, stdin: wrapper.stdin, stdout: wrapper.stdout, stderr: wrapper.stderr, exited, guardian, droppedPath: dropped,
-      get cleanupDiagnostic() { return cleanupDiagnostic; },
       list() {
         if (ended || treeClosed) return Promise.resolve(endedOrIncomplete());
         if (!control || control.destroyed) return Promise.resolve({ status: "incomplete", reason: "Windows supervisor control pipe is closed", lastVerified });
@@ -392,19 +379,16 @@ async function spawnWindows(options: ManagedProcessOptions): Promise<ManagedProc
       child.kill();
       await new Promise<void>((done) => { child!.once("close", done); setTimeout(done, exitGraceMs).unref(); });
     }
-    // No supervisor process (the pipe could not listen, or PowerShell never spawned): a refused start (C11).
+    // No supervisor process (the pipe could not listen, or the launcher never spawned): a refused start (C11).
     // A supervisor that ran and then failed, even before CreateProcess, leaves its cleanup unconfirmed (#111 C12, PO-15).
-    // #111 C16: that outcome is classified before the folder's removal, which can only add a detail, never replace it.
-    const failure = child?.pid !== undefined ? Object.assign(error instanceof Error ? error : new Error(String(error)), { containmentFailed: true }) : refuse(error);
-    throw withRemoval(failure, await removeDirectory());
+    throw child?.pid !== undefined ? Object.assign(error instanceof Error ? error : new Error(String(error)), { containmentFailed: true }) : refuse(error);
   }
 }
 
 // Embedded in the compiled module: published dist/ needs no source-tree script or native package.
-// Bootstrap is read from stdin and never passed to the CLI; session credentials cannot enter argv.
-const WINDOWS_SUPERVISOR = String.raw`
-$ErrorActionPreference = 'Stop'
-Add-Type -ReferencedAssemblies System.Web.Extensions -TypeDefinition @'
+// Compiled at `npm run build` into the package (packagedSupervisor) and checked before each launch. Bootstrap is read
+// from stdin and never passed to the CLI; session credentials cannot enter argv.
+export const SUPERVISOR_SOURCE = String.raw`
 using System;
 using System.IO;
 using System.IO.Pipes;
@@ -444,6 +428,7 @@ public static class ShadowJobSupervisor {
   [DllImport("kernel32.dll",SetLastError=true)] static extern bool GetProcessTimes(IntPtr process,out long creation,out long exit,out long kernel,out long user);
   [DllImport("kernel32.dll",SetLastError=true)] static extern bool IsProcessInJob(IntPtr process,IntPtr job,out bool result);
   [DllImport("kernel32.dll")] static extern uint GetCurrentProcessId();
+  public static int Main() { return Run(); }
   static void Check(bool value) { if(!value) throw new Win32Exception(Marshal.GetLastWin32Error()); }
   // JobGate keeps the job handle open while a listing reads it; WriteGate keeps report lines whole.
   // They are separate so that teardown's reports never wait on a listing's enumeration.
@@ -580,9 +565,47 @@ public static class ShadowJobSupervisor {
     }
   }
 }
-'@
-exit ([ShadowJobSupervisor]::Run())
 `;
+
+/** Hashes the launcher's C# source: the build records it, and a launcher built from other source is refused. */
+export const SUPERVISOR_SOURCE_SHA256 = createHash("sha256").update(SUPERVISOR_SOURCE).digest("hex");
+const sha256 = (bytes: Buffer) => createHash("sha256").update(bytes).digest("hex");
+
+/**
+ * PO-19's fixed place in the package: `npm run build` compiles SUPERVISOR_SOURCE there once, with the
+ * .NET Framework's own csc.exe (scripts/build-windows-launcher.mjs), beside a record of both hashes.
+ * Resolved from this module, so it is the same file from `src/` and from `dist/`.
+ */
+export function packagedSupervisor(): { binary: string; record: string } {
+  const folder = fileURLToPath(new URL("../../../dist/native/windows/", import.meta.url));
+  return { binary: join(folder, "shadow-supervisor.exe"), record: join(folder, "shadow-supervisor.json") };
+}
+
+/**
+ * PO-14 steps 1 and 2 for the Windows launcher, on every launch: the packaged launcher and its record
+ * are there as plain files (lstat: no symbolic link or junction), the record names this source's hash,
+ * and the launcher's bytes hash to the record. Anything else throws, and nothing starts. The launcher is
+ * never compiled or written here (PO-19). The check runs just before the launch by path; a same-user swap between them is out of scope (PR note): a missing or altered one is fixed by reinstalling the package,
+ * or in a checkout by `npm run build` on Windows.
+ */
+export async function supervisorBinary(files = packagedSupervisor()): Promise<string> {
+  const refuse = (why: string) => new Error(
+    `No containment on Windows ${release()} ${process.arch}, so no soldier can start: the packaged launcher ${why}. Reinstall Shadow Army; in a checkout, run \`npm run build\` on Windows.`);
+  const plain = async (path: string) => {
+    let info;
+    try { info = await lstat(path); } catch { throw refuse(`${path} is missing`); }
+    if (!info.isFile()) throw refuse(`${path} is not a plain file`); // lstat: a link or junction is not a file.
+  };
+  await plain(files.record);
+  await plain(files.binary);
+  let record: unknown;
+  try { record = JSON.parse(await readFile(files.record, "utf8")); } catch { throw refuse(`record ${files.record} is not readable JSON`); }
+  const { source, sha256: expected } = (typeof record === "object" && record !== null ? record : {}) as { source?: unknown; sha256?: unknown };
+  if (source !== SUPERVISOR_SOURCE_SHA256) throw refuse(`${files.binary} was built from other source`);
+  if (typeof expected !== "string" || !/^[0-9a-f]{64}$/.test(expected)) throw refuse(`record ${files.record} names no SHA-256`);
+  if (sha256(await readFile(files.binary)) !== expected) throw refuse(`${files.binary} does not match its recorded SHA-256`);
+  return files.binary;
+}
 
 // PO-16's sweep on Windows. Each call opens the process once and checks it, and ends it, through that one handle:
 // a pid reused between the check and the end can't receive the end (taskkill takes a bare pid). A tree also ends

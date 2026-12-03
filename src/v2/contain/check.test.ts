@@ -26,7 +26,7 @@ vi.mock("node:child_process", async (original) => {
 });
 vi.mock("node:fs/promises", async (original) => {
   const real = await original<typeof import("node:fs/promises")>();
-  return { ...real, mkdtemp: vi.fn(real.mkdtemp) };
+  return { ...real, readFile: vi.fn(real.readFile) };
 });
 const ok: StepOutcome = { ok: true };
 const flush = () => new Promise<void>((done) => setImmediate(done));
@@ -405,25 +405,27 @@ describe.skipIf(process.platform !== "win32")("Windows driver: cancel and no-gra
     await expect(contain.spawnManagedProcess({ ...stubborn, signal: AbortSignal.abort() })).rejects.toThrow("the launch was cancelled");
   }, 30_000);
 
-  it("never spawns the supervisor when the abort lands during setup, and removes the temp folder (C10)", async () => {
+  it("never spawns the supervisor when the abort lands during setup (C10)", async () => {
     const spawned = vi.mocked(childProcess.spawn);
-    const supervisors = () => spawned.mock.calls.filter(([file]) => /powershell\.exe$/i.test(String(file))).length;
+    const supervisors = () => spawned.mock.calls.filter(([file]) => /shadow-supervisor\.exe$/i.test(String(file))).length;
     const before = supervisors();
     const early = new AbortController();
     const duringPath = contain.spawnManagedProcess({ ...stubborn, signal: early.signal });
     early.abort();
     await expect(duringPath).rejects.toThrow("the launch was cancelled");
+    // The abort lands while the packaged launcher's record is being read (PO-19's check, the last setup step).
     const late = new AbortController();
-    let folder = "";
-    const realMkdtemp = vi.mocked(fsPromises.mkdtemp).getMockImplementation()!;
-    vi.mocked(fsPromises.mkdtemp).mockImplementationOnce((async (prefix: string) => {
-      folder = await (realMkdtemp as (prefix: string) => Promise<string>)(prefix);
-      late.abort();
-      return folder;
-    }) as typeof fsPromises.mkdtemp);
-    await expect(contain.spawnManagedProcess({ ...stubborn, signal: late.signal })).rejects.toThrow("the launch was cancelled");
-    expect(folder).not.toBe("");
-    expect(existsSync(folder)).toBe(false);
+    let reads = 0;
+    const read = vi.mocked(fsPromises.readFile);
+    const realRead = read.getMockImplementation()!;
+    read.mockImplementation(((...args: Parameters<typeof fsPromises.readFile>) => {
+      if (/shadow-supervisor\.json$/.test(String(args[0]))) { reads++; late.abort(); }
+      return (realRead as typeof fsPromises.readFile)(...args);
+    }) as typeof fsPromises.readFile);
+    try {
+      await expect(contain.spawnManagedProcess({ ...stubborn, signal: late.signal })).rejects.toThrow("the launch was cancelled");
+    } finally { read.mockImplementation(realRead); }
+    expect(reads).toBe(1);
     expect(supervisors()).toBe(before);
   }, 30_000);
 

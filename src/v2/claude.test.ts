@@ -9,24 +9,11 @@ import * as managedProcesses from "./processTree.js";
 import type { ChannelEvent, NativeError, TurnUsage } from "./channel.js";
 import { ClaudeChannel, claudeChannelArgs, claudeVersionProblem, OLDEST_CLAUDE, resolveClaudeLaunch, VERSION_TIMEOUT_MS } from "./claude.js";
 
-// Pass-through wrappers, so one test can fail the instruction file's write after its folder was made (#111 C18),
-// and one can fail the removal of the Windows supervisor's temp folder after a confirmed stop (#111 C19).
+// A pass-through wrapper, so one test can fail the instruction file's write after its folder was made (#111 C18).
 vi.mock("node:fs/promises", async (original) => {
   const real = await original<typeof import("node:fs/promises")>();
-  return { ...real, writeFile: vi.fn(real.writeFile), rm: vi.fn(real.rm) };
+  return { ...real, writeFile: vi.fn(real.writeFile) };
 });
-/** #111 C19: every removal of a supervisor temp folder fails with EBUSY until the returned restore removes them. */
-function busySupervisorFolders(): () => Promise<void> {
-  const remove = vi.mocked(rm);
-  const realRm = remove.getMockImplementation()! as typeof rm;
-  const left: string[] = [];
-  remove.mockImplementation((async (path: string, options?: object) => {
-    if (!/shadow-job-/.test(String(path))) return realRm(path, options);
-    left.push(String(path));
-    throw Object.assign(new Error("EBUSY: resource busy or locked"), { code: "EBUSY" });
-  }) as typeof rm);
-  return async () => { remove.mockImplementation(realRm); await Promise.all(left.map((path) => realRm(path, { recursive: true, force: true }))); };
-}
 const channels: ClaudeChannel[] = [];
 const folders: string[] = [];
 async function setup(extra: { interruptTimeoutMs?: number; versionTimeoutMs?: number; badLineQuietMs?: number; autonomy?: "supervised" | "auto" | "full"; fakeArgs?: string[] } = {}) {
@@ -1001,29 +988,6 @@ describe("native persistent Claude channel (synthetic protocol; no provider call
     expect(spawn).toHaveBeenCalledTimes(1);
     expect(events.find((event) => event.type === "closed")?.data).toMatchObject({ containmentStopped: false, refusedStart: false });
   });
-
-  // #111 C19: the cleanup proof decides confirmed or unconfirmed; a temp folder left behind is a separate diagnostic.
-  windowsOnly("opens the session when the probe's stop is confirmed but its temp folder cannot be removed (#111 C19)", async () => {
-    const restore = busySupervisorFolders();
-    try {
-      const { channel, events } = await setup();
-      expect((await channel.send("hello")).status).toBe("completed");
-      const errors = events.filter((event) => event.type === "error").map((event) => event.data as NativeError);
-      expect(errors).toEqual([expect.objectContaining({ kind: "other", message: expect.stringMatching(/--version probe: .*temp folder could not be removed.*EBUSY/) })]);
-      await channel.close();
-      expect(events.find((event) => event.type === "closed")?.data).toMatchObject({ containmentStopped: true });
-    } finally { await restore(); }
-  }, 30_000);
-
-  windowsOnly("keeps a session's confirmed stop when its temp folder cannot be removed, naming the folder as a diagnostic (#111 C19)", async () => {
-    const { channel, events } = await setup();
-    expect((await channel.send("hello")).status).toBe("completed");
-    const restore = busySupervisorFolders();
-    try { await expect(channel.close()).resolves.toBeUndefined(); } finally { await restore(); }
-    expect(events.find((event) => event.type === "closed")?.data).toMatchObject({ containmentStopped: true });
-    const errors = events.filter((event) => event.type === "error").map((event) => event.data as NativeError);
-    expect(errors).toEqual([expect.objectContaining({ kind: "other", message: expect.stringMatching(/temp folder could not be removed.*EBUSY/) })]);
-  }, 30_000);
 
   it("keeps containment unconfirmed when the probe's supervisor fails to start (#111 C12)", async () => {
     const spawn = vi.spyOn(managedProcesses, "spawnManagedProcess").mockRejectedValueOnce(Object.assign(new Error("Windows supervisor exited before launch"), { containmentFailed: true }));
