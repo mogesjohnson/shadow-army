@@ -201,12 +201,12 @@ public static class SaContain {
       result["narrowed"]=true; return result;
     } finally { CloseHandle(handle); }
   }
-  // OPEN_EXISTING with BACKUP_SEMANTICS | OPEN_REPARSE_POINT: READ_CONTROL | WRITE_DAC, or READ_CONTROL alone on a folder
+  // OPEN_EXISTING with BACKUP_SEMANTICS | OPEN_REPARSE_POINT: FILE_READ_ATTRIBUTES | READ_CONTROL, with WRITE_DAC unless on a folder
   // whose DACL the user can't change. Zero when there is no such folder.
   static IntPtr OpenFolder(string path,out bool writable) {
-    foreach(uint access in new uint[] { 0x60000, 0x20000 }) {
+    foreach(uint access in new uint[] { 0x60080, 0x20080 }) {
       IntPtr handle=CreateFile(path,access,7,IntPtr.Zero,3,0x02200000,IntPtr.Zero);
-      if(handle!=new IntPtr(-1)) { writable=access==0x60000; return handle; }
+      if(handle!=new IntPtr(-1)) { writable=access==0x60080; return handle; }
       int error=Marshal.GetLastWin32Error(); if(error==2 || error==3) { writable=false; return IntPtr.Zero; } if(error!=5) throw new Win32Exception(error);
     }
     throw new Exception(path+" can't be opened: "+new Win32Exception(5).Message);
@@ -322,7 +322,7 @@ public static class SaContain {
       Reports=new StreamWriter(stream,new UTF8Encoding(false)); Reports.AutoFlush=true;
       Report(new Dictionary<string,object> { {"kind","hello"}, {"nonce",nonce} });
       env=EnvironmentBlock(config);
-      // PO-3: the guardian holds the job and the socket, so it takes the post office's DACL before it makes either.
+      // PO-3: the guardian holds the job and the socket, so it takes the post office's DACL before it makes the job.
       var protection=Shield(GetCurrentProcessId(),GetCurrentProcess());
       IntPtr job=CreateJobObject(IntPtr.Zero,null); Check(job!=IntPtr.Zero); lock(JobGate) { Job=job; }
       var limits=new EXTENDED_LIMIT(); limits.basic.flags=0x2000; // KILL_ON_JOB_CLOSE; never BREAKAWAY_OK or SILENT_BREAKAWAY_OK.
