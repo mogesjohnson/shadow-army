@@ -1,42 +1,47 @@
-# Handoff: orchestrator 77 (`0a4bb361`) to the next orchestrator (2026-11-29 ~15:25 UTC)
+# Handoff: orchestrator 78 (`1fe0a583`, address `aiconnections-03`) to the next orchestrator (2026-12-03)
 
 This file is self-contained: do not read older handoffs.
 
-## Stopped by the owner
+## Why it stopped
 
-The owner, 2026-11-29 ~15:20 UTC: "stop all work after eveyone is done ... make sure to write the handoff then". Every worker had reported, so orch-77 closed all tabs (orch-76, w292, w298, w299) and launched nothing. **No session is running.** Start again only when the owner says so.
+The owner's laptop battery ran low (2026-12-03), so the owner asked for a handoff once the running sessions finish. Start when the owner's prompt says so.
 
-## Main is `9ea8ed4`
+## Reviews: back to Codex (the owner, 2026-12-03)
 
-Overnight push (owner's goal: all open M1b PRs merged plus 10 new merged PRs by 13:00 UTC): **7 new PRs merged** (#153, #154, #155, #156, #157, #159, #158), plus older #135 and #138. One more new PR was opened: #160. Goal missed by 3.
+"codex is back, we will implement codex after all the reveiw sessions are done". So **open no new Claude reviewer tabs.** For each new PR or pushed fix, write the next review file in `C:/Users/johns/codex-reviews/shadow-army/` (copy `12-03-2026-codex-review-178.md`, cut it after `## Result`) and post its path in chat. The owner hands it to Codex. **Next number: 179.** The standing yes holds: once an approval lands at the exact head, add a `Review:` line to the body, then `gh pr ready` and `gh pr merge <n> --merge --match-head-commit <sha>`, bottom-up, without asking.
+
+## Main is `2204189` (#160, M1b-18a, merged 2026-12-03 on Claude review 177)
 
 ## Open PRs and their next step
 
 | PR | Head | State | Next |
 |---|---|---|---|
-| #136 post office onto harness git (base main) | `ecead33` | **Not ready.** Windows `postOffice.test.ts` breaks: main 55/55 in 106 s, head times out 14+ tests at 30 s because `osStartStamp` in `src/v2/git/harness.ts` spawns PowerShell for every held git command (~0.7 s each). Linux apply's 2 failures fail on main too. | Fresh Opus-medium worker, files #136's plus `src/v2/git/harness.ts`: read the start stamp once per process tree (cache it), bring Windows postOffice back near 106 s, run tests in the foreground. Don't raise timeouts. Then reviewer (round 4, P0 only), merge, retarget #137. |
-| #160 macOS helper part 1, M1b-18a (main) | `def83c0` | Draft, reported done. `native/darwin/sa-contain.c`, `scripts/build-native-darwin.mjs`, `native/darwin/sa-contain.test.ts`. Linux gcc compile and smoke pass, macOS `not_run`. Self-review F1-F4 fixed, F5-F10 in a PR comment. | Review file **177** (copy `11-29-2026-codex-review-174.md`, cut after `## Result`), Opus reviewer. Follow-up: add `native/darwin/sa-contain` to `.gitignore`. |
-| #144 Windows spawn speed (main) | `67039f2` | Synced with main `9ea8ed4`. tsc, build and Windows tests pass; Linux failures match main's. It changes 3 files beyond its brief (`check.test.ts`, `processTree.test.ts`, `claude.test.ts`): it dropped or rewrote main's temp-folder tests C16, C19 and C10, since the precompiled launcher has no temp folder. | Review file **178**, Opus reviewer. Check that those tests' intent is still covered. P2 note: same-user swap between the launcher's check and its spawn. Its merge unblocks 16b and 32b. |
-| #137 PO-1 startup (on po-chain1) | `1425660` | Waits for #136 | Retarget to main after #136 merges. |
-| #139-#143 base-po-chain2, base-guardian, base-po-trust | | Stacked | Retarget once `git merge-tree --write-tree origin/main origin/<base>` equals main's tree. |
-| #145-#151 Ink v2.1 lane | | Waiting | Waits until M1 is merged. |
-| #75, #83, #81, #87, #88, #98, #100 | | Old drafts | Leave them. |
+| #136 post office onto harness git (base main) | `ecead33` at launch | w302-fix136 (Opus medium, brief `.shadow/v2-tools/tasks/w302-fix136.md`). Problem: Windows `postOffice.test.ts` times out because `osStartStamp` in `src/v2/git/harness.ts` spawns PowerShell for every git command, and each git is a new pid. Fix: read the creation time without a PowerShell per command, and raise no timeouts. Don't touch `windows.ts` or `package.json`, which #144 owns. | Read its report or `## Left` in its brief. Then write review file 179 for Codex (round 4, P0 only), merge, and retarget #137 to main. |
+| #144 Windows spawn speed | `67039f2` | Claude review 178 by r304-review144. It checks the dropped temp-folder tests C16, C19 and C10. | Read `## Result` in `12-03-2026-codex-review-178.md`. With no P0/P1, merge. Otherwise, a Sonnet fix worker, then a Codex file. Its merge unblocks 16b and 32b. |
+| #137 PO-1 startup (on po-chain1) | `1425660` | Waits for #136. | Retarget to main after #136 merges. |
+| #139-#143 (base-po-chain2, base-guardian, base-po-trust) | | Stacked. | Retarget once `git merge-tree --write-tree origin/main origin/<base>` gives main's tree. |
+| #145-#151 Ink v2.1 lane | | Waiting. | Wait until M1 is merged. |
+| #75, #83, #81, #87, #88, #98, #100 | | Old drafts. | Leave them. |
 
-## Queue (new PRs; 4-line briefs like `tasks/w297-m1b16a.md`)
+If w302 or r304 is still open, run `python .shadow/v2-tools/tools/check_workers.py 1fe0a583`. r303-review160 is done: close its tab.
 
-1. M1b-17a (row 10, Opus): Windows DACL, folder and creation-time ops in `native/windows/SaContain.cs` and `sa-contain.ps1`.
-2. M1b-16b (row 9), after #144 merges.
-3. M1b-32b (row 14, packaging, `package.json`), after #144 merges.
-4. M1b-33b CI matrix (row 15, `.github/workflows/ci.yml`), with 35a's and 33a's CI wiring. Review 173's P2s on #157 are notes for 33b.
+## Queue toward M1 (new PRs; rows of `.shadow/v2-tools/tasks/m1-next-plan.md`)
+
+1. M1b-17a (row 10, Opus): Windows DACL, folder and creation-time ops in `native/windows/SaContain.cs` and `sa-contain.ps1`. It can start now.
+2. M1b-18b (row 8, Opus), now that #160 is in. Review 177's C1 and C2 (zombie status, `members` errno) are its build notes. Also add `native/darwin/sa-contain` to `.gitignore`.
+3. M1b-16b (row 9) and M1b-32b (row 14), after #144 merges.
+4. 19 (row 11) after 18b. 35b (row 12) can start now. 20b (row 13) after 16b and 19.
+5. 33b CI matrix (row 15), then 34b release (row 16).
+
+After those, M1 is left with the owner's checks: AC8, AC14's live half, AC22.
 
 ## Rules in force
 
-- Claude reviews replace Codex until the owner says otherwise. One Opus-medium reviewer per PR; review files are in `C:/Users/johns/codex-reviews/shadow-army/`, next number 177.
-- Merge check in `AIConnections-worktrees/orch-74`, then a `Review:` line in the body, `gh pr ready`, `gh pr merge --merge --match-head-commit <sha>`, bottom-up, after retargeting children.
-- Launch with `tasks/launch/<name>.ps1`. At most three sessions besides the orchestrator.
+- One lane until M1 is merged. Bottom-first. At most three sessions besides the orchestrator. Workers stop at 150k, and the orchestrator hands off at 175k.
+- To launch a tab, write `.shadow/v2-tools/tasks/launch/<name>.ps1`, then run from PowerShell: `Get-ChildItem Env:CLAUDE* | % { Remove-Item "Env:$($_.Name)" }; wt.exe -w 0 new-tab -p "Windows PowerShell" --title <name> powershell -NoExit -ExecutionPolicy Bypass -File <ps1>`.
+- **Your SendMessage address is your cockpit session name** (`ListAgents` shows it, for example `aiconnections-03`), not `orch-<n>`. Send it to every worker after launch.
 
 ## Lessons
 
 - Claude Code reaps background timers and test runs when memory is low. Workers run tests in the foreground, one file at a time.
-- Opus workers reach 150k fast on native code: remind them at 145k.
 - On Linux, failures that main also has don't count against a PR.
