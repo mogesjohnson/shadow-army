@@ -1,10 +1,12 @@
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { execFileSync, execSync } from "node:child_process";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import {
-  RELAY_IN_PACKAGE, RELAY_IN_REPO, REQUIRED_FILES, jsFiles, main, marketplaceProblems, packageProblems, rewriteHooks, rewriteRelay,
+  RELAY_IN_PACKAGE, RELAY_IN_REPO, REQUIRED_FILES, hookImportProblems, inlineRegister, jsFiles, main, marketplaceProblems, packageProblems,
+  rewriteHooks, rewriteRelay,
 } from "./bundle.mjs";
 
 const repo = join(dirname(fileURLToPath(import.meta.url)), "..");
@@ -14,15 +16,26 @@ afterEach(() => {
   for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
 
-/** A small package: dist with two files, one npm dependency with an internal import, and the mod. */
+/** tsc's output: the CLI, the post office, and a relay that reads a package file by path. */
+const TSC_OUTPUT = {
+  "dist/cli.js": '#!/usr/bin/env node\nimport { greet } from "tiny";\nimport { helper } from "./v2/helper.js";\nconsole.log(greet(helper()));\n',
+  "dist/v2/helper.js": 'import { greet } from "tiny";\nexport const helper = () => greet("x");\n',
+  "dist/v2/main.js": 'import { helper } from "./helper.js";\nexport const office = helper;\n',
+  "dist/v2/modRelay.js": 'import { readFileSync } from "node:fs";\nimport { greet } from "tiny";\nconsole.log(greet(JSON.parse(readFileSync(new URL("../../shadow.config.json", import.meta.url), "utf8")).x));\n',
+};
+
+/** A small package: tsc's output, one npm dependency with an internal import, the files read by path, and the mod. */
 function fixture(extra = {}) {
   const dir = mkdtempSync(join(tmpdir(), "sa-bundle-"));
   dirs.push(dir);
   const files = {
     "package.json": JSON.stringify({ ...read("package.json"), ...extra }),
     ".claude-plugin/marketplace.json": readFileSync(join(repo, ".claude-plugin/marketplace.json"), "utf8"),
-    "dist/cli.js": '#!/usr/bin/env node\nimport { greet } from "tiny";\nimport { helper } from "./v2/helper.js";\nconsole.log(greet(helper()));\n',
-    "dist/v2/helper.js": 'import { greet } from "tiny";\nexport const helper = () => greet("x");\n',
+    ...TSC_OUTPUT,
+    "shadow.config.json": '{"x":"relay"}',
+    "native/windows/sa-contain.ps1": "ps1\n",
+    "native/probe.mjs": "probe\n",
+    "dist/native/windows/SaContain.dll": "dll",
     "dist/native/windows/probe.js": "throw new Error('data, not code');\n",
     "node_modules/tiny/package.json": '{"name":"tiny","type":"module","exports":"./index.js"}',
     "node_modules/tiny/index.js": 'import { word } from "./word.js";\nexport const greet = (n) => word + n;\n',
@@ -30,7 +43,7 @@ function fixture(extra = {}) {
     "plugins/shadow-army/.claude-plugin/plugin.json": '{"name":"shadow-army"}',
     "plugins/shadow-army/README.md": "mod\n",
     "plugins/shadow-army/hooks/hooks.json": '{"modules":["./register.ts"]}',
-    "plugins/shadow-army/hooks/register.ts": `import { greet } from "tiny";\nexport const entry = \`\${greet("a")}${RELAY_IN_REPO}\`;\n`,
+    "plugins/shadow-army/hooks/register.ts": `import { greet } from "tiny";\nexport const card = greet("a");\nexport const register = (root) => \`\${root}${RELAY_IN_REPO}\`;\n`,
   };
   for (const [name, text] of Object.entries(files)) {
     mkdirSync(dirname(join(dir, name)), { recursive: true });
@@ -52,7 +65,7 @@ describe("the repository's own manifests (HOST-1, PO-13)", () => {
 });
 
 describe("packageProblems", () => {
-  const good = { files: REQUIRED_FILES, scripts: {} };
+  const good = { files: REQUIRED_FILES, scripts: {}, engines: { node: ">=22" } };
   it("accepts a clean manifest", () => expect(packageProblems(good)).toEqual([]));
   it.each(["dependencies", "optionalDependencies", "peerDependencies"])("refuses %s", (field) => {
     expect(packageProblems({ ...good, [field]: { zod: "^4" } })).toEqual([expect.stringContaining(field)]);
@@ -112,7 +125,7 @@ describe("main", () => {
     const first = readFileSync(join(dir, "dist/v2/helper.js"), "utf8");
     await main({ cwd: dir, log: (l) => lines.push(l) });
     expect(readFileSync(join(dir, "dist/v2/helper.js"), "utf8")).toBe(first);
-    expect(lines).toContain("bundled 0 files of dist/");
+    expect(lines).toContain("dist/ is already bundled");
   });
   it("refuses a package that still declares dependencies, before it writes anything", async () => {
     const dir = fixture({ dependencies: { tiny: "1" } });
@@ -127,4 +140,85 @@ describe("main", () => {
     writeFileSync(join(dir, "package.json"), JSON.stringify(pkg));
     await expect(main({ cwd: dir, log: () => {} })).rejects.toThrow(/dist\/ is missing/);
   });
+});
+
+describe("hook checks (C1)", () => {
+  it("names the imports Claude Code's hook loader refuses", () => {
+    const code = 'import { a } from "./a.js";\nimport "claude-code";\nimport { createRequire } from "node:module";\nconst b = await import("fs");\nrequire("zod");\n';
+    expect(hookImportProblems(code)).toEqual(["node:module", "fs", "zod"]);
+  });
+  it("exports register where it is declared and keeps the other exports", () => {
+    const code = "var card = 1;\nvar register = (on) => {\n};\nexport {\n  card,\n  register\n};\n";
+    expect(inlineRegister(code)).toBe("var card = 1;\nexport const register = (on) => {\n};\nexport {\n  card\n};\n");
+    expect(() => inlineRegister("var card = 1;\nexport {\n  card\n};\n")).toThrow(/register once/);
+  });
+  it("refuses an engines floor below the bundle's target (C9)", () => {
+    expect(packageProblems({ files: REQUIRED_FILES, engines: { node: ">=20" } })).toEqual([expect.stringContaining("engines.node")]);
+  });
+});
+
+describe("main's outputs", () => {
+  const run = (dir, options = {}) => main({ cwd: dir, log: () => {}, ...options });
+  const chunks = (dir) => readdirSync(join(dir, "dist/chunks")).sort();
+
+  it("builds a plugin that runs its relay from Claude's cache, with only plugin/ copied (C1, C2)", async () => {
+    const dir = fixture();
+    await run(dir);
+    const hook = readFileSync(join(dir, "plugin/hooks/register.js"), "utf8");
+    expect(hook).not.toContain("node:module");
+    expect(hook).toContain("export const register =");
+    const cache = mkdtempSync(join(tmpdir(), "sa-cache-"));
+    dirs.push(cache);
+    cpSync(join(dir, "plugin"), join(cache, "shadow-army"), { recursive: true });
+    const { register } = await import(pathToFileURL(join(cache, "shadow-army/hooks/register.js")).href);
+    const relay = register(join(cache, "shadow-army"));
+    expect(execFileSync(process.execPath, [relay], { encoding: "utf8" }).trim()).toBe("hi relay");
+    expect(readFileSync(join(dir, "native/windows/SaContain.dll"), "utf8")).toBe("dll");
+  });
+
+  it("refuses a partial dist/ and keeps the previous plugin (C6)", async () => {
+    const dir = fixture();
+    await run(dir);
+    rmSync(join(dir, "dist/v2/modRelay.js"));
+    await expect(run(dir)).rejects.toThrow(/dist\/ is incomplete \(no v2\/modRelay.js\)/);
+    expect(existsSync(join(dir, "plugin/runtime/dist/v2/modRelay.js"))).toBe(true);
+  });
+
+  it("keeps the previous plugin when the hook's bundle fails (C7)", async () => {
+    const dir = fixture();
+    await run(dir);
+    const before = readFileSync(join(dir, "plugin/hooks/register.js"), "utf8");
+    const real = await import("esbuild");
+    const load = async () => ({ build: (o) => (o.entryPoints[0].endsWith("register.ts") ? Promise.reject(new Error("hook failed")) : real.build(o)) });
+    await expect(run(dir, { load })).rejects.toThrow(/hook failed/);
+    expect(readFileSync(join(dir, "plugin/hooks/register.js"), "utf8")).toBe(before);
+    expect(existsSync(join(dir, "plugin.staging"))).toBe(false);
+  });
+
+  it("leaves no chunk of an earlier build after tsc reruns (C8)", async () => {
+    const dir = fixture();
+    await run(dir);
+    const first = chunks(dir);
+    writeFileSync(join(dir, "node_modules/tiny/word.js"), 'export const word = "hello ";\n');
+    for (const [name, text] of Object.entries(TSC_OUTPUT)) writeFileSync(join(dir, name), text);
+    await run(dir);
+    expect(chunks(dir)).toHaveLength(first.length);
+    expect(chunks(dir)).not.toEqual(first);
+  });
+
+  it("refuses to pack sa-contain.ps1 without its DLL (C4)", async () => {
+    const dir = fixture();
+    rmSync(join(dir, "dist/native/windows/SaContain.dll"));
+    await expect(run(dir, { pack: true })).rejects.toThrow(/SaContain.dll is not built/);
+  });
+
+  it("packs the plugin's runtime, the script with its DLL, and the probe (C2, C4, C5)", async () => {
+    const dir = fixture();
+    await run(dir);
+    const [report] = JSON.parse(execSync("npm pack --dry-run --json --ignore-scripts", { cwd: dir, encoding: "utf8" }));
+    const files = report.files.map((f) => f.path);
+    for (const name of ["native/windows/sa-contain.ps1", "native/windows/SaContain.dll", "native/probe.mjs", "plugin/hooks/register.js", "plugin/runtime/dist/v2/modRelay.js", "plugin/runtime/native/windows/SaContain.dll"]) {
+      expect(files).toContain(name);
+    }
+  }, 60_000);
 });
