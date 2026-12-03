@@ -6,3 +6,8 @@ dist/
 .DS_Store
 native/linux-*/
 plugin/
+native/windows/SaContain.dll
+/dist.staging/
+/dist.previous/
+/plugin.staging/
+/plugin.previous/

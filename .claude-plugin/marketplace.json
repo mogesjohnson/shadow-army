@@ -8,7 +8,7 @@
     {
       "name": "shadow-army",
       "source": "./plugin",
-      "description": "The /send command and its summary card; the post office runs from this package's dist/."
+      "description": "The /send command and its summary card; the post office runs from the copy of the runtime it carries at runtime/."
     }
   ]
 }
