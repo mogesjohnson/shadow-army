@@ -16,13 +16,13 @@ The owner's laptop battery ran low (2026-12-03), so the owner asked for a handof
 
 | PR | Head | State | Next |
 |---|---|---|---|
-| #136 post office onto harness git (base main) | `ecead33` at launch | w302-fix136 (Opus medium, brief `.shadow/v2-tools/tasks/w302-fix136.md`). Problem: Windows `postOffice.test.ts` times out. w302 found the cause is not `osStartStamp`, which is off this path. It is the old PowerShell supervisor in `windows.ts`, about 440 ms per git, and `harnessState` runs about 8 harness gits per check. #144's fast launcher replaced that supervisor and is now on main, so w302 was told to merge `origin/main`, rebuild and re-time. Only if it is still slow should it cut gits in `harnessState`. No timeout raises. | Read its report or `## Left` in its brief. Then write review file 179 for Codex (round 4, P0 only), merge, and retarget #137 to main. |
+| #136 post office onto harness git (base main) | `ecead33` at launch | w302-fix136 (Opus medium, brief `.shadow/v2-tools/tasks/w302-fix136.md`). Problem: Windows `postOffice.test.ts` times out. w302 found the cause is not `osStartStamp`, which is off this path. It is the old PowerShell supervisor in `windows.ts`, about 440 ms per git, and `harnessState` runs about 8 harness gits per check. #144's fast launcher replaced that supervisor and is now on main, **w302 stopped for the shutdown.** It merged main `71ecb09` locally at `60f46f8` in `AIConnections-worktrees/w278-fix136`, **not pushed**. Build and tsc pass, and git now starts through `shadow-supervisor.exe`. Next: a fresh Opus-medium worker reruns the Windows `postOffice.test.ts` timing there. If it takes about 106 s, push and update `Validation:`. If it is still slow, cut gits in `harnessState`. See `## Left` in `w302-fix136.md`. No timeout raises. | Read its report or `## Left` in its brief. Then write review file 179 for Codex (round 4, P0 only), merge, and retarget #137 to main. |
 | #137 PO-1 startup (on po-chain1) | `1425660` | Waits for #136. | Retarget to main after #136 merges. |
 | #139-#143 (base-po-chain2, base-guardian, base-po-trust) | | Stacked. | Retarget once `git merge-tree --write-tree origin/main origin/<base>` gives main's tree. |
 | #145-#151 Ink v2.1 lane | | Waiting. | Wait until M1 is merged. |
 | #75, #83, #81, #87, #88, #98, #100 | | Old drafts. | Leave them. |
 
-If w302 is still open, run `python .shadow/v2-tools/tools/check_workers.py 1fe0a583`. r303-review160 and r304-review144 are done: close their tabs.
+No session is running: w302, r303 and r304 have all stopped.
 
 ## Queue toward M1 (new PRs; rows of `.shadow/v2-tools/tasks/m1-next-plan.md`)
 
