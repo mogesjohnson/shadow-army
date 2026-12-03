@@ -21,8 +21,11 @@ export const SHIPPED = [
 
 export const TARGET = join("dist", "v2", "contain", "checksums.js");
 
-/** The recorded literal; it starts with `{`, so the module's MARKER constant never matches. */
-export const LITERAL = /"sa-checksums:\{(?:[^"\\\n]|\\.)*"/g;
+/**
+ * The recorded literal; it starts with `{`, so the module's MARKER constant never matches. tsc writes it in double quotes;
+ * once a record holds a sum, a bundle's esbuild rewrites it in single quotes (fewer escapes), so a rerun finds that form.
+ */
+export const LITERAL = /(["'`])sa-checksums:\{(?:(?!\1)[^\\\n$]|\\.)*\1/g;
 
 export const sha256 = (bytes) => createHash("sha256").update(bytes).digest("hex");
 

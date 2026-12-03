@@ -248,6 +248,25 @@ describe("main's outputs", () => {
     expect(existsSync(join(dir, "plugin"))).toBe(false);
   });
 
+  it("records the checksums again in a bundle that already ran, whatever quotes esbuild gave the record (review 187 C1)", async () => {
+    const dir = fixture();
+    const module = "dist/v2/contain/checksums.js";
+    mkdirSync(join(dir, "dist/v2/contain"), { recursive: true });
+    writeFileSync(join(dir, module), 'const RECORDED = "sa-checksums:{}";\nexport const CHECKSUMS = JSON.parse(RECORDED.slice(13));\n');
+    const native = () => 0;
+    const { main: record } = await import("./write-checksums.mjs");
+    const checksums = (options) => record({ ...options, error: (line) => { throw new Error(line); } });
+    const sums = async () => (await import(`${pathToFileURL(join(dir, module)).href}?${Date.now()}`)).CHECKSUMS;
+    await run(dir, { platform: "win32", native, checksums });
+    const first = await sums();
+    expect(Object.keys(first)).toEqual(["native/windows/sa-contain.ps1", "native/windows/SaContain.dll"]);
+    writeFileSync(join(dir, "dist/native/windows/SaContain.dll"), "rebuilt dll");
+    await run(dir, { platform: "win32", native, checksums });
+    const second = await sums();
+    expect(second["native/windows/SaContain.dll"]).not.toBe(first["native/windows/SaContain.dll"]);
+    expect(second["native/windows/sa-contain.ps1"]).toBe(first["native/windows/sa-contain.ps1"]);
+  });
+
   it("leaves the native build to the release on pack and off Windows (C1)", async () => {
     const dir = fixture();
     const native = () => { throw new Error("must not run"); };
