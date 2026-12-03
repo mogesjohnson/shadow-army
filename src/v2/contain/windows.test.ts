@@ -5,7 +5,9 @@ import { renameSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+import { createConnection, type AddressInfo, type Socket } from "node:net";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { checkLauncherSum, controlListener, guardianEnvironment, type ControlEvent } from "./windows.js";
 import { DEFAULT_EXIT_GRACE_MS, endWindowsProcess, exitGraceFor, listingFrom, openSweepSession, ownedByCurrentUser, packagedSupervisor, probeWindowsProcess, spawnManagedProcess, supervisorBinary, GUARDIAN_SOURCE, systemDirectoryOf, systemPowerShell, windowsLeft, type ManagedProcess, type TreeListing } from "./windows.js";
 
 // These drive the Windows supervisor itself; the shared windowsOnly also runs on Linux since M1b-15.
@@ -534,4 +536,116 @@ describe("the owner check's file identity (C6)", () => {
     expect(await ownedByCurrentUser("x", read, answering("owned 7 9007199254740992"))).toBe(true);
     expect(await ownedByCurrentUser("x", { dev: 7n, ino: 2n ** 64n - 1n }, answering(`owned 7 ${2n ** 64n - 1n}`))).toBe(true);
   });
+});
+
+describe("the guardian's control connection (PO-19 and PO-2: one connection per nonce; review 181 C3 and C5)", () => {
+  const nonce = "a".repeat(64);
+  const listeners: ReturnType<typeof controlListener>[] = [];
+  afterEach(() => { for (const listener of listeners.splice(0)) listener.close(); });
+  async function listening(events: ControlEvent[]) {
+    const listener = controlListener(nonce, (event) => events.push(event));
+    listeners.push(listener);
+    await new Promise<void>((done) => listener.server.listen(0, "127.0.0.1", done));
+    return { listener, port: (listener.server.address() as AddressInfo).port };
+  }
+  const connect = (port: number) => new Promise<Socket>((done, fail) => {
+    const socket = createConnection(port, "127.0.0.1", () => done(socket));
+    socket.once("error", fail);
+  });
+  const closed = (socket: Socket) => new Promise<boolean>((done) => {
+    if (socket.destroyed) { done(true); return; }
+    socket.once("close", () => done(true)); socket.resume();
+    setTimeout(() => done(false), 5_000).unref();
+  });
+  const hello = (value?: string) => `${JSON.stringify({ kind: "hello", ...(value === undefined ? {} : { nonce: value }) })}\n`;
+
+  it("closes a peer with a missing or wrong nonce, then accepts the guardian with the right one", async () => {
+    const events: ControlEvent[] = [];
+    const { listener, port } = await listening(events);
+    const missing = await connect(port); missing.write(hello());
+    const wrong = await connect(port); wrong.write(hello("b".repeat(64)));
+    expect(await closed(missing)).toBe(true);
+    expect(await closed(wrong)).toBe(true);
+    expect(listener.control).toBeUndefined();
+    const guardian = await connect(port);
+    guardian.write(`${hello(nonce)}${JSON.stringify({ kind: "exited", code: 0 })}\n`);
+    await vi.waitFor(() => expect(events).toEqual([{ kind: "exited", code: 0 }]));
+    expect(listener.control).toBeDefined();
+    guardian.destroy();
+  });
+
+  it("refuses the spent nonce: a peer that presents it after the guardian gets nothing", async () => {
+    const events: ControlEvent[] = [];
+    const { listener, port } = await listening(events);
+    const late = await connect(port); // Connected before the guardian, so the listener's close can't stop it.
+    const guardian = await connect(port); guardian.write(hello(nonce));
+    await vi.waitFor(() => expect(listener.control).toBeDefined());
+    late.on("error", () => {}); late.write(`${hello(nonce)}${JSON.stringify({ kind: "started", pid: 1 })}\n`);
+    expect(await closed(late)).toBe(true);
+    await expect(connect(port)).rejects.toThrow(); // The listener stopped once the nonce was spent.
+    expect(events).toEqual([]);
+    guardian.destroy();
+  }, 15_000); // Windows retries a refused loopback connection for about two seconds.
+
+  it("destroys a peer that never says hello once the guardian authenticates, and on close", async () => {
+    const { port } = await listening([]);
+    const idle = await connect(port);
+    const guardian = await connect(port); guardian.write(hello(nonce));
+    expect(await closed(idle)).toBe(true);
+    guardian.destroy();
+    const second = await listening([]);
+    const waiting = await connect(second.port);
+    await new Promise((done) => setTimeout(done, 100)); // Accepted by the server before the launch fails.
+    second.listener.close(); // A failed or cancelled start.
+    expect(await closed(waiting)).toBe(true);
+  });
+});
+
+describe("the guardian's environment and the launcher's loaded sum (review 181 C1 and C2)", () => {
+  it("gives the guardian only what Windows and .NET need, nothing of the CLI's", () => {
+    const env = guardianEnvironment({ SystemRoot: "C:\\Windows", TEMP: "C:\\t", ANTHROPIC_API_KEY: "secret", Path: "C:\\bin", HOME: undefined });
+    expect(env).toEqual({ SystemRoot: "C:\\Windows", TEMP: "C:\\t" });
+  });
+
+  it("fails a launcher that differs from the loaded sum as a containment failure, and refuses one with no sum", async () => {
+    const sum = "c".repeat(64);
+    let asked: unknown;
+    const changed = checkLauncherSum(sum, async (options) => { asked = options?.sums; return { cause: "changed", file: "x" }; });
+    await expect(changed).rejects.toMatchObject({ containmentFailed: true });
+    expect(Object.values(asked as Record<string, string>)).toEqual([sum]);
+    await expect(checkLauncherSum(sum, async () => ({ cause: "cannot-run", detail: "no recorded checksum" }))).rejects.toMatchObject({ launchRefused: true });
+    await expect(checkLauncherSum(sum, async () => null)).resolves.toBeUndefined();
+  });
+
+  windowsOnly("passes the CLI its environment on the bootstrap line, where the guardian has none of it", async () => {
+    const session = await spawnManagedProcess({
+      file: process.execPath, args: ["-e", "console.log('var:'+process.env.SA_REVIEW_181);process.stdin.resume();"],
+      cwd: await directory(), exitGraceMs: 0, env: { ...process.env, SA_REVIEW_181: "on the line" },
+    });
+    sessions.push(session); session.stderr.resume();
+    const text = await new Promise<string>((done, fail) => {
+      let out = "";
+      session.stdout.on("data", (chunk: Buffer) => { out += chunk.toString(); if (out.includes("\n")) done(out); });
+      setTimeout(() => fail(new Error("the CLI printed nothing")), 15_000);
+    });
+    expect(text.trim()).toBe("var:on the line");
+  }, 30_000);
+});
+
+// Last in this file: it rebuilds the launcher, and this file's source run pinned the earlier build's sum.
+describe("the built driver checks the launcher against the sum it loaded (review 181 C1, PO-13)", () => {
+  windowsOnly("refuses a second spawn after the launcher is rebuilt under a running post office", async () => {
+    const built = join(process.cwd(), "dist", "v2", "contain");
+    const driver = await import(pathToFileURL(join(built, "windows.js")).href) as typeof import("./windows.js");
+    const sums = await import(pathToFileURL(join(built, "checksums.js")).href) as typeof import("./checksums.js");
+    expect(sums.LAUNCHER_SUM).toMatch(/^[0-9a-f]{64}$/); // `npm run build` wrote it.
+    expect(await sums.verifyLauncher()).toBeNull();
+    const first = await driver.spawnManagedProcess({ file: process.execPath, args: ["-e", "process.stdin.resume();setInterval(()=>{},1000);"], cwd: await directory(), exitGraceMs: 0 });
+    sessions.push(first); first.stdout.resume(); first.stderr.resume();
+    execFileSync(process.execPath, [join(process.cwd(), "scripts", "build-windows-launcher.mjs")], { stdio: "ignore", windowsHide: true });
+    const record = JSON.parse(await readFile(packagedSupervisor().record, "utf8")) as { sha256: string };
+    expect(record.sha256).not.toBe(sums.LAUNCHER_SUM); // csc stamps each build.
+    expect(await sums.verifyLauncher()).toEqual({ cause: "changed", file: sums.LAUNCHER });
+    await expect(driver.spawnManagedProcess({ file: process.execPath, args: ["-e", ""], cwd: await directory() })).rejects.toMatchObject({ containmentFailed: true });
+  }, 120_000);
 });
