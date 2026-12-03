@@ -133,28 +133,42 @@ export function stripRow(view: ArmyView, right: Row = []): Row {
   return done(stripAt([], "tag", ascii, last[last.length - 1], false));
 }
 
+/** Cells for each field when they share `total`: one cell at a time to the fields still short, so none starves. */
+function share(lens: number[], total: number): number[] {
+  const out = lens.map(() => 0);
+  let left = Math.max(total, 0);
+  while (left > 0 && out.some((o, i) => o < lens[i])) {
+    for (let i = 0; i < lens.length && left > 0; i++) if (out[i] < lens[i]) { out[i]++; left--; }
+  }
+  return out;
+}
+/** t cut to n cells with an ellipsis (n of 1 leaves just the ellipsis). */
+const clipTo = (t: string, n: number): string => (cells(t) <= n ? t : n <= 1 ? "…" : takeCells(t, n - 1) + "…");
+
 /**
  * HOST-4: from 50 columns one line, name · id · model · queue count with the state on the right;
- * below 50, two lines: name and state, then id and model with the queue count, the model cut by an ellipsis.
+ * below 50, two lines: name and state, then id, model and the queue count. The state and a whole queue count
+ * (zero too) are reserved first; the name, id and model share what is left, each budgeted on its own.
  */
 export function headerRows(s: Soldier, w: number, ascii = false): Row[] {
   const look = STATES[s.state];
-  const name = safeText(s.name), id = safeText(s.id), model = safeText(s.model);
-  const queue = s.queued > 0 ? ` · ${s.queued} queued` : "";
   // The chosen profile is measured before padding: ASCII turns wide characters into one cell each.
   const prof = (t: string): string => (ascii ? toAscii(t) : t);
+  const name = prof(safeText(s.name)), id = prof(safeText(s.id)), model = prof(safeText(s.model));
+  const queue = `${s.queued} queued`;
   const state: Row = [seg(look.glyph, look.tone, look.bold), seg(" "), seg(`${look.word} `, look.tone, look.bold)];
-  const lead: Row = [seg(" "), seg(prof(name), s.colour, true)];
   const done = (r: Row): Row => asciiRow(r, ascii);
-  const m = prof(model);
-  const clipModel = (room: number): string => (cells(m) > room ? takeCells(m, Math.max(1, room) - 1) + "…" : m);
+  const sep = " · ";
   if (w >= 50) {
-    // The model gives way first, so the id, the queue count and the state stay whole.
-    const fixed = rowWidth(lead) + cells(` · ${prof(id)} · ${queue}`) + rowWidth(state) + 1;
-    const left: Row = [...lead, seg(` · ${prof(id)} · ${clipModel(Math.max(4, w - fixed))}${queue}`, "dm")];
-    return [done(lr(left, asciiRow(state, ascii), w))];
+    // Leading space, three separators, the queue count, the state and one gap are fixed.
+    const room = w - 1 - 3 * cells(sep) - cells(queue) - rowWidth(state) - 1;
+    const [n, i, m] = share([cells(name), cells(id), cells(model)], room);
+    const left: Row = [seg(" "), seg(clipTo(name, n), s.colour, true), seg(`${sep}${clipTo(id, i)}${sep}${clipTo(model, m)}${sep}${queue}`, "dm")];
+    return [done(lr(left, state, w))];
   }
-  const room = Math.max(4, w - cells(prof(id)) - cells(queue) - 5);
-  const cut = clipModel(room);
-  return [lr(lead, asciiRow(state, ascii), w), fit([seg(" "), seg(`${prof(id)} · ${cut}${queue}`, "dm")], w)].map(done);
+  const nameRoom = w - 1 - rowWidth(state) - 1;
+  const [i, m] = share([cells(id), cells(model)], w - 1 - 2 * cells(sep) - cells(queue));
+  const first: Row = [seg(" "), seg(clipTo(name, nameRoom), s.colour, true)];
+  const second: Row = [seg(" "), seg(`${clipTo(id, i)}${sep}${clipTo(model, m)}${sep}${queue}`, "dm")];
+  return [lr(first, state, w), fit(second, w)].map(done);
 }
