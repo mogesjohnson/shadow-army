@@ -1,11 +1,14 @@
 import { execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { link, lstat, mkdtemp, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { renameSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
-import { DEFAULT_EXIT_GRACE_MS, endWindowsProcess, exitGraceFor, listingFrom, openSweepSession, ownedByCurrentUser, packagedSupervisor, probeWindowsProcess, spawnManagedProcess, supervisorBinary, SUPERVISOR_SOURCE_SHA256, systemDirectoryOf, systemPowerShell, windowsLeft, type ManagedProcess, type TreeListing } from "./windows.js";
+import { createConnection, type AddressInfo, type Socket } from "node:net";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { checkLauncherSum, controlListener, guardianEnvironment, type ControlEvent } from "./windows.js";
+import { DEFAULT_EXIT_GRACE_MS, endWindowsProcess, exitGraceFor, listingFrom, openSweepSession, ownedByCurrentUser, packagedSupervisor, probeWindowsProcess, spawnManagedProcess, supervisorBinary, GUARDIAN_SOURCE, systemDirectoryOf, systemPowerShell, windowsLeft, type ManagedProcess, type TreeListing } from "./windows.js";
 
 // These drive the Windows supervisor itself; the shared windowsOnly also runs on Linux since M1b-15.
 const windowsOnly = it.runIf(process.platform === "win32");
@@ -271,41 +274,49 @@ describe("reading the supervisor's listing reply (PO-11)", () => {
 describe("the packaged Windows launcher (PO-19, checked before every launch as PO-14 steps 1 and 2 say)", () => {
   const hashOf = (bytes: string | Buffer) => createHash("sha256").update(bytes).digest("hex");
   // A launcher and record as the build writes them, in a folder of the test's own.
+  const launcher = (files: Parameters<typeof supervisorBinary>[0]) => supervisorBinary(files);
   const packaged = async (bytes = "MZ launcher", ...record: unknown[]) => {
     const folder = await directory();
-    const files = { binary: join(folder, "shadow-supervisor.exe"), record: join(folder, "shadow-supervisor.json") };
+    const files = { binary: join(folder, "shadow-supervisor.exe"), record: join(folder, "shadow-supervisor.json"), source: join(folder, "SaContain.cs") };
+    await writeFile(files.source, "cs");
     await writeFile(files.binary, bytes);
-    await writeFile(files.record, JSON.stringify(record.length ? record[0] : { source: SUPERVISOR_SOURCE_SHA256, sha256: hashOf(bytes) }));
+    await writeFile(files.record, JSON.stringify(record.length ? record[0] : { from: GUARDIAN_SOURCE, source: hashOf("cs"), sha256: hashOf(bytes) }));
     return files;
   };
 
-  it("accepts the launcher its record names, built from this source", async () => {
+  it("accepts the launcher its record names, built from the guardian's source", async () => {
     const files = await packaged();
-    expect(await supervisorBinary(files)).toBe(files.binary);
+    expect(await launcher(files)).toBe(files.binary);
+  });
+
+  it("refuses a launcher built from older source than the checkout's", async () => {
+    const files = await packaged();
+    await writeFile(files.source, "cs edited");
+    await expect(launcher(files)).rejects.toThrow(/built from an older native\/windows\/SaContain\.cs/);
   });
 
   it("refuses a missing launcher or record, and writes or compiles nothing in their place", async () => {
     const files = await packaged();
     await rm(files.binary);
-    await expect(supervisorBinary(files)).rejects.toThrow(/no soldier can start: the packaged launcher .*shadow-supervisor\.exe is missing/);
-    expect(await readdir(dirname(files.binary))).toEqual(["shadow-supervisor.json"]);
+    await expect(launcher(files)).rejects.toThrow(/no soldier can start: the packaged launcher .*shadow-supervisor\.exe is missing/);
+    expect((await readdir(dirname(files.binary))).sort()).toEqual(["SaContain.cs", "shadow-supervisor.json"]);
     const other = await packaged();
     await rm(other.record);
-    await expect(supervisorBinary(other)).rejects.toThrow(/shadow-supervisor\.json is missing/);
-    expect(await readdir(dirname(other.binary))).toEqual(["shadow-supervisor.exe"]);
+    await expect(launcher(other)).rejects.toThrow(/shadow-supervisor\.json is missing/);
+    expect((await readdir(dirname(other.binary))).sort()).toEqual(["SaContain.cs", "shadow-supervisor.exe"]);
   });
 
   it("refuses an altered launcher, a record for other source, and a record that names no hash", async () => {
     const altered = await packaged();
     await writeFile(altered.binary, "MZ planted");
-    await expect(supervisorBinary(altered)).rejects.toThrow(/does not match its recorded SHA-256/);
-    await expect(supervisorBinary(await packaged("MZ old", { source: "0".repeat(64), sha256: hashOf("MZ old") }))).rejects.toThrow(/built from other source/);
-    for (const record of [null, [], { source: SUPERVISOR_SOURCE_SHA256 }, { source: SUPERVISOR_SOURCE_SHA256, sha256: "X".repeat(64) }]) {
-      await expect(supervisorBinary(await packaged("MZ launcher", record))).rejects.toThrow(/built from other source|names no SHA-256/);
+    await expect(launcher(altered)).rejects.toThrow(/does not match its recorded SHA-256/);
+    await expect(launcher(await packaged("MZ old", { source: "0".repeat(64), sha256: hashOf("MZ old") }))).rejects.toThrow(/built from other source/);
+    for (const record of [null, [], { from: "supervisor.cs", sha256: hashOf("MZ launcher") }, { from: GUARDIAN_SOURCE }, { from: GUARDIAN_SOURCE, sha256: "X".repeat(64) }]) {
+      await expect(launcher(await packaged("MZ launcher", record))).rejects.toThrow(/built from other source|names no SHA-256/);
     }
     const unreadable = await packaged();
     await writeFile(unreadable.record, "{");
-    await expect(supervisorBinary(unreadable)).rejects.toThrow(/is not readable JSON/);
+    await expect(launcher(unreadable)).rejects.toThrow(/is not readable JSON/);
   });
 
   it("refuses a launcher or record behind a link or junction", async () => {
@@ -313,15 +324,43 @@ describe("the packaged Windows launcher (PO-19, checked before every launch as P
     const linked = await directory();
     const files = { binary: join(linked, "shadow-supervisor.exe"), record: real.record };
     await symlink(await directory(), files.binary, "junction"); // Needs no privilege on Windows.
-    await expect(supervisorBinary(files)).rejects.toThrow(/is not a plain file/);
-    await expect(supervisorBinary({ binary: real.binary, record: files.binary })).rejects.toThrow(/is not a plain file/);
+    await expect(launcher(files)).rejects.toThrow(/is not a plain file/);
+    await expect(launcher({ binary: real.binary, record: files.binary })).rejects.toThrow(/is not a plain file/);
   });
 
   // The launcher only: the sweep helper's Add-Type predates this PR (PO-16), a separate build note.
   it("has no run-time launcher compile left in the module (PO-19)", async () => {
     const source = await readFile(new URL("./windows.ts", import.meta.url), "utf8");
     expect(source).not.toMatch(/OutputAssembly|mkdtemp|writeFile/); // It writes no file at all.
-    expect(packagedSupervisor().binary).toMatch(/[\\/]dist[\\/]native[\\/]windows[\\/]shadow-supervisor\.exe$/);
+    expect(source).not.toMatch(/SUPERVISOR_SOURCE|CreateJobObject/); // The guardian's C# is no longer a string (VER-6).
+    const files = packagedSupervisor();
+    expect(files.binary).toMatch(/[\\/]dist[\\/]native[\\/]windows[\\/]shadow-supervisor\.exe$/);
+    expect([files.script, files.dll]).toEqual([join(dirname(files.binary), "sa-contain.ps1"), join(dirname(files.binary), "SaContain.dll")]);
+  });
+
+  it("builds the launcher's record from the guardian's own source file (PO-19)", async () => {
+    const build = await import(pathToFileURL(join(process.cwd(), "scripts", "build-windows-launcher.mjs")).href);
+    expect(build.GUARDIAN_SOURCE).toBe(GUARDIAN_SOURCE);
+    expect((await lstat(join(process.cwd(), ...GUARDIAN_SOURCE.split("/")))).isFile()).toBe(true);
+  });
+
+  it("moves a running launcher aside before it puts the new one in place (Claude review 178 C1)", async () => {
+    const { replaceLauncher } = await import(pathToFileURL(join(process.cwd(), "scripts", "build-windows-launcher.mjs")).href);
+    const folder = await directory();
+    const target = join(folder, "shadow-supervisor.exe"), built = join(folder, "new.exe");
+    await writeFile(target, "MZ running"); await writeFile(built, "MZ new");
+    const calls: string[] = [];
+    const short = (path: string) => path.slice(folder.length + 1).replace(/old-.*/, "old-*");
+    // A running exe, as on Windows: it can be renamed, but deleting it fails (EPERM).
+    const rename = (from: string, to: string) => { calls.push(`rename ${short(from)} -> ${short(to)}`); renameSync(from, to); };
+    const remove = (path: string) => { calls.push(`remove ${short(path)}`); throw Object.assign(new Error("EPERM"), { code: "EPERM" }); };
+    replaceLauncher(built, target, { rename, remove });
+    expect(calls).toEqual(["rename shadow-supervisor.exe -> shadow-supervisor.exe.old-*", "rename new.exe -> shadow-supervisor.exe", "remove shadow-supervisor.exe.old-*"]);
+    expect(await readFile(target, "utf8")).toBe("MZ new");
+    const left = (await readdir(folder)).filter((name) => name.includes(".old-"));
+    expect(left).toHaveLength(1); // Still running: left for the next build.
+    replaceLauncher(built, target, { rename: () => {}, remove: (path: string) => { calls.push(`next ${short(path)}`); } });
+    expect(calls.at(-2)).toBe("next shadow-supervisor.exe.old-*"); // The next build deletes the one left.
   });
 
   windowsOnly("runs containment from the built, checked package launcher, which still kills the whole tree", async () => {
@@ -497,4 +536,116 @@ describe("the owner check's file identity (C6)", () => {
     expect(await ownedByCurrentUser("x", read, answering("owned 7 9007199254740992"))).toBe(true);
     expect(await ownedByCurrentUser("x", { dev: 7n, ino: 2n ** 64n - 1n }, answering(`owned 7 ${2n ** 64n - 1n}`))).toBe(true);
   });
+});
+
+describe("the guardian's control connection (PO-19 and PO-2: one connection per nonce; review 181 C3 and C5)", () => {
+  const nonce = "a".repeat(64);
+  const listeners: ReturnType<typeof controlListener>[] = [];
+  afterEach(() => { for (const listener of listeners.splice(0)) listener.close(); });
+  async function listening(events: ControlEvent[]) {
+    const listener = controlListener(nonce, (event) => events.push(event));
+    listeners.push(listener);
+    await new Promise<void>((done) => listener.server.listen(0, "127.0.0.1", done));
+    return { listener, port: (listener.server.address() as AddressInfo).port };
+  }
+  const connect = (port: number) => new Promise<Socket>((done, fail) => {
+    const socket = createConnection(port, "127.0.0.1", () => done(socket));
+    socket.once("error", fail);
+  });
+  const closed = (socket: Socket) => new Promise<boolean>((done) => {
+    if (socket.destroyed) { done(true); return; }
+    socket.once("close", () => done(true)); socket.resume();
+    setTimeout(() => done(false), 5_000).unref();
+  });
+  const hello = (value?: string) => `${JSON.stringify({ kind: "hello", ...(value === undefined ? {} : { nonce: value }) })}\n`;
+
+  it("closes a peer with a missing or wrong nonce, then accepts the guardian with the right one", async () => {
+    const events: ControlEvent[] = [];
+    const { listener, port } = await listening(events);
+    const missing = await connect(port); missing.write(hello());
+    const wrong = await connect(port); wrong.write(hello("b".repeat(64)));
+    expect(await closed(missing)).toBe(true);
+    expect(await closed(wrong)).toBe(true);
+    expect(listener.control).toBeUndefined();
+    const guardian = await connect(port);
+    guardian.write(`${hello(nonce)}${JSON.stringify({ kind: "exited", code: 0 })}\n`);
+    await vi.waitFor(() => expect(events).toEqual([{ kind: "exited", code: 0 }]));
+    expect(listener.control).toBeDefined();
+    guardian.destroy();
+  });
+
+  it("refuses the spent nonce: a peer that presents it after the guardian gets nothing", async () => {
+    const events: ControlEvent[] = [];
+    const { listener, port } = await listening(events);
+    const late = await connect(port); // Connected before the guardian, so the listener's close can't stop it.
+    const guardian = await connect(port); guardian.write(hello(nonce));
+    await vi.waitFor(() => expect(listener.control).toBeDefined());
+    late.on("error", () => {}); late.write(`${hello(nonce)}${JSON.stringify({ kind: "started", pid: 1 })}\n`);
+    expect(await closed(late)).toBe(true);
+    await expect(connect(port)).rejects.toThrow(); // The listener stopped once the nonce was spent.
+    expect(events).toEqual([]);
+    guardian.destroy();
+  }, 15_000); // Windows retries a refused loopback connection for about two seconds.
+
+  it("destroys a peer that never says hello once the guardian authenticates, and on close", async () => {
+    const { port } = await listening([]);
+    const idle = await connect(port);
+    const guardian = await connect(port); guardian.write(hello(nonce));
+    expect(await closed(idle)).toBe(true);
+    guardian.destroy();
+    const second = await listening([]);
+    const waiting = await connect(second.port);
+    await new Promise((done) => setTimeout(done, 100)); // Accepted by the server before the launch fails.
+    second.listener.close(); // A failed or cancelled start.
+    expect(await closed(waiting)).toBe(true);
+  });
+});
+
+describe("the guardian's environment and the launcher's loaded sum (review 181 C1 and C2)", () => {
+  it("gives the guardian only what Windows and .NET need, nothing of the CLI's", () => {
+    const env = guardianEnvironment({ SystemRoot: "C:\\Windows", TEMP: "C:\\t", ANTHROPIC_API_KEY: "secret", Path: "C:\\bin", HOME: undefined });
+    expect(env).toEqual({ SystemRoot: "C:\\Windows", TEMP: "C:\\t" });
+  });
+
+  it("fails a launcher that differs from the loaded sum as a containment failure, and refuses one with no sum", async () => {
+    const sum = "c".repeat(64);
+    let asked: unknown;
+    const changed = checkLauncherSum(sum, async (options) => { asked = options?.sums; return { cause: "changed", file: "x" }; });
+    await expect(changed).rejects.toMatchObject({ containmentFailed: true });
+    expect(Object.values(asked as Record<string, string>)).toEqual([sum]);
+    await expect(checkLauncherSum(sum, async () => ({ cause: "cannot-run", detail: "no recorded checksum" }))).rejects.toMatchObject({ launchRefused: true });
+    await expect(checkLauncherSum(sum, async () => null)).resolves.toBeUndefined();
+  });
+
+  windowsOnly("passes the CLI its environment on the bootstrap line, where the guardian has none of it", async () => {
+    const session = await spawnManagedProcess({
+      file: process.execPath, args: ["-e", "console.log('var:'+process.env.SA_REVIEW_181);process.stdin.resume();"],
+      cwd: await directory(), exitGraceMs: 0, env: { ...process.env, SA_REVIEW_181: "on the line" },
+    });
+    sessions.push(session); session.stderr.resume();
+    const text = await new Promise<string>((done, fail) => {
+      let out = "";
+      session.stdout.on("data", (chunk: Buffer) => { out += chunk.toString(); if (out.includes("\n")) done(out); });
+      setTimeout(() => fail(new Error("the CLI printed nothing")), 15_000);
+    });
+    expect(text.trim()).toBe("var:on the line");
+  }, 30_000);
+});
+
+// Last in this file: it rebuilds the launcher, and this file's source run pinned the earlier build's sum.
+describe("the built driver checks the launcher against the sum it loaded (review 181 C1, PO-13)", () => {
+  windowsOnly("refuses a second spawn after the launcher is rebuilt under a running post office", async () => {
+    const built = join(process.cwd(), "dist", "v2", "contain");
+    const driver = await import(pathToFileURL(join(built, "windows.js")).href) as typeof import("./windows.js");
+    const sums = await import(pathToFileURL(join(built, "checksums.js")).href) as typeof import("./checksums.js");
+    expect(sums.LAUNCHER_SUM).toMatch(/^[0-9a-f]{64}$/); // `npm run build` wrote it.
+    expect(await sums.verifyLauncher()).toBeNull();
+    const first = await driver.spawnManagedProcess({ file: process.execPath, args: ["-e", "process.stdin.resume();setInterval(()=>{},1000);"], cwd: await directory(), exitGraceMs: 0 });
+    sessions.push(first); first.stdout.resume(); first.stderr.resume();
+    execFileSync(process.execPath, [join(process.cwd(), "scripts", "build-windows-launcher.mjs")], { stdio: "ignore", windowsHide: true });
+    const record = JSON.parse(await readFile(packagedSupervisor().record, "utf8")) as { sha256: string };
+    expect(record.sha256).not.toBe(sums.LAUNCHER_SUM); // csc stamps each build.
+    expect(await sums.verifyLauncher()).toEqual({ cause: "changed", file: sums.LAUNCHER });
+    await expect(driver.spawnManagedProcess({ file: process.execPath, args: ["-e", ""], cwd: await directory() })).rejects.toMatchObject({ containmentFailed: true });
+  }, 120_000);
 });

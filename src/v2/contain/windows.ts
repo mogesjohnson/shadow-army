@@ -1,14 +1,15 @@
 import { spawn, type ChildProcess, type ChildProcessWithoutNullStreams } from "node:child_process";
-import { createHash, randomUUID } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import type { BigIntStats } from "node:fs";
 import { realpath as realpathCallback } from "node:fs";
 import { access, constants, lstat, readFile, readdir, stat } from "node:fs/promises";
-import { createServer, type Socket } from "node:net";
+import { createServer, type AddressInfo, type Socket } from "node:net";
 import { release } from "node:os";
 import { delimiter, dirname, extname, isAbsolute, join, relative, resolve, sep, win32 } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { Writable, type Readable } from "node:stream";
+import { LAUNCHER, LAUNCHER_SUM, verifyLauncher } from "./checksums.js";
 import { windowsIdentity, type Identity } from "./trees.js";
 
 export interface ProcessExit { code: number | null; signal: NodeJS.Signals | null }
@@ -37,8 +38,6 @@ export interface ManagedProcess {
   kill?(): Promise<void>;
   /** CH-1: the PATH entries left out of the lookup and the child's PATH. */
   readonly droppedPath: string[];
-  /** After a confirmed close, what the driver's own cleanup left behind; a diagnostic, never a teardown failure. The Windows driver leaves nothing (PO-19: no temp folder); other drivers may set it. */
-  readonly cleanupDiagnostic?: string;
 }
 
 /**
@@ -65,6 +64,8 @@ export function listingFrom(event: { processes?: unknown; unverified?: unknown; 
 
 /** How long a listing may take before it is reported incomplete. */
 const LIST_TIMEOUT_MS = 10_000;
+/** PO-2: the post office listens for its guardians on the loopback address only. */
+const LOOPBACK = "127.0.0.1";
 
 /** The supervisor names a process by its pid and exact creation time, a FILETIME sent as a string (PO-11). */
 const identityFrom = (value: unknown): Identity | undefined => {
@@ -237,6 +238,85 @@ function windowsCommand(file: string, args: string[], env: NodeJS.ProcessEnv): {
   return { file: comspec, commandLine: `${windowsArgument(comspec)} /d /s /v:off /c "${command}"` };
 }
 
+export type ControlEvent = { nonce?: string; kind?: string; pid?: number; code?: number; message?: string; id?: string; guardian?: unknown; processes?: unknown; unverified?: unknown };
+
+/**
+ * PO-19 and PO-2: the loopback listener a guardian connects back to, one connection per nonce. A socket's first
+ * line must be the guardian's hello with this launch's nonce; any other first line, a hello once the nonce is spent,
+ * or 16 KiB without a line closes that socket. Accepted sockets that have not said hello are tracked, and destroyed
+ * once the guardian authenticates and when the launch closes the listener (review 181 C3). Exported for its tests.
+ */
+export function controlListener(nonce: string, onEvent: (event: ControlEvent) => void) {
+  let control: Socket | undefined;
+  const pending = new Set<Socket>();
+  const dropPending = () => { for (const socket of pending) socket.destroy(); pending.clear(); };
+  const server = createServer((socket) => {
+    if (control) { socket.destroy(); return; } // The nonce is spent.
+    pending.add(socket);
+    socket.once("close", () => pending.delete(socket));
+    let buffer = "";
+    let authenticated = false;
+    socket.setEncoding("utf8");
+    socket.on("error", () => {});
+    socket.on("data", (data: string) => {
+      buffer += data;
+      // A listing of a large tree is one long line; only an unauthenticated peer is held to 16 KiB.
+      if (buffer.length > (authenticated ? 4_194_304 : 16_384)) { socket.destroy(); return; }
+      for (let end; (end = buffer.indexOf("\n")) >= 0;) {
+        const line = buffer.slice(0, end); buffer = buffer.slice(end + 1);
+        let event: ControlEvent;
+        try { event = JSON.parse(line); } catch { socket.destroy(); return; }
+        if (!authenticated) {
+          if (control || event.kind !== "hello" || event.nonce !== nonce) { socket.destroy(); return; }
+          authenticated = true; control = socket; pending.delete(socket); dropPending(); server.close();
+          continue;
+        }
+        onEvent(event);
+      }
+    });
+  });
+  return {
+    server,
+    get control() { return control; },
+    /** Ends the guardian's connection, every peer that never said hello, and the listener. */
+    close() { control?.destroy(); dropPending(); server.close(); },
+  };
+}
+
+/** The environment's set values only: the bootstrap line's `env` holds strings (SaContain.cs refuses anything else). */
+const definedEntries = (env: NodeJS.ProcessEnv): Record<string, string> =>
+  Object.fromEntries(Object.entries(env).filter((entry): entry is [string, string] => typeof entry[1] === "string"));
+
+/** What the guardian itself needs from Windows and the .NET runtime; nothing of the CLI's (review 181 C2). */
+const GUARDIAN_ENV = /^(?:systemroot|systemdrive|windir|temp|tmp|comspec|pathext|number_of_processors|processor_architecture)$/i;
+
+/** The guardian's own environment, taken from the soldier's: the CLI's whole environment goes on the bootstrap line (PO-19). */
+export function guardianEnvironment(env: NodeJS.ProcessEnv): Record<string, string> {
+  return Object.fromEntries(Object.entries(definedEntries(env)).filter(([name]) => GUARDIAN_ENV.test(name)));
+}
+
+/** A source run (vitest, tsx) has no built `sa-launcher:` sum, so it pins the checked record's at its first launch. */
+const RUNS_FROM_SOURCE = fileURLToPath(import.meta.url).endsWith(".ts");
+let pinnedSourceSum: string | undefined;
+/** The sum this process holds for the launcher: the built literal, or in a source run the first launch's record. */
+const heldLauncherSum = (recorded: string) => LAUNCHER_SUM ?? (RUNS_FROM_SOURCE ? (pinnedSourceSum ??= recorded) : undefined);
+
+/**
+ * PO-13 and PO-14 step 2 before each guardian spawn (review 181 C1): the launcher against the sum this process
+ * loaded, the `sa-launcher:` literal the build wrote into checksums.js, never a fresh import. A launcher rebuilt
+ * or updated under a running post office no longer matches: the start fails as a containment failure, with no
+ * process started, so PO-15 drops the earlier pass. A source run pins the record's sum at its first launch, so a
+ * rebuild under it fails the same way. A build with no recorded sum is a refused start.
+ */
+export async function checkLauncherSum(held: string | undefined = LAUNCHER_SUM, verify: typeof verifyLauncher = verifyLauncher): Promise<void> {
+  const failure = await verify({ sums: held ? { [LAUNCHER]: held } : {} });
+  if (!failure) return;
+  if (failure.cause === "changed") {
+    throw Object.assign(new Error(`the Windows launcher ${LAUNCHER} changed since this post office loaded its checksum; restart Shadow Army to use the new build`), { containmentFailed: true });
+  }
+  throw refuse(new Error(`No containment on Windows: ${"detail" in failure && failure.detail ? failure.detail : `${LAUNCHER} failed its checksum check`}`));
+}
+
 async function spawnWindows(options: ManagedProcessOptions): Promise<ManagedProcess> {
   // C10 (#123): every setup step can resume after the abort, so each one checks before the next and nothing is spawned.
   const stopIfCancelled = () => { if (options.signal?.aborted) throw new Error("the launch was cancelled"); };
@@ -249,12 +329,12 @@ async function spawnWindows(options: ManagedProcessOptions): Promise<ManagedProc
   let command: ReturnType<typeof windowsCommand>;
   try { command = windowsCommand(executable, options.args ?? [], env); } catch (error) { throw refuse(error); }
   const exitGraceMs = exitGraceFor(options);
-  const pipeName = `shadow-army-${randomUUID()}`;
-  const token = randomUUID();
+  // PO-19: a one-time nonce of 32 random bytes; the guardian presents it on its connection back over loopback (PO-2).
+  const nonce = randomBytes(32).toString("hex");
   // PO-19: the packaged launcher, checked on every launch; a missing or altered one is a refused start (C11), before any process exists.
-  const supervisor = await supervisorBinary().catch((error: unknown) => { throw refuse(error); });
+  const { binary: supervisor, sha256: recorded } = await checkedSupervisor().catch((error: unknown) => { throw refuse(error); });
+  await checkLauncherSum(heldLauncherSum(recorded));
   stopIfCancelled();
-  let control: Socket | undefined;
   let treeClosed = false;
   let rootPid: number | undefined;
   let guardian: Identity | undefined;
@@ -272,49 +352,33 @@ async function spawnWindows(options: ManagedProcessOptions): Promise<ManagedProc
   const cancel = () => failed(new Error("the launch was cancelled"));
   options.signal?.addEventListener("abort", cancel, { once: true });
   if (options.signal?.aborted) cancel();
-  const server = createServer((socket) => {
-    let buffer = "";
-    let authenticated = false;
-    socket.setEncoding("utf8");
-    socket.on("error", () => {});
-    socket.on("data", (data: string) => {
-      buffer += data;
-      // A listing of a large tree is one long line; only an unauthenticated peer is held to 16 KiB.
-      if (buffer.length > (authenticated ? 4_194_304 : 16_384)) { socket.destroy(); return; }
-      for (let end; (end = buffer.indexOf("\n")) >= 0;) {
-        const line = buffer.slice(0, end); buffer = buffer.slice(end + 1);
-        let event: { token?: string; kind?: string; pid?: number; code?: number; message?: string; id?: string; guardian?: unknown; processes?: unknown; unverified?: unknown };
-        try { event = JSON.parse(line); } catch { socket.destroy(); return; }
-        if (!authenticated) {
-          if (control || event.token !== token) { socket.destroy(); return; }
-          authenticated = true; control = socket;
-        }
-        if (event.kind === "started" && typeof event.pid === "number") {
-          rootPid = event.pid;
-          guardian = identityFrom(event.guardian);
-          started();
-        } else if (event.kind === "list" && typeof event.id === "string") {
-          const waiting = listings.get(event.id);
-          listings.delete(event.id);
-          if (!waiting) continue;
-          const listing = listingFrom(event, lastVerified);
-          if (listing.status === "listed") lastVerified = listing.processes;
-          waiting(listing);
-        }
-        else if (event.kind === "exited") settleExit({ code: event.code ?? null, signal: null });
-        else if (event.kind === "closed") treeClosed = true;
-        else if (event.kind === "error") failed(new Error(event.message ?? "Windows process containment failed"));
-      }
-    });
+  const link = controlListener(nonce, (event) => {
+    if (event.kind === "started" && typeof event.pid === "number") {
+      rootPid = event.pid;
+      guardian = identityFrom(event.guardian);
+      started();
+    } else if (event.kind === "list" && typeof event.id === "string") {
+      const waiting = listings.get(event.id);
+      listings.delete(event.id);
+      if (!waiting) return;
+      const listing = listingFrom(event, lastVerified);
+      if (listing.status === "listed") lastVerified = listing.processes;
+      waiting(listing);
+    }
+    else if (event.kind === "exited") settleExit({ code: event.code ?? null, signal: null });
+    else if (event.kind === "closed") treeClosed = true;
+    else if (event.kind === "error") failed(new Error(event.message ?? "Windows process containment failed"));
   });
+  const { server } = link;
   const endedOrIncomplete = (): TreeListing => treeClosed ? { status: "ended" }
     : { status: "incomplete", reason: "Windows supervisor stopped without confirming the tree ended", lastVerified };
   let child: ChildProcessWithoutNullStreams | undefined;
   try {
-    await new Promise<void>((done, fail) => { server.once("error", fail); server.listen(`\\\\.\\pipe\\${pipeName}`, done); });
+    await new Promise<void>((done, fail) => { server.once("error", fail); server.listen(0, LOOPBACK, done); });
+    const { port } = server.address() as AddressInfo;
     stopIfCancelled();
-    child = spawn(supervisor, [], {
-      cwd: options.cwd, env, windowsHide: true, stdio: "pipe",
+    child = spawn(supervisor, ["guard"], {
+      cwd: options.cwd, env: guardianEnvironment(env), windowsHide: true, stdio: "pipe",
     });
     const wrapper = child;
     let diagnostic = "";
@@ -332,32 +396,35 @@ async function spawnWindows(options: ManagedProcessOptions): Promise<ManagedProc
       failed(new Error(`Windows supervisor exited before launch${diagnostic ? `: ${diagnostic}` : ""}`));
       done();
     }));
-    wrapper.stdin.write(`${JSON.stringify({ ...command, cwd: options.cwd, pipeName, token, exitGraceMs, ...(options.listDelayMs ? { listDelayMs: options.listDelayMs } : {}) })}\n`);
+    // PO-19: the CLI's environment travels on the bootstrap line, not by inheritance (review 181 C2).
+    const bootstrap = { ...command, cwd: options.cwd, env: definedEntries(env), host: LOOPBACK, port, nonce, exitGraceMs, ...(options.listDelayMs ? { listDelayMs: options.listDelayMs } : {}) };
+    // Review 181 C4: a bootstrap line that can't be written fails the start now, not after the 15-second timer.
+    wrapper.stdin.write(`${JSON.stringify(bootstrap)}\n`, (error) => { if (error) failed(new Error(`could not send the Windows supervisor its bootstrap line: ${error.message}`)); });
     const launchTimer = setTimeout(() => failed(new Error(`Windows supervisor did not launch within 15 seconds${diagnostic ? `: ${diagnostic}` : ""}`)), 15_000);
     try { await ready; } finally { clearTimeout(launchTimer); options.signal?.removeEventListener("abort", cancel); }
     wrapper.stderr.off("data", captureDiagnostic);
     let closing: Promise<void> | undefined;
     const close = ({ grace = true }: { grace?: boolean } = {}) => {
-      if (closing && !grace) control?.write("kill\n"); // Escalates a graceful close in progress.
+      if (closing && !grace) link.control?.write("kill\n"); // Escalates a graceful close in progress.
       return closing ??= closeOnce(grace);
     };
     const closeOnce = async (grace: boolean) => {
       // The supervisor may wait up to a grace for EOF to reach a CLI that is not reading,
       // then the grace itself, then its tree-empty wait; this timer is only the last resort.
       const killed = setTimeout(() => wrapper.kill(), (grace ? 2 * exitGraceMs : 0) + 15_000);
-      if (!grace) control?.write("kill\n");
+      if (!grace) link.control?.write("kill\n");
       wrapper.stdin.end();
-      if (grace) control?.write("close\n");
-      try { await wrapperClosed; } finally { clearTimeout(killed); control?.destroy(); server.close(); }
+      if (grace) link.control?.write("close\n");
+      try { await wrapperClosed; } finally { clearTimeout(killed); link.close(); }
       if (!treeClosed) throw new Error("Windows supervisor ended without confirming session process-tree cleanup");
     };
     return {
       pid: rootPid!, stdin: wrapper.stdin, stdout: wrapper.stdout, stderr: wrapper.stderr, exited, guardian, droppedPath: dropped,
       list() {
         if (ended || treeClosed) return Promise.resolve(endedOrIncomplete());
-        if (!control || control.destroyed) return Promise.resolve({ status: "incomplete", reason: "Windows supervisor control pipe is closed", lastVerified });
+        if (!link.control || link.control.destroyed) return Promise.resolve({ status: "incomplete", reason: "Windows supervisor control pipe is closed", lastVerified });
         const id = String(++listSequence);
-        const socket = control;
+        const socket = link.control;
         return new Promise<TreeListing>((done) => {
           const timer = setTimeout(() => {
             listings.delete(id);
@@ -374,7 +441,7 @@ async function spawnWindows(options: ManagedProcessOptions): Promise<ManagedProc
     };
   } catch (error) {
     options.signal?.removeEventListener("abort", cancel);
-    control?.destroy(); server.close();
+    link.close();
     if (child && child.exitCode === null) {
       child.kill();
       await new Promise<void>((done) => { child!.once("close", done); setTimeout(done, exitGraceMs).unref(); });
@@ -385,210 +452,41 @@ async function spawnWindows(options: ManagedProcessOptions): Promise<ManagedProc
   }
 }
 
-// Embedded in the compiled module: published dist/ needs no source-tree script or native package.
-// Compiled at `npm run build` into the package (packagedSupervisor) and checked before each launch. Bootstrap is read
-// from stdin and never passed to the CLI; session credentials cannot enter argv.
-export const SUPERVISOR_SOURCE = String.raw`
-using System;
-using System.IO;
-using System.IO.Pipes;
-using System.Text;
-using System.Threading;
-using System.Collections.Generic;
-using System.ComponentModel;
-using System.Runtime.InteropServices;
-using System.Web.Script.Serialization;
-using Microsoft.Win32.SafeHandles;
-public static class ShadowJobSupervisor {
-  [StructLayout(LayoutKind.Sequential)] struct SECURITY_ATTRIBUTES { public int nLength; public IntPtr lpSecurityDescriptor; public int bInheritHandle; }
-  [StructLayout(LayoutKind.Sequential, CharSet=CharSet.Unicode)] struct STARTUPINFO { public int cb; public string reserved, desktop, title; public int x,y,xSize,ySize,xChars,yChars,fill,flags; public short show,reserved2; public IntPtr reservedPtr,input,output,error; }
-  [StructLayout(LayoutKind.Sequential)] struct STARTUPINFOEX { public STARTUPINFO startup; public IntPtr attributes; }
-  [StructLayout(LayoutKind.Sequential)] struct PROCESS_INFORMATION { public IntPtr process,thread; public uint pid,tid; }
-  [StructLayout(LayoutKind.Sequential)] struct BASIC_LIMIT { public long processTime,jobTime; public uint flags; public UIntPtr min,max; public uint activeLimit; public UIntPtr affinity; public uint priority,scheduling; }
-  [StructLayout(LayoutKind.Sequential)] struct IO_COUNTERS { public ulong readOps,writeOps,otherOps,readBytes,writeBytes,otherBytes; }
-  [StructLayout(LayoutKind.Sequential)] struct EXTENDED_LIMIT { public BASIC_LIMIT basic; public IO_COUNTERS io; public UIntPtr processMemory,jobMemory,peakProcess,peakJob; }
-  [StructLayout(LayoutKind.Sequential)] struct ACCOUNTING { public long user,kernel,periodUser,periodKernel; public uint faults,total,active,terminated; }
-  [DllImport("kernel32.dll",SetLastError=true)] static extern IntPtr CreateJobObject(IntPtr security,string name);
-  [DllImport("kernel32.dll",SetLastError=true)] static extern bool SetInformationJobObject(IntPtr job,int kind,ref EXTENDED_LIMIT info,uint length);
-  [DllImport("kernel32.dll",SetLastError=true)] static extern bool QueryInformationJobObject(IntPtr job,int kind,out ACCOUNTING info,uint length,IntPtr result);
-  [DllImport("kernel32.dll",SetLastError=true)] static extern bool TerminateJobObject(IntPtr job,uint code);
-  [DllImport("kernel32.dll",SetLastError=true)] static extern bool CloseHandle(IntPtr handle);
-  [DllImport("kernel32.dll",SetLastError=true)] static extern bool CreatePipe(out IntPtr read,out IntPtr write,ref SECURITY_ATTRIBUTES security,uint size);
-  [DllImport("kernel32.dll",SetLastError=true)] static extern bool SetHandleInformation(IntPtr handle,uint mask,uint flags);
-  [DllImport("kernel32.dll",SetLastError=true)] static extern IntPtr GetStdHandle(int which);
-  [DllImport("kernel32.dll",SetLastError=true)] static extern bool InitializeProcThreadAttributeList(IntPtr list,int count,uint flags,ref IntPtr size);
-  [DllImport("kernel32.dll",SetLastError=true)] static extern bool UpdateProcThreadAttribute(IntPtr list,uint flags,IntPtr attribute,IntPtr value,IntPtr size,IntPtr previous,IntPtr returned);
-  [DllImport("kernel32.dll")] static extern void DeleteProcThreadAttributeList(IntPtr list);
-  [DllImport("kernel32.dll",CharSet=CharSet.Unicode,SetLastError=true)] static extern bool CreateProcess(string file,StringBuilder command,IntPtr processSecurity,IntPtr threadSecurity,bool inherit,uint flags,IntPtr env,string cwd,ref STARTUPINFOEX startup,out PROCESS_INFORMATION process);
-  [DllImport("kernel32.dll",SetLastError=true)] static extern uint ResumeThread(IntPtr thread);
-  [DllImport("kernel32.dll",SetLastError=true)] static extern uint WaitForSingleObject(IntPtr handle,uint timeout);
-  [DllImport("kernel32.dll",SetLastError=true)] static extern bool GetExitCodeProcess(IntPtr process,out uint code);
-  [DllImport("kernel32.dll",SetLastError=true)] static extern bool QueryInformationJobObject(IntPtr job,int kind,IntPtr info,uint length,IntPtr result);
-  [DllImport("kernel32.dll",SetLastError=true)] static extern IntPtr OpenProcess(uint access,bool inherit,uint pid);
-  [DllImport("kernel32.dll",SetLastError=true)] static extern bool GetProcessTimes(IntPtr process,out long creation,out long exit,out long kernel,out long user);
-  [DllImport("kernel32.dll",SetLastError=true)] static extern bool IsProcessInJob(IntPtr process,IntPtr job,out bool result);
-  [DllImport("kernel32.dll")] static extern uint GetCurrentProcessId();
-  public static int Main() { return Run(); }
-  static void Check(bool value) { if(!value) throw new Win32Exception(Marshal.GetLastWin32Error()); }
-  // JobGate keeps the job handle open while a listing reads it; WriteGate keeps report lines whole.
-  // They are separate so that teardown's reports never wait on a listing's enumeration.
-  static readonly object JobGate=new object(),WriteGate=new object(); static StreamWriter Events;
-  static void Emit(string line) { lock(WriteGate) { Events.WriteLine(line); } }
-  // PO-11: the exact creation time (FILETIME) from GetProcessTimes on a PROCESS_QUERY_LIMITED_INFORMATION
-  // handle. It is sent as a string: milliseconds can't tell a reused pid from the original, and a JSON
-  // number past 2^53 loses ticks. 0 when the process is known not to
-  // be a live member: it is gone (ERROR_INVALID_PARAMETER), it has ended (its exit time or exit code is
-  // set) or, given a job, it is not in it (its pid was reused). -1 when a query failed, so that
-  // missing evidence is never read as an absent member.
-  static long StartTimeOf(uint pid,IntPtr job) {
-    IntPtr handle=OpenProcess(0x1000,false,pid); if(handle==IntPtr.Zero) return Marshal.GetLastWin32Error()==87 ? 0 : -1;
-    try {
-      bool inside; if(job!=IntPtr.Zero) { if(!IsProcessInJob(handle,job,out inside)) return -1; if(!inside) return 0; }
-      // Termination is asynchronous: the exit code is set before the exit time, so either one means ended.
-      uint code; if(!GetExitCodeProcess(handle,out code)) return -1; if(code!=259) return 0;
-      long creation,exit,kernel,user; if(!GetProcessTimes(handle,out creation,out exit,out kernel,out user)) return -1; if(exit!=0) return 0;
-      return creation>0 ? creation : -1;
-    } finally { CloseHandle(handle); }
-  }
-  // Every live process in the job (JobObjectBasicProcessIdList), each with its identity; a pid
-  // whose identity could not be read goes to unverified instead of being dropped.
-  static List<object> JobProcesses(IntPtr job,List<uint> unverified) {
-    var found=new List<object>(); if(job==IntPtr.Zero) throw new Exception("the session job is closed");
-    for(int capacity=64;;capacity*=4) {
-      int bytes=8+capacity*IntPtr.Size; IntPtr buffer=Marshal.AllocHGlobal(bytes);
-      try {
-        if(!QueryInformationJobObject(job,3,buffer,(uint)bytes,IntPtr.Zero)) { int error=Marshal.GetLastWin32Error(); if(error==234 && capacity<65536) continue; throw new Win32Exception(error); }
-        int assigned=Marshal.ReadInt32(buffer,0),listed=Marshal.ReadInt32(buffer,4);
-        if(assigned>listed && capacity<65536) continue;
-        if(assigned>listed) throw new Exception("the job holds more processes than one listing can read");
-        for(int i=0;i<listed;i++) { uint pid=(uint)Marshal.ReadIntPtr(buffer,8+i*IntPtr.Size).ToInt64(); long start=StartTimeOf(pid,job); if(start>0) found.Add(new { pid=pid,creationTime=start.ToString(System.Globalization.CultureInfo.InvariantCulture) }); else if(start<0) unverified.Add(pid); }
-        return found;
-      } finally { Marshal.FreeHGlobal(buffer); }
-    }
-  }
-  public static int Run() {
-    IntPtr job=IntPtr.Zero,read=IntPtr.Zero,write=IntPtr.Zero,attributes=IntPtr.Zero,jobPointer=IntPtr.Zero;
-    PROCESS_INFORMATION process=new PROCESS_INFORMATION();
-    NamedPipeClientStream pipe=null; StreamWriter events=null;
-    var serializer=new JavaScriptSerializer();
-    try {
-      Stream input=Console.OpenStandardInput(); var header=new MemoryStream(); int next;
-      while((next=input.ReadByte())!=-1 && next!=10) { if(header.Length>=1048576) throw new Exception("bootstrap too large"); header.WriteByte((byte)next); }
-      var config=serializer.Deserialize<Dictionary<string,object>>(Encoding.UTF8.GetString(header.ToArray()));
-      pipe=new NamedPipeClientStream(".",(string)config["pipeName"],PipeDirection.InOut,PipeOptions.Asynchronous); pipe.Connect(10000);
-      events=new StreamWriter(pipe,new UTF8Encoding(false),1024,true); events.AutoFlush=true; Events=events;
-      var stop=new ManualResetEvent(false); var eofForwarded=new ManualResetEvent(false); int shutdownReason=0;
-      int listDelay=config.ContainsKey("listDelayMs") ? Convert.ToInt32(config["listDelayMs"]) : 0;
-      int listing=0;
-      var control=new Thread(delegate() {
-        try { var reader=new StreamReader(pipe,Encoding.UTF8,false,1024,true); string line; while((line=reader.ReadLine())!=null) {
-          // "list <id>" asks for the job's processes (PO-11); "kill" (a lost connection) ends the
-          // tree at once; any other line ("close") asks for a graceful exit.
-          if(line.StartsWith("list ")) {
-            string id=line.Substring(5);
-            // One listing at a time, on its own thread: this thread keeps reading close, kill and owner loss.
-            if(Interlocked.CompareExchange(ref listing,1,0)!=0) { Emit(new JavaScriptSerializer().Serialize(new { kind="list",id=id,message="another listing is still running" })); continue; }
-            var lister=new Thread(delegate() {
-              var replies=new JavaScriptSerializer(); string reply;
-              try {
-                if(listDelay>0) Thread.Sleep(listDelay);
-                var unverified=new List<uint>(); List<object> found;
-                lock(JobGate) { found=JobProcesses(job,unverified); }
-                reply=replies.Serialize(new { kind="list",id=id,processes=found,unverified=unverified });
-              } catch(Exception error) { reply=replies.Serialize(new { kind="list",id=id,message=error.Message }); }
-              Interlocked.Exchange(ref listing,0);
-              try { Emit(reply); } catch {}
-            }); lister.IsBackground=true; lister.Start();
-            continue;
-          }
-          if(line=="kill") Interlocked.Exchange(ref shutdownReason,2); else Interlocked.CompareExchange(ref shutdownReason,1,0);
-          stop.Set(); } } catch {}
-        // Control EOF means the owner disappeared; it must contain the job immediately.
-        Interlocked.Exchange(ref shutdownReason,2); stop.Set();
-      }); control.IsBackground=true; control.Start();
-      job=CreateJobObject(IntPtr.Zero,null); Check(job!=IntPtr.Zero);
-      var limits=new EXTENDED_LIMIT(); limits.basic.flags=0x2000; // KILL_ON_JOB_CLOSE, never BREAKAWAY_OK.
-      Check(SetInformationJobObject(job,9,ref limits,(uint)Marshal.SizeOf(typeof(EXTENDED_LIMIT))));
-      var security=new SECURITY_ATTRIBUTES(); security.nLength=Marshal.SizeOf(typeof(SECURITY_ATTRIBUTES)); security.bInheritHandle=1;
-      Check(CreatePipe(out read,out write,ref security,0)); Check(SetHandleInformation(write,1,0));
-      var startup=new STARTUPINFOEX(); startup.startup.cb=Marshal.SizeOf(typeof(STARTUPINFOEX)); startup.startup.flags=0x100; startup.startup.input=read; startup.startup.output=GetStdHandle(-11); startup.startup.error=GetStdHandle(-12);
-      IntPtr size=IntPtr.Zero; InitializeProcThreadAttributeList(IntPtr.Zero,1,0,ref size); attributes=Marshal.AllocHGlobal(size); Check(InitializeProcThreadAttributeList(attributes,1,0,ref size));
-      jobPointer=Marshal.AllocHGlobal(IntPtr.Size); Marshal.WriteIntPtr(jobPointer,job);
-      Check(UpdateProcThreadAttribute(attributes,0,new IntPtr(0x2000D),jobPointer,new IntPtr(IntPtr.Size),IntPtr.Zero,IntPtr.Zero)); startup.attributes=attributes;
-      // JOB_LIST assigns containment atomically during creation. No unassigned suspended-process window.
-      Check(CreateProcess((string)config["file"],new StringBuilder((string)config["commandLine"]),IntPtr.Zero,IntPtr.Zero,true,0x08080004,IntPtr.Zero,(string)config["cwd"],ref startup,out process));
-      Check(ResumeThread(process.thread)!=0xFFFFFFFF); CloseHandle(process.thread); process.thread=IntPtr.Zero; CloseHandle(read); read=IntPtr.Zero;
-      // The guardian is this process: it holds the job's only handle (PO-9).
-      uint guardian=GetCurrentProcessId();
-      Emit(serializer.Serialize(new { token=config["token"],kind="started",pid=process.pid,guardian=new { pid=guardian,creationTime=StartTimeOf(guardian,IntPtr.Zero).ToString(System.Globalization.CultureInfo.InvariantCulture) } }));
-      IntPtr inputWrite=write; write=IntPtr.Zero;
-      var pump=new Thread(delegate() {
-        bool ended=false;
-        try { using(var output=new FileStream(new SafeFileHandle(inputWrite,true),FileAccess.Write,4096,false)) { var buffer=new byte[4096]; int count; while((count=input.Read(buffer,0,buffer.Length))>0) { output.Write(buffer,0,count); output.Flush(); } ended=true; } } catch {}
-        // The CLI's stdin handle is closed here either way: from now on it has been asked to exit.
-        eofForwarded.Set();
-        if(ended) { Interlocked.CompareExchange(ref shutdownReason,1,0); stop.Set(); }
-      }); pump.IsBackground=true; pump.Start();
-      bool rootExited=false;
-      while(!stop.WaitOne(20)) {
-        if(!rootExited && WaitForSingleObject(process.process,0)==0) { uint code; Check(GetExitCodeProcess(process.process,out code)); rootExited=true; Emit(serializer.Serialize(new { kind="exited",code=code })); }
-      }
-      // Native stdin EOF runs the CLI's own shutdown hooks. Ordinary close gives that exit
-      // up to the grace (PO-10: ten seconds unless the owner injected less), timed from when the
-      // pump has actually closed the CLI's stdin: the control command can outrun the input pipe.
-      // A CLI that never drains its stdin is asked at the latest one grace after the close.
-      // "kill" and loss of the owner's control pipe always bypass the grace.
-      if(!rootExited && Interlocked.CompareExchange(ref shutdownReason,0,0)!=2) {
-        uint grace=config.ContainsKey("exitGraceMs") ? Convert.ToUInt32(config["exitGraceMs"]) : 10000;
-        uint began=(uint)Environment.TickCount;
-        while(!eofForwarded.WaitOne(0) && WaitForSingleObject(process.process,20)!=0 && (uint)((uint)Environment.TickCount-began)<grace && Interlocked.CompareExchange(ref shutdownReason,0,0)!=2) {}
-        began=(uint)Environment.TickCount;
-        while(WaitForSingleObject(process.process,20)!=0 && (uint)((uint)Environment.TickCount-began)<grace && Interlocked.CompareExchange(ref shutdownReason,0,0)!=2) {}
-      }
-      if(!rootExited && WaitForSingleObject(process.process,0)==0) { uint code; Check(GetExitCodeProcess(process.process,out code)); rootExited=true; Emit(serializer.Serialize(new { kind="exited",code=code })); }
-      Check(TerminateJobObject(job,1));
-      bool empty=false; for(int attempt=0;attempt<500;attempt++) { ACCOUNTING accounting; Check(QueryInformationJobObject(job,1,out accounting,(uint)Marshal.SizeOf(typeof(ACCOUNTING)),IntPtr.Zero)); if(accounting.active==0) { empty=true; break; } Thread.Sleep(20); }
-      if(!empty) throw new Exception("session job did not empty within 10 seconds");
-      if(!rootExited) { uint code; Check(GetExitCodeProcess(process.process,out code)); Emit(serializer.Serialize(new { kind="exited",code=code })); }
-      Emit(serializer.Serialize(new { kind="closed" }));
-      return 0;
-    } catch(Exception error) {
-      if(events!=null) { try { Emit(serializer.Serialize(new { kind="error",message=error.Message })); } catch {} }
-      Console.Error.WriteLine("Windows process containment: "+error.Message); return 1;
-    } finally {
-      // Under the gate, so a listing never queries a closed (or reused) handle.
-      lock(JobGate) { if(job!=IntPtr.Zero) CloseHandle(job); job=IntPtr.Zero; }
-      if(process.thread!=IntPtr.Zero) CloseHandle(process.thread); if(process.process!=IntPtr.Zero) CloseHandle(process.process);
-      if(read!=IntPtr.Zero) CloseHandle(read); if(write!=IntPtr.Zero) CloseHandle(write);
-      if(attributes!=IntPtr.Zero) { DeleteProcThreadAttributeList(attributes); Marshal.FreeHGlobal(attributes); } if(jobPointer!=IntPtr.Zero) Marshal.FreeHGlobal(jobPointer);
-      if(events!=null) events.Dispose(); if(pipe!=null) pipe.Dispose();
-    }
-  }
-}
-`;
-
-/** Hashes the launcher's C# source: the build records it, and a launcher built from other source is refused. */
-export const SUPERVISOR_SOURCE_SHA256 = createHash("sha256").update(SUPERVISOR_SOURCE).digest("hex");
 const sha256 = (bytes: Buffer) => createHash("sha256").update(bytes).digest("hex");
 
+/** The source every Windows guardian is built from; the launcher's record must name it (PO-19). */
+export const GUARDIAN_SOURCE = "native/windows/SaContain.cs";
+
 /**
- * PO-19's fixed place in the package: `npm run build` compiles SUPERVISOR_SOURCE there once, with the
- * .NET Framework's own csc.exe (scripts/build-windows-launcher.mjs), beside a record of both hashes.
- * Resolved from this module, so it is the same file from `src/` and from `dist/`.
+ * PO-19's fixed place in the package, resolved from this module so it is the same from `src/` and `dist/`:
+ * the script and the DLL it loads with `Add-Type -Path` (scripts/build-native-windows.mjs), and the
+ * launcher that `npm run build` compiles from the DLL's own source as a console program
+ * (scripts/build-windows-launcher.mjs), beside a record of its hashes. A guardian starts through the
+ * launcher: about 75 ms against 320 ms for PowerShell and the script (#144's speed).
  */
-export function packagedSupervisor(): { binary: string; record: string } {
+export function packagedSupervisor(): { binary: string; record: string; script: string; dll: string; source: string } {
   const folder = fileURLToPath(new URL("../../../dist/native/windows/", import.meta.url));
-  return { binary: join(folder, "shadow-supervisor.exe"), record: join(folder, "shadow-supervisor.json") };
+  return {
+    binary: join(folder, "shadow-supervisor.exe"), record: join(folder, "shadow-supervisor.json"),
+    script: join(folder, "sa-contain.ps1"), dll: join(folder, "SaContain.dll"),
+    source: fileURLToPath(new URL("../../../native/windows/SaContain.cs", import.meta.url)),
+  };
 }
 
 /**
  * PO-14 steps 1 and 2 for the Windows launcher, on every launch: the packaged launcher and its record
- * are there as plain files (lstat: no symbolic link or junction), the record names this source's hash,
- * and the launcher's bytes hash to the record. Anything else throws, and nothing starts. The launcher is
+ * are there as plain files (lstat: no symbolic link or junction), the record names the guardian's source,
+ * and the launcher's bytes hash to the record (the sum in the post office's own code is checked by
+ * checksums.ts's verifyLauncher, PO-14 step 2). Anything else throws, and nothing starts. The launcher is
  * never compiled or written here (PO-19). The check runs just before the launch by path; a same-user swap between them is out of scope (PR note): a missing or altered one is fixed by reinstalling the package,
  * or in a checkout by `npm run build` on Windows.
  */
-export async function supervisorBinary(files = packagedSupervisor()): Promise<string> {
+export async function supervisorBinary(files: { binary: string; record: string; source?: string } = packagedSupervisor()): Promise<string> {
+  return (await checkedSupervisor(files)).binary;
+}
+
+/** supervisorBinary's check, also returning the record's SHA-256 that the launcher matched. */
+async function checkedSupervisor(files: { binary: string; record: string; source?: string } = packagedSupervisor()): Promise<{ binary: string; sha256: string }> {
   const refuse = (why: string) => new Error(
     `No containment on Windows ${release()} ${process.arch}, so no soldier can start: the packaged launcher ${why}. Reinstall Shadow Army; in a checkout, run \`npm run build\` on Windows.`);
   const plain = async (path: string) => {
@@ -600,11 +498,16 @@ export async function supervisorBinary(files = packagedSupervisor()): Promise<st
   await plain(files.binary);
   let record: unknown;
   try { record = JSON.parse(await readFile(files.record, "utf8")); } catch { throw refuse(`record ${files.record} is not readable JSON`); }
-  const { source, sha256: expected } = (typeof record === "object" && record !== null ? record : {}) as { source?: unknown; sha256?: unknown };
-  if (source !== SUPERVISOR_SOURCE_SHA256) throw refuse(`${files.binary} was built from other source`);
+  const { from, source, sha256: expected } = (typeof record === "object" && record !== null ? record : {}) as { from?: unknown; source?: unknown; sha256?: unknown };
+  if (from !== GUARDIAN_SOURCE) throw refuse(`${files.binary} was built from other source`);
   if (typeof expected !== "string" || !/^[0-9a-f]{64}$/.test(expected)) throw refuse(`record ${files.record} names no SHA-256`);
-  if (sha256(await readFile(files.binary)) !== expected) throw refuse(`${files.binary} does not match its recorded SHA-256`);
-  return files.binary;
+  const actual = sha256(await readFile(files.binary));
+  if (actual !== expected) throw refuse(`${files.binary} does not match its recorded SHA-256`);
+  // A launcher left from older source (a csc that failed after an edit) is refused; a package ships no source, so only a checkout has it to compare.
+  let current: string | undefined;
+  try { if (files.source) current = sha256(await readFile(files.source)); } catch { /* no source here */ }
+  if (current !== undefined && source !== current) throw refuse(`${files.binary} was built from an older ${GUARDIAN_SOURCE}`);
+  return { binary: files.binary, sha256: expected };
 }
 
 // PO-16's sweep on Windows. Each call opens the process once and checks it, and ends it, through that one handle:
