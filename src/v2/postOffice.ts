@@ -454,7 +454,8 @@ export class PostOffice {
     await office.logs.write("post-office", { type: "started", time: new Date().toISOString(), pid: process.pid });
     if (!snapshots.ok) office.record({ type: "snapshot_root", data: { ok: false, reason: snapshots.reason } });
     // WSP-10: every office-side git call checks the repository's git state against the trusted one, before and after.
-    office.hold = new HarnessHold({ repo, gitFor, statePath: join(root, ".shadow", "v2", "logs", "git-hold.json"), log: (event) => office.record({ type: "git_hold", data: event }) });
+    // Its state sits beside the logs, not in them: a log folder that breaks must not take the hold's record with it.
+    office.hold = new HarnessHold({ repo, gitFor, statePath: join(root, ".shadow", "v2", "git-hold.json"), log: (event) => office.record({ type: "git_hold", data: event }) });
     const held = await office.hold.start();
     if (held.held) office.record({ type: "git_hold", data: { held: true, line: held.line } });
     return office;

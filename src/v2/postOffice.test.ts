@@ -49,6 +49,19 @@ afterEach(async () => {
   repos.splice(0).forEach((repo) => repo.cleanup());
 });
 
+/** Puts a file where the logs folder belongs, once the office's queued log writes are done: one of them would make the folder again. */
+async function breakLogs(office: PostOffice, dir: string): Promise<void> {
+  const queue = office as unknown as { logPending: Promise<void> };
+  for (let pending = queue.logPending; ; pending = queue.logPending) { await pending; if (pending === queue.logPending) break; }
+  await rm(dir, { recursive: true, force: true });
+  await writeFile(dir, "not a folder");
+}
+
+/** `log_failed` notices for session logs. The harness hold records to the office log, which a broken folder fails too (C32). */
+function sessionLogFailures(events: OfficeEvent[]): OfficeEvent[] {
+  return events.filter((event) => event.type === "log_failed" && (event.data as { log: string }).log !== "post-office");
+}
+
 describe("M1 office integration with synthetic native processes", () => {
   windowsOnly("keeps two messages in one process, preserves owner changes and redacts credentials in replies, events and logs", async () => {
     const { repo, office, events, deliveries } = await setup();
@@ -210,7 +223,8 @@ describe("M1 office integration with synthetic native processes", () => {
       expect((await office.send("scout", "cutoff")).status).not.toBe("completed");
       await until(() => events.some((event) => event.type === "restarted"));
       expect((await office.send("scout", "hello")).status).toBe("completed");
-      const launches = spawn.mock.calls.map(([options]) => options);
+      // Harness git spawns through the same function on Windows; it sets GIT_DIR, claude never does.
+      const launches = spawn.mock.calls.map(([options]) => options).filter((options) => !options.env?.GIT_DIR);
       // Two starts, each a --version probe and a session.
       expect(launches).toHaveLength(4);
       expect(launches.filter((options) => options.args?.includes("--version"))).toHaveLength(2);
@@ -248,9 +262,15 @@ describe("M1 office integration with synthetic native processes", () => {
     const repo = makeRepo(); repos.push(repo);
     const versionOutput = new PassThrough();
     versionOutput.end("2.1.295 (Claude Code)" + String.fromCharCode(10));
-    const spawn = vi.spyOn(managedProcesses, "spawnManagedProcess").mockResolvedValueOnce({
-      pid: 3, stdin: new PassThrough(), stdout: versionOutput, stderr: new PassThrough(), exited: Promise.resolve({ code: 0, signal: null }), close: async () => {}, droppedPath: [],
-    }).mockRejectedValueOnce(Object.assign(new Error("Windows supervisor did not launch within 15 seconds"), { containmentFailed: true }));
+    // Harness git (GIT_DIR set) spawns for real; claude's probe answers, then its session's containment fails.
+    const real = managedProcesses.spawnManagedProcess;
+    const claude: Array<() => Promise<managedProcesses.ManagedProcess>> = [
+      async () => ({ pid: 3, stdin: new PassThrough(), stdout: versionOutput, stderr: new PassThrough(), exited: Promise.resolve({ code: 0, signal: null }), close: async () => {}, droppedPath: [] }),
+      async () => { throw Object.assign(new Error("Windows supervisor did not launch within 15 seconds"), { containmentFailed: true }); },
+    ];
+    let launched = 0;
+    const spawn = vi.spyOn(managedProcesses, "spawnManagedProcess").mockImplementation((options) =>
+      options.env?.GIT_DIR ? real(options) : (claude[launched++] ?? (() => real(options)))());
     const events: OfficeEvent[] = [];
     const office = await PostOffice.create({ cwd: repo.dir, credential, roster, restartDelaysMs: [0, 0, 0], onEvent: (event) => events.push(event),
       channelFactory: (options) => new ClaudeChannel({ ...options, command: { file: process.execPath } }) });
@@ -258,7 +278,7 @@ describe("M1 office integration with synthetic native processes", () => {
       expect((await office.send("scout", "hello")).error?.kind).toBe("transport");
       await until(() => events.some((event) => event.type === "down"));
       await new Promise((resolve) => setTimeout(resolve, 50));
-      expect(spawn).toHaveBeenCalledTimes(2);
+      expect(launched).toBe(2);
       expect(events.filter((event) => event.type === "restarted")).toHaveLength(0);
       expect(events.find((event) => event.type === "down")?.data).toMatchObject({ reason: expect.stringContaining("could not be confirmed stopped") });
       expect(office.army()).toEqual([expect.objectContaining({ state: "down", restarts: 0 })]);
@@ -638,8 +658,7 @@ describe("M1a write path: claims, claim audit and checkout guard (M1-AC24, M1-AC
   it("reports a held opened-record gap unmarked when the send ends on a lost lease before its opening (C29, PO-5)", async () => {
     const { repo, office, events } = await writer({});
     // A file where the logs folder belongs: the `opened` record's write and its retry fail.
-    await rm(join(repo.dir, ".shadow", "v2", "logs"), { recursive: true, force: true });
-    await writeFile(join(repo.dir, ".shadow", "v2", "logs"), "not a folder");
+    await breakLogs(office, join(repo.dir, ".shadow", "v2", "logs"));
     await office.open("tank", { claims: ["src/a.ts"] });
     const held = (office as unknown as { heldGaps: Map<string, Error> }).heldGaps;
     // The renewal fails only once the send holds the opened-record gap, so the send ends before run() could account for it.
@@ -647,7 +666,7 @@ describe("M1a write path: claims, claim audit and checkout guard (M1-AC24, M1-AC
     try {
       await expect(office.send("tank", "edit")).rejects.toThrow("lease was lost");
     } finally { renew.mockRestore(); }
-    const failed = events.filter((event) => event.type === "log_failed");
+    const failed = sessionLogFailures(events);
     expect(failed).toHaveLength(1);
     expect(failed[0]).toMatchObject({ soldier: "tank" });
     expect(failed[0]!.data).not.toHaveProperty("refused");
@@ -758,12 +777,11 @@ for await (const line of createInterface({ input: process.stdin })) {
       channelFactory: () => quiet(async (text) => { delivered.push(text); return { status: "completed", text: "ok", refusal: false }; }) });
     offices.push(office);
     // A file where the logs folder belongs: every append fails, from the `opened` record on.
-    await rm(join(repo.dir, ".shadow", "v2", "logs"), { recursive: true, force: true });
-    await writeFile(join(repo.dir, ".shadow", "v2", "logs"), "not a folder");
+    await breakLogs(office, join(repo.dir, ".shadow", "v2", "logs"));
     await office.open("scout");
     await expect(office.send("scout", "do it")).rejects.toThrow(/^message not sent/);
     expect(delivered).toEqual([]);
-    const failed = events.filter((event) => event.type === "log_failed");
+    const failed = sessionLogFailures(events);
     expect(failed).toHaveLength(1);
     expect(failed[0]!.data).toMatchObject({ refused: true });
   }, 30_000);
@@ -774,8 +792,7 @@ for await (const line of createInterface({ input: process.stdin })) {
     const office = await PostOffice.create({ cwd: repo.dir, credential, roster, onEvent: (event) => events.push(event),
       channelFactory: () => quiet(async () => ({ status: "completed", text: "ok", refusal: false })) });
     offices.push(office);
-    await rm(join(repo.dir, ".shadow", "v2", "logs"), { recursive: true, force: true });
-    await writeFile(join(repo.dir, ".shadow", "v2", "logs"), "not a folder");
+    await breakLogs(office, join(repo.dir, ".shadow", "v2", "logs"));
     await office.open("scout");
     await office.close();
     // C32: the office's own log is broken too, so its first ordinary line lost (the close record) gets its own notice.
@@ -790,11 +807,10 @@ for await (const line of createInterface({ input: process.stdin })) {
     const office = await PostOffice.create({ cwd: repo.dir, credential, roster, onEvent: (event) => events.push(event),
       channelFactory: () => quiet(async () => ({ status: "completed", text: "ok", refusal: false })) });
     offices.push(office);
-    await rm(join(repo.dir, ".shadow", "v2", "logs"), { recursive: true, force: true });
-    await writeFile(join(repo.dir, ".shadow", "v2", "logs"), "not a folder");
+    await breakLogs(office, join(repo.dir, ".shadow", "v2", "logs"));
     await office.open("scout");
     // No send, no other record, no close: the notice still comes, once the retry has failed.
-    await until(() => events.some((event) => event.type === "log_failed"));
+    await until(() => sessionLogFailures(events).length > 0);
     expect((office.army() as Array<{ key: string; state: string }>).find((soldier) => soldier.key === "scout")?.state).toBe("idle");
     // A later send refused in that same, already reported gap still gets its one refused line.
     await expect(office.send("scout", "do it")).rejects.toThrow(/^message not sent/);
@@ -870,12 +886,11 @@ for await (const line of createInterface({ input: process.stdin })) {
     const office = await PostOffice.create({ cwd: repo.dir, credential, roster, onEvent: (event) => events.push(event),
       channelFactory: () => quiet(async () => ({ status: "completed", text: "ok", refusal: false })) });
     offices.push(office);
-    await rm(join(repo.dir, ".shadow", "v2", "logs"), { recursive: true, force: true });
-    await writeFile(join(repo.dir, ".shadow", "v2", "logs"), "not a folder");
+    await breakLogs(office, join(repo.dir, ".shadow", "v2", "logs"));
     await office.open("scout");
     // No await between: the close starts while the `opened` record's first try or its 100 ms retry is pending.
     await office.closeSession("scout");
-    const failed = events.filter((event) => event.type === "log_failed");
+    const failed = sessionLogFailures(events);
     expect(failed).toHaveLength(1);
     expect(failed[0]).toMatchObject({ soldier: "scout" });
     expect(failed[0]!.data).not.toHaveProperty("refused");
@@ -889,14 +904,13 @@ for await (const line of createInterface({ input: process.stdin })) {
       channelFactory: () => quiet(async (text) => { delivered.push(text); return { status: "completed", text: "ok", refusal: false }; }) });
     offices.push(office);
     const logsDir = join(repo.dir, ".shadow", "v2", "logs");
-    await rm(logsDir, { recursive: true, force: true });
-    await writeFile(logsDir, "not a folder");
+    await breakLogs(office, logsDir);
     const { session } = await office.open("scout");
     // C26: no send reserved the session, so its opening gap is reported once its retry fails.
-    await until(() => events.some((event) => event.type === "log_failed"));
+    await until(() => sessionLogFailures(events).length > 0);
     // The folder comes back and one session line goes in: the opening gap is over.
     await rm(logsDir, { force: true });
-    await mkdir(logsDir);
+    await mkdir(logsDir, { recursive: true }); // a queued office-log write may have made it already
     expect((await (office as unknown as { logs: { write: (name: string, data: unknown) => Promise<{ written: boolean }> } }).logs.write(session, { type: "note" })).written).toBe(true);
     // Then the send's own opening row cannot be flushed: a new gap, which refuses the send.
     const probe = await fsPromises.open(join(logsDir, "probe"), "w");
@@ -906,7 +920,7 @@ for await (const line of createInterface({ input: process.stdin })) {
       await expect(office.send("scout", "do it")).rejects.toThrow(/^message not sent/);
     } finally { sync.mockRestore(); }
     expect(delivered).toEqual([]);
-    const failed = events.filter((event) => event.type === "log_failed").map((event) => event.data as Record<string, unknown>);
+    const failed = sessionLogFailures(events).map((event) => event.data as Record<string, unknown>);
     expect(failed).toHaveLength(2);
     expect(failed[0]).not.toHaveProperty("refused");
     expect(failed[1]).toMatchObject({ refused: true });
