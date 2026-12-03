@@ -113,7 +113,7 @@ describe("main", () => {
     delete pkg.dependencies;
     writeFileSync(join(dir, "package.json"), JSON.stringify(pkg));
     const lines = [];
-    await main({ cwd: dir, log: (l) => lines.push(l) });
+    await main({ cwd: dir, platform: "linux", log: (l) => lines.push(l) });
     const cli = readFileSync(join(dir, "dist/cli.js"), "utf8");
     expect(cli.startsWith("#!/usr/bin/env node")).toBe(true);
     expect(cli).not.toMatch(/from "tiny"/);
@@ -123,13 +123,13 @@ describe("main", () => {
     expect(JSON.parse(readFileSync(join(dir, "plugin/hooks/hooks.json"), "utf8")).modules).toEqual(["./register.js"]);
     expect(readFileSync(join(dir, "plugin/.claude-plugin/plugin.json"), "utf8")).toContain("shadow-army");
     const first = readFileSync(join(dir, "dist/v2/helper.js"), "utf8");
-    await main({ cwd: dir, log: (l) => lines.push(l) });
+    await main({ cwd: dir, platform: "linux", log: (l) => lines.push(l) });
     expect(readFileSync(join(dir, "dist/v2/helper.js"), "utf8")).toBe(first);
     expect(lines).toContain("dist/ is already bundled");
   });
   it("refuses a package that still declares dependencies, before it writes anything", async () => {
     const dir = fixture({ dependencies: { tiny: "1" } });
-    await expect(main({ cwd: dir, log: () => {} })).rejects.toThrow(/declares dependencies/);
+    await expect(main({ cwd: dir, platform: "linux", log: () => {} })).rejects.toThrow(/declares dependencies/);
     expect(readFileSync(join(dir, "dist/cli.js"), "utf8")).toContain('from "tiny"');
   });
   it("fails when dist/ is missing", async () => {
@@ -138,7 +138,7 @@ describe("main", () => {
     const pkg = JSON.parse(readFileSync(join(dir, "package.json"), "utf8"));
     delete pkg.dependencies;
     writeFileSync(join(dir, "package.json"), JSON.stringify(pkg));
-    await expect(main({ cwd: dir, log: () => {} })).rejects.toThrow(/dist\/ is missing/);
+    await expect(main({ cwd: dir, platform: "linux", log: () => {} })).rejects.toThrow(/dist\/ is missing/);
   });
 });
 
@@ -158,7 +158,7 @@ describe("hook checks (C1)", () => {
 });
 
 describe("main's outputs", () => {
-  const run = (dir, options = {}) => main({ cwd: dir, log: () => {}, ...options });
+  const run = (dir, options = {}) => main({ cwd: dir, platform: "linux", log: () => {}, ...options });
   const chunks = (dir) => readdirSync(join(dir, "dist/chunks")).sort();
 
   it("builds a plugin that runs its relay from Claude's cache, with only plugin/ copied (C1, C2)", async () => {
@@ -222,4 +222,36 @@ describe("main's outputs", () => {
       expect(files).toContain(name);
     }
   }, 60_000);
+
+  it("builds the DLL and records the checksums before it bundles, on Windows (C1)", async () => {
+    const dir = fixture();
+    rmSync(join(dir, "dist/native/windows/SaContain.dll"));
+    const steps = [];
+    const native = ({ cwd }) => {
+      steps.push("native");
+      writeFileSync(join(cwd, "dist/native/windows/SaContain.dll"), "built dll");
+      return 0;
+    };
+    const checksums = ({ cwd }) => {
+      steps.push(`record:${readFileSync(join(cwd, "native/windows/SaContain.dll"), "utf8")}`);
+      return 0;
+    };
+    await run(dir, { platform: "win32", native, checksums });
+    expect(steps).toEqual(["native", "record:built dll"]);
+    expect(readFileSync(join(dir, "plugin/runtime/native/windows/SaContain.dll"), "utf8")).toBe("built dll");
+  });
+
+  it("fails the Windows build when the DLL or the record cannot be made, leaving no plugin (C1)", async () => {
+    const dir = fixture();
+    await expect(run(dir, { platform: "win32", native: () => 1, checksums: () => 0 })).rejects.toThrow(/DLL did not build/);
+    await expect(run(dir, { platform: "win32", native: () => 0, checksums: () => 1 })).rejects.toThrow(/checksums were not recorded/);
+    expect(existsSync(join(dir, "plugin"))).toBe(false);
+  });
+
+  it("leaves the native build to the release on pack and off Windows (C1)", async () => {
+    const dir = fixture();
+    const native = () => { throw new Error("must not run"); };
+    await run(dir, { platform: "win32", pack: true, native });
+    await run(dir, { platform: "linux", native });
+  });
 });

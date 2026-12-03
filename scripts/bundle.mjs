@@ -229,14 +229,27 @@ function stageDll(cwd, pack, log) {
   log(`warning: ${message}`);
 }
 
-export async function main({ cwd = root, log = console.log, load = (name) => import(name), pack = false } = {}) {
+/**
+ * The default Windows build (not pack, which assembles a release) compiles the guardian's DLL and records the shipped
+ * files' checksums, so the plugin it leaves can run its guardian (C1); a missing .NET SDK fails the build.
+ */
+async function windowsNative(cwd, log, native, checksums) {
+  const build = native ?? (await import("./build-native-windows.mjs")).main;
+  if (build({ cwd, log }) !== 0) throw new Error("the Windows guardian's DLL did not build (needs the .NET SDK): sa-contain.ps1 cannot run without it");
+  stageDll(cwd, true, log);
+  const record = checksums ?? (await import("./write-checksums.mjs")).main;
+  if (record({ cwd, log }) !== 0) throw new Error("the shipped files' checksums were not recorded");
+}
+
+export async function main({ cwd = root, log = console.log, load = (name) => import(name), pack = false, platform = process.platform, native, checksums } = {}) {
   const esbuild = await load("esbuild");
   const pkg = JSON.parse(readFileSync(join(cwd, "package.json"), "utf8"));
   const problems = [...packageProblems(pkg), ...marketplaceProblems(JSON.parse(readFileSync(join(cwd, ".claude-plugin", "marketplace.json"), "utf8")))];
   if (problems.length > 0) throw new Error(problems.join("\n"));
   const dist = join(cwd, "dist");
   if (!existsSync(dist)) throw new Error("dist/ is missing: run npm run build");
-  stageDll(cwd, pack, log);
+  if (platform === "win32" && !pack) await windowsNative(cwd, log, native, checksums);
+  else stageDll(cwd, pack, log);
   await bundleDist(esbuild, dist, log);
   await buildPlugin(esbuild, cwd, pkg, log);
 }
