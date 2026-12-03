@@ -1,11 +1,12 @@
 import { execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { link, lstat, mkdtemp, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { renameSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
-import { DEFAULT_EXIT_GRACE_MS, endWindowsProcess, exitGraceFor, listingFrom, openSweepSession, ownedByCurrentUser, packagedSupervisor, probeWindowsProcess, spawnManagedProcess, supervisorBinary, SUPERVISOR_SOURCE_SHA256, systemDirectoryOf, systemPowerShell, windowsLeft, type ManagedProcess, type TreeListing } from "./windows.js";
+import { DEFAULT_EXIT_GRACE_MS, endWindowsProcess, exitGraceFor, listingFrom, openSweepSession, ownedByCurrentUser, packagedSupervisor, probeWindowsProcess, spawnManagedProcess, supervisorBinary, GUARDIAN_SOURCE, systemDirectoryOf, systemPowerShell, windowsLeft, type ManagedProcess, type TreeListing } from "./windows.js";
 
 // These drive the Windows supervisor itself; the shared windowsOnly also runs on Linux since M1b-15.
 const windowsOnly = it.runIf(process.platform === "win32");
@@ -275,11 +276,11 @@ describe("the packaged Windows launcher (PO-19, checked before every launch as P
     const folder = await directory();
     const files = { binary: join(folder, "shadow-supervisor.exe"), record: join(folder, "shadow-supervisor.json") };
     await writeFile(files.binary, bytes);
-    await writeFile(files.record, JSON.stringify(record.length ? record[0] : { source: SUPERVISOR_SOURCE_SHA256, sha256: hashOf(bytes) }));
+    await writeFile(files.record, JSON.stringify(record.length ? record[0] : { from: GUARDIAN_SOURCE, source: hashOf("cs"), sha256: hashOf(bytes) }));
     return files;
   };
 
-  it("accepts the launcher its record names, built from this source", async () => {
+  it("accepts the launcher its record names, built from the guardian's source", async () => {
     const files = await packaged();
     expect(await supervisorBinary(files)).toBe(files.binary);
   });
@@ -300,7 +301,7 @@ describe("the packaged Windows launcher (PO-19, checked before every launch as P
     await writeFile(altered.binary, "MZ planted");
     await expect(supervisorBinary(altered)).rejects.toThrow(/does not match its recorded SHA-256/);
     await expect(supervisorBinary(await packaged("MZ old", { source: "0".repeat(64), sha256: hashOf("MZ old") }))).rejects.toThrow(/built from other source/);
-    for (const record of [null, [], { source: SUPERVISOR_SOURCE_SHA256 }, { source: SUPERVISOR_SOURCE_SHA256, sha256: "X".repeat(64) }]) {
+    for (const record of [null, [], { from: "supervisor.cs", sha256: hashOf("MZ launcher") }, { from: GUARDIAN_SOURCE }, { from: GUARDIAN_SOURCE, sha256: "X".repeat(64) }]) {
       await expect(supervisorBinary(await packaged("MZ launcher", record))).rejects.toThrow(/built from other source|names no SHA-256/);
     }
     const unreadable = await packaged();
@@ -321,7 +322,34 @@ describe("the packaged Windows launcher (PO-19, checked before every launch as P
   it("has no run-time launcher compile left in the module (PO-19)", async () => {
     const source = await readFile(new URL("./windows.ts", import.meta.url), "utf8");
     expect(source).not.toMatch(/OutputAssembly|mkdtemp|writeFile/); // It writes no file at all.
-    expect(packagedSupervisor().binary).toMatch(/[\\/]dist[\\/]native[\\/]windows[\\/]shadow-supervisor\.exe$/);
+    const files = packagedSupervisor();
+    expect(files.binary).toMatch(/[\\/]dist[\\/]native[\\/]windows[\\/]shadow-supervisor\.exe$/);
+    expect([files.script, files.dll]).toEqual([join(dirname(files.binary), "sa-contain.ps1"), join(dirname(files.binary), "SaContain.dll")]);
+  });
+
+  it("builds the launcher's record from the guardian's own source file (PO-19)", async () => {
+    const build = await import(pathToFileURL(join(process.cwd(), "scripts", "build-windows-launcher.mjs")).href);
+    expect(build.GUARDIAN_SOURCE).toBe(GUARDIAN_SOURCE);
+    expect((await lstat(join(process.cwd(), ...GUARDIAN_SOURCE.split("/")))).isFile()).toBe(true);
+  });
+
+  it("moves a running launcher aside before it puts the new one in place (Claude review 178 C1)", async () => {
+    const { replaceLauncher } = await import(pathToFileURL(join(process.cwd(), "scripts", "build-windows-launcher.mjs")).href);
+    const folder = await directory();
+    const target = join(folder, "shadow-supervisor.exe"), built = join(folder, "new.exe");
+    await writeFile(target, "MZ running"); await writeFile(built, "MZ new");
+    const calls: string[] = [];
+    const short = (path: string) => path.slice(folder.length + 1).replace(/old-.*/, "old-*");
+    // A running exe, as on Windows: it can be renamed, but deleting it fails (EPERM).
+    const rename = (from: string, to: string) => { calls.push(`rename ${short(from)} -> ${short(to)}`); renameSync(from, to); };
+    const remove = (path: string) => { calls.push(`remove ${short(path)}`); throw Object.assign(new Error("EPERM"), { code: "EPERM" }); };
+    replaceLauncher(built, target, { rename, remove });
+    expect(calls).toEqual(["rename shadow-supervisor.exe -> shadow-supervisor.exe.old-*", "rename new.exe -> shadow-supervisor.exe", "remove shadow-supervisor.exe.old-*"]);
+    expect(await readFile(target, "utf8")).toBe("MZ new");
+    const left = (await readdir(folder)).filter((name) => name.includes(".old-"));
+    expect(left).toHaveLength(1); // Still running: left for the next build.
+    replaceLauncher(built, target, { rename: () => {}, remove: (path: string) => { calls.push(`next ${short(path)}`); } });
+    expect(calls.at(-2)).toBe("next shadow-supervisor.exe.old-*"); // The next build deletes the one left.
   });
 
   windowsOnly("runs containment from the built, checked package launcher, which still kills the whole tree", async () => {

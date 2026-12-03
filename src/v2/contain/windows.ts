@@ -1,9 +1,9 @@
 import { spawn, type ChildProcess, type ChildProcessWithoutNullStreams } from "node:child_process";
-import { createHash, randomUUID } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import type { BigIntStats } from "node:fs";
 import { realpath as realpathCallback } from "node:fs";
 import { access, constants, lstat, readFile, readdir, stat } from "node:fs/promises";
-import { createServer, type Socket } from "node:net";
+import { createServer, type AddressInfo, type Socket } from "node:net";
 import { release } from "node:os";
 import { delimiter, dirname, extname, isAbsolute, join, relative, resolve, sep, win32 } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -65,6 +65,8 @@ export function listingFrom(event: { processes?: unknown; unverified?: unknown; 
 
 /** How long a listing may take before it is reported incomplete. */
 const LIST_TIMEOUT_MS = 10_000;
+/** PO-2: the post office listens for its guardians on the loopback address only. */
+const LOOPBACK = "127.0.0.1";
 
 /** The supervisor names a process by its pid and exact creation time, a FILETIME sent as a string (PO-11). */
 const identityFrom = (value: unknown): Identity | undefined => {
@@ -249,8 +251,8 @@ async function spawnWindows(options: ManagedProcessOptions): Promise<ManagedProc
   let command: ReturnType<typeof windowsCommand>;
   try { command = windowsCommand(executable, options.args ?? [], env); } catch (error) { throw refuse(error); }
   const exitGraceMs = exitGraceFor(options);
-  const pipeName = `shadow-army-${randomUUID()}`;
-  const token = randomUUID();
+  // PO-19: a one-time nonce of 32 random bytes; the guardian presents it on its connection back over loopback (PO-2).
+  const nonce = randomBytes(32).toString("hex");
   // PO-19: the packaged launcher, checked on every launch; a missing or altered one is a refused start (C11), before any process exists.
   const supervisor = await supervisorBinary().catch((error: unknown) => { throw refuse(error); });
   stopIfCancelled();
@@ -283,11 +285,13 @@ async function spawnWindows(options: ManagedProcessOptions): Promise<ManagedProc
       if (buffer.length > (authenticated ? 4_194_304 : 16_384)) { socket.destroy(); return; }
       for (let end; (end = buffer.indexOf("\n")) >= 0;) {
         const line = buffer.slice(0, end); buffer = buffer.slice(end + 1);
-        let event: { token?: string; kind?: string; pid?: number; code?: number; message?: string; id?: string; guardian?: unknown; processes?: unknown; unverified?: unknown };
+        let event: { nonce?: string; kind?: string; pid?: number; code?: number; message?: string; id?: string; guardian?: unknown; processes?: unknown; unverified?: unknown };
         try { event = JSON.parse(line); } catch { socket.destroy(); return; }
         if (!authenticated) {
-          if (control || event.token !== token) { socket.destroy(); return; }
-          authenticated = true; control = socket;
+          // One connection per nonce: its first line is the guardian's hello. Then the nonce is spent and nothing else is accepted.
+          if (control || event.kind !== "hello" || event.nonce !== nonce) { socket.destroy(); return; }
+          authenticated = true; control = socket; server.close();
+          continue;
         }
         if (event.kind === "started" && typeof event.pid === "number") {
           rootPid = event.pid;
@@ -311,9 +315,10 @@ async function spawnWindows(options: ManagedProcessOptions): Promise<ManagedProc
     : { status: "incomplete", reason: "Windows supervisor stopped without confirming the tree ended", lastVerified };
   let child: ChildProcessWithoutNullStreams | undefined;
   try {
-    await new Promise<void>((done, fail) => { server.once("error", fail); server.listen(`\\\\.\\pipe\\${pipeName}`, done); });
+    await new Promise<void>((done, fail) => { server.once("error", fail); server.listen(0, LOOPBACK, done); });
+    const { port } = server.address() as AddressInfo;
     stopIfCancelled();
-    child = spawn(supervisor, [], {
+    child = spawn(supervisor, ["guard"], {
       cwd: options.cwd, env, windowsHide: true, stdio: "pipe",
     });
     const wrapper = child;
@@ -332,7 +337,7 @@ async function spawnWindows(options: ManagedProcessOptions): Promise<ManagedProc
       failed(new Error(`Windows supervisor exited before launch${diagnostic ? `: ${diagnostic}` : ""}`));
       done();
     }));
-    wrapper.stdin.write(`${JSON.stringify({ ...command, cwd: options.cwd, pipeName, token, exitGraceMs, ...(options.listDelayMs ? { listDelayMs: options.listDelayMs } : {}) })}\n`);
+    wrapper.stdin.write(`${JSON.stringify({ ...command, cwd: options.cwd, host: LOOPBACK, port, nonce, exitGraceMs, ...(options.listDelayMs ? { listDelayMs: options.listDelayMs } : {}) })}\n`);
     const launchTimer = setTimeout(() => failed(new Error(`Windows supervisor did not launch within 15 seconds${diagnostic ? `: ${diagnostic}` : ""}`)), 15_000);
     try { await ready; } finally { clearTimeout(launchTimer); options.signal?.removeEventListener("abort", cancel); }
     wrapper.stderr.off("data", captureDiagnostic);
@@ -568,22 +573,30 @@ public static class ShadowJobSupervisor {
 `;
 
 /** Hashes the launcher's C# source: the build records it, and a launcher built from other source is refused. */
-export const SUPERVISOR_SOURCE_SHA256 = createHash("sha256").update(SUPERVISOR_SOURCE).digest("hex");
+const SUPERVISOR_SOURCE_SHA256 = createHash("sha256").update(SUPERVISOR_SOURCE).digest("hex"); // Removed in the next commit.
 const sha256 = (bytes: Buffer) => createHash("sha256").update(bytes).digest("hex");
 
+/** The source every Windows guardian is built from; the launcher's record must name it (PO-19). */
+export const GUARDIAN_SOURCE = "native/windows/SaContain.cs";
+
 /**
- * PO-19's fixed place in the package: `npm run build` compiles SUPERVISOR_SOURCE there once, with the
- * .NET Framework's own csc.exe (scripts/build-windows-launcher.mjs), beside a record of both hashes.
- * Resolved from this module, so it is the same file from `src/` and from `dist/`.
+ * PO-19's fixed place in the package, resolved from this module so it is the same from `src/` and `dist/`:
+ * the script and the DLL it loads with `Add-Type -Path` (scripts/build-native-windows.mjs), and the
+ * launcher that `npm run build` compiles from the DLL's own source as a console program
+ * (scripts/build-windows-launcher.mjs), beside a record of its hashes. A guardian starts through the
+ * launcher: about 75 ms against 320 ms for PowerShell and the script (#144's speed).
  */
-export function packagedSupervisor(): { binary: string; record: string } {
+export function packagedSupervisor(): { binary: string; record: string; script: string; dll: string } {
   const folder = fileURLToPath(new URL("../../../dist/native/windows/", import.meta.url));
-  return { binary: join(folder, "shadow-supervisor.exe"), record: join(folder, "shadow-supervisor.json") };
+  return {
+    binary: join(folder, "shadow-supervisor.exe"), record: join(folder, "shadow-supervisor.json"),
+    script: join(folder, "sa-contain.ps1"), dll: join(folder, "SaContain.dll"),
+  };
 }
 
 /**
  * PO-14 steps 1 and 2 for the Windows launcher, on every launch: the packaged launcher and its record
- * are there as plain files (lstat: no symbolic link or junction), the record names this source's hash,
+ * are there as plain files (lstat: no symbolic link or junction), the record names the guardian's source,
  * and the launcher's bytes hash to the record. Anything else throws, and nothing starts. The launcher is
  * never compiled or written here (PO-19). The check runs just before the launch by path; a same-user swap between them is out of scope (PR note): a missing or altered one is fixed by reinstalling the package,
  * or in a checkout by `npm run build` on Windows.
@@ -600,8 +613,8 @@ export async function supervisorBinary(files = packagedSupervisor()): Promise<st
   await plain(files.binary);
   let record: unknown;
   try { record = JSON.parse(await readFile(files.record, "utf8")); } catch { throw refuse(`record ${files.record} is not readable JSON`); }
-  const { source, sha256: expected } = (typeof record === "object" && record !== null ? record : {}) as { source?: unknown; sha256?: unknown };
-  if (source !== SUPERVISOR_SOURCE_SHA256) throw refuse(`${files.binary} was built from other source`);
+  const { from, sha256: expected } = (typeof record === "object" && record !== null ? record : {}) as { from?: unknown; sha256?: unknown };
+  if (from !== GUARDIAN_SOURCE) throw refuse(`${files.binary} was built from other source`);
   if (typeof expected !== "string" || !/^[0-9a-f]{64}$/.test(expected)) throw refuse(`record ${files.record} names no SHA-256`);
   if (sha256(await readFile(files.binary)) !== expected) throw refuse(`${files.binary} does not match its recorded SHA-256`);
   return files.binary;
