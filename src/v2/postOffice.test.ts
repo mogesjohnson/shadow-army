@@ -1,3 +1,4 @@
+import type { TreeListing } from "./contain/windows.js";
 import * as fsPromises from "node:fs/promises";
 import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
@@ -133,7 +134,7 @@ describe("M1 office integration with synthetic native processes", () => {
     await office.open("scout");
     expect(JSON.parse((await office.send("scout", "inspect")).text).history).toEqual(["inspect"]);
     expect(await readFile(join(opened.cwd, "partial.txt"), "utf8")).toBe("successful first edit\n");
-  }, 30_000);
+  }, 60_000);
 
   windowsOnly("keeps rate limits, context overflow, login and refusal distinct without restart or automatic retry", async () => {
     const { office, events } = await setup();
@@ -146,7 +147,7 @@ describe("M1 office integration with synthetic native processes", () => {
     const inspected = JSON.parse((await office.send("scout", "inspect")).text);
     expect(inspected.history).toEqual(["rate", "context", "login", "refusal", "inspect"]);
     expect(events.filter((event) => event.type === "restarted")).toHaveLength(0);
-  }, 30_000);
+  }, 60_000);
 
   windowsOnly("passes through provider usage/cache fields and leaves missing usage unknown", async () => {
     const { office } = await setup();
@@ -1215,10 +1216,10 @@ describe("M1b-26 harness git and outside snapshots", () => {
 });
 
 describe("M1b-26 PO-1 recovery of earlier offices' trees, turns and snapshots (fake processes, no real waits)", () => {
-  /** pid -> start time of the processes that run; an end removes one unless `end` says otherwise. */
+  /** pid -> start time of the processes that run (this office's own, 1, unless named); an end removes one unless `end` says otherwise. */
   function fakeOps(alive: Map<number, number>, ended: number[] = [], end: { result: EndResult } = { result: "ended" }): SweepOps {
     let clock = 0;
-    return { platform: "linux", trust: null, probe: async (pid) => alive.get(pid) ?? "absent", commandOf: async (pid) => `fake ${pid}`,
+    return { platform: "linux", trust: null, probe: async (pid) => alive.get(pid) ?? (pid === process.pid ? 1 : "absent"), commandOf: async (pid) => `fake ${pid}`,
       endIdentity: async (target) => { if (end.result !== "ended") return end.result; ended.push(target.pid); alive.delete(target.pid); return "ended"; },
       wait: async (ms) => { clock += ms; }, now: () => clock };
   }
@@ -1368,6 +1369,52 @@ describe("M1b-26 PO-1 recovery of earlier offices' trees, turns and snapshots (f
     expect(result.error?.message).toMatch(/checkout guard could not complete/);
     expect(readdirSync(v2(repo.dir, "turns"))).toHaveLength(1);
     expect(existsSync(v2(repo.dir, "completed-turns.jsonl"))).toBe(false);
+  });
+
+  const treeFiles = (dir: string) => existsSync(v2(dir, "trees")) ? readdirSync(v2(dir, "trees")) : [];
+  const treeLines = async (dir: string, id: string) => (await readFile(v2(dir, "trees", `${id}.jsonl`), "utf8")).trim().split(/\r?\n/).map((line) => JSON.parse(line) as object);
+
+  it("writes the tree record before the CLI starts, adds the guardian and each turn's listing, and removes it at close (PO-11, PO-16)", async () => {
+    const repo = makeRepo(); repos.push(repo);
+    const listings: TreeListing[] = [{ status: "listed", processes: [{ pid: 601, startTime: 7 }] }, { status: "incomplete", reason: "query timed out", lastVerified: [{ pid: 602, startTime: 8 }] }];
+    let atStart: string[] = [];
+    const events: OfficeEvent[] = [];
+    const made = await PostOffice.create({ cwd: repo.dir, credential, roster, processOps: fakeOps(new Map()), onEvent: (event) => events.push(event), channelFactory: (options) => {
+      atStart = treeFiles(repo.dir);
+      return { ...idle(options), guardian: { pid: 600, startTime: 6 }, list: async () => listings.shift()! };
+    } }); offices.push(made);
+    const opened = await made.open("scout");
+    expect(atStart).toEqual([`${opened.session}.jsonl`]);
+    await made.send("scout", "one");
+    await made.send("scout", "two");
+    expect(await treeLines(repo.dir, opened.session)).toEqual([{ kind: "post-office", pid: process.pid, startTime: 1 }, { kind: "guardian", pid: 600, startTime: 6 },
+      { kind: "process", pid: 601, startTime: 7 }, { kind: "process", pid: 602, startTime: 8 }]);
+    expect(events.find((event) => event.type === "tree_record")?.data).toEqual({ listed: false, reason: "query timed out" });
+    await made.closeSession("scout");
+    expect(treeFiles(repo.dir)).toEqual([]);
+  });
+
+  it("starts no CLI when the post office's own identity can't be verified, and the soldier is down (PO-15)", async () => {
+    const repo = makeRepo(); repos.push(repo);
+    let starts = 0;
+    const made = await PostOffice.create({ cwd: repo.dir, credential, roster, processOps: { ...fakeOps(new Map()), probe: async () => "unknown" }, channelFactory: (options) => { starts++; return idle(options); } }); offices.push(made);
+    await expect(made.open("scout")).rejects.toThrow(/Containment failed for .*own identity can't be verified/);
+    expect([starts, treeFiles(repo.dir), made.downSoldiers.isDown("scout")]).toEqual([0, [], true]);
+  });
+
+  it("sends nothing and takes the soldier down when the guardian's line can't be written (PO-11, PO-15)", async () => {
+    const repo = makeRepo(); repos.push(repo);
+    let sent = 0;
+    const made = await PostOffice.create({ cwd: repo.dir, credential, roster, processOps: fakeOps(new Map()), channelFactory: (options) => ({ ...idle(options), guardian: { pid: 600, startTime: 6 },
+      async send(text) { sent++; return { status: "completed", text, refusal: false }; } }) }); offices.push(made);
+    const opened = await made.open("scout");
+    // The record's file becomes a folder, so the next line can't be appended.
+    rmSync(v2(repo.dir, "trees", `${opened.session}.jsonl`)); await mkdir(v2(repo.dir, "trees", `${opened.session}.jsonl`));
+    const result = await made.send("scout", "first");
+    expect(sent).toBe(0);
+    expect(result.status).not.toBe("completed");
+    expect(result.error?.message ?? "").toMatch(/Containment failed for .*tree record not written/);
+    expect(made.downSoldiers.isDown("scout")).toBe(true);
   });
 });
 

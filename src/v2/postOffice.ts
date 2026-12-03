@@ -18,7 +18,7 @@ import type { ChannelEvent, ChannelFactory, NativeChannel, RetryNotice, TurnResu
 import { ClaudeChannel } from "./claude.js";
 import { buildStandingInstructions, InstructionsTooLargeError, MAX_INSTRUCTION_TOKENS } from "./instructions.js";
 import { redact, REDACTED, SessionLogs } from "./logs.js";
-import { compareStart, containmentFailedMessage, DownSoldiers, treesDir, type TreeRecord } from "./contain/trees.js";
+import { compareStart, containmentFailedMessage, DownSoldiers, parseTreeLine, TreeRecord, treesDir, windowsIdentity, type Identity } from "./contain/trees.js";
 import { readVerifiedTrees, sweepTrees, systemOps, type SweepOps, type VerifiedTree } from "./contain/sweep.js";
 import type { LeaseRecord } from "./lease.js";
 import { loadV2Roster, resolveShadowNames } from "./roster.js";
@@ -157,8 +157,10 @@ interface Session {
   snapshot?: Snapshot;
   /** WSP-11: what the running read-only turn began with. */
   turnStart?: TurnStart;
-  /** PO-16's record of the soldier's process tree, removed once the tree has ended. Created before start in M1b-26. */
+  /** PO-16's record of the soldier's process tree, written before anything of the session starts, removed once the tree has ended. */
   tree?: TreeRecord;
+  /** PO-11: the current channel's guardian is in the tree's record. */
+  identified?: boolean;
 }
 
 /** The owner's one-line notice for a CLI backing off before an API retry. */
@@ -310,6 +312,8 @@ export class PostOffice {
   /** What the recovery reads once: the last log's end, and earlier offices' tree records as read before the sweep. */
   private lastLogEnd?: string;
   private earlierTrees?: VerifiedTree[];
+  /** The post office's own identity, read once (C1), the first line of every tree record it writes. */
+  private self?: Promise<Identity>;
   /** One harness git for the folder, so a guard timed out twice stays held (WSP-10). */
   private readonly officeGit: { run: RunGit };
   /** WSP-10: harness git for any repository, each command between a hold check before and one after (once the hold is set). */
@@ -819,9 +823,11 @@ export class PostOffice {
     // WSP-10: the worktree is made by harness git under the hold, and its identity is recorded as it is made.
     const ws = claims?.length ? await openWriteSession({ cwd: this.root, soldier: key, claims, ttlMs: WRITE_LEASE_MS, git: this.sessionGit() }) : undefined;
     const id = `session-${randomUUID()}`;
-    let snapshot: Snapshot | undefined;
+    let snapshot: Snapshot | undefined, tree: TreeRecord | undefined;
     let wsRepo: GitRepo | undefined;
     try {
+      // PO-16: the tree's record exists before anything of the session does; one that can't be written starts nothing (PO-15).
+      tree = await this.treeRecord(key, id);
       // WSP-10: the worktree's git identity is read now, before the soldier runs, and used for its audit.
       if (ws) {
         wsRepo = findRepo(ws.cwd);
@@ -831,9 +837,9 @@ export class PostOffice {
       // WSP-11: a soldier whose snapshot can't be made does not start, and never runs in the folder itself.
       if (!ws && !this.snapshots.ok) throw new Error(`${key} can't start: ${this.snapshots.reason}`);
       if (!ws && this.snapshots.ok) snapshot = await openSnapshot({ root: this.snapshots.root, folder: this.root, sessionId: id, repo: this.repo, git: this.harness });
-    } catch (error) { await ws?.release(); throw error; }
+    } catch (error) { await tree?.remove().catch(() => {}); await ws?.release(); throw error; }
     const cwd = ws ? ws.cwd : snapshot!.path;
-    const session: Session = { spec, id, cwd, instructions, ...(snapshot ? { snapshot } : {}), generation: 0, restarts: 0, crashes: [], down: false, tainted: false, restartPending: false, ...(ws ? { write: { ws, repo: wsRepo!, claims: [...claims!] } } : {}) };
+    const session: Session = { spec, id, cwd, instructions, ...(snapshot ? { snapshot } : {}), ...(tree ? { tree } : {}), generation: 0, restarts: 0, crashes: [], down: false, tainted: false, restartPending: false, ...(ws ? { write: { ws, repo: wsRepo!, claims: [...claims!] } } : {}) };
     // C3: other calls wait on the opening promise; the session is published only once its lease and channel exist.
     try {
       if (ws) await this.holdLease(session);
@@ -842,13 +848,94 @@ export class PostOffice {
       this.start(session);
     } catch (error) {
       session.down = true;
-      await session.channel?.close().catch(() => {});
+      // A channel that closed, or never started, leaves no tree; one whose close failed keeps its record for the sweep.
+      if (await (session.channel?.close().then(() => true, () => false) ?? true)) await this.removeTree(session)?.catch(() => {});
       await this.releaseWrite(session);
       throw error;
     }
     this.sessions.set(key, session);
     this.record({ soldier: key, type: "opened", data: { session: id, cwd, ...(ws ? { branch: ws.branch, claims: session.write!.claims } : {}) } }, session);
     return session;
+  }
+
+  /**
+   * PO-16: the session's tree record, written and read back before anything of the session starts. With no process
+   * operations, no verified own identity or a failed write, nothing starts: the soldier is down, with one owner line.
+   */
+  private async treeRecord(key: string, id: string): Promise<TreeRecord> {
+    const fail = async (reason: string): Promise<never> => {
+      const line = containmentFailedMessage(this.names.get(key) ?? key, { reason });
+      this.downSoldiers.fail(key);
+      this.record({ soldier: key, type: "containment_failed", data: { down: true, message: line } });
+      await this.logPending;
+      throw new Error(this.logFailure ? `${line} The post office's log can't be written either: ${String(this.logFailure)}` : line);
+    };
+    const ops = this.ops;
+    if (!ops) return fail(`no process operations on ${process.platform}, so its tree can't be recorded`);
+    let self: Identity;
+    try { self = await this.ownIdentity(ops); } catch (error) { return fail(`the post office's own identity can't be verified: ${message(error)}`); }
+    let record: TreeRecord;
+    try {
+      // C1: made for this user alone, so a loose umask can't leave a folder the next start's check refuses.
+      await mkdir(treesDir(this.root), { recursive: true, mode: 0o700 });
+      record = await TreeRecord.create(this.root, id, self, undefined, (error) => this.record({ soldier: key, type: "tree_record", data: { listed: false, reason: String(error) } }));
+    } catch (error) { return fail(`tree record not written: ${message(error)}`); }
+    const back = await readFile(join(treesDir(this.root), `${id}.jsonl`), "utf8").then((text) => text.split(/\r?\n/).filter(Boolean).map(parseTreeLine), () => []);
+    const first = back[0];
+    if (back.length !== 1 || first?.kind !== "post-office" || first.pid !== self.pid || first.startTime !== self.startTime || first.creationTime !== self.creationTime) {
+      await record.remove().catch(() => {});
+      return fail("tree record not verified: it doesn't read back as written");
+    }
+    return record;
+  }
+
+  /** C1: the post office's own start time, probed twice and the same, before it is trusted. */
+  private ownIdentity(ops: SweepOps): Promise<Identity> {
+    const read = this.self ??= (async () => {
+      const [first, second] = [await ops.probe(process.pid), await ops.probe(process.pid)];
+      if (first === "absent" || first === "unknown" || first !== second) throw new Error(`the process check reads its start time as ${first}, then ${second}`);
+      const self = typeof first === "string" ? windowsIdentity(process.pid, first) : { pid: process.pid, startTime: first };
+      if (!self) throw new Error(`the process check's start time ${first} isn't a creation time`);
+      return self;
+    })();
+    // A failed read is tried again at the next open, not kept.
+    read.catch(() => { if (this.self === read) this.self = undefined; });
+    return read;
+  }
+
+  /** PO-1: a turn's pending baseline needs its post office's identity at a later start, so the tree record stays with it. */
+  private removeTree(session: Session): Promise<void> | undefined {
+    return existsSync(join(turnsDir(this.root), `${session.id}.json`)) ? undefined : session.tree?.remove();
+  }
+
+  /**
+   * PO-11: the guardian, as the channel names it once started, appended to the tree's record once per channel. A write
+   * that fails takes the soldier down with one owner line (PO-15), and its turn sends nothing.
+   */
+  private async identify(session: Session): Promise<void> {
+    const guardian = session.channel?.guardian;
+    if (session.identified || !guardian || !session.tree) return;
+    try {
+      await session.tree.add({ kind: "guardian", pid: guardian.pid, startTime: guardian.startTime, ...(guardian.creationTime === undefined ? {} : { creationTime: guardian.creationTime }) });
+      session.identified = true;
+    } catch (error) {
+      const key = session.spec.key, line = containmentFailedMessage(this.names.get(key) ?? key, { reason: `tree record not written: ${message(error)}` });
+      session.down = true;
+      this.downSoldiers.fail(key);
+      this.record({ soldier: key, type: "containment_failed", data: { down: true, message: line } });
+      await this.logPending;
+      throw new Error(line);
+    }
+  }
+
+  /** PO-11: the tree's processes as the channel lists them go into its record; an incomplete listing is logged and its last verified ones kept. */
+  private async listTree(session: Session): Promise<void> {
+    const channel = session.channel, tree = session.tree;
+    if (!channel?.list || !tree) return;
+    const listed = await channel.list().catch((error: unknown) => ({ status: "incomplete" as const, reason: `the channel's listing failed: ${message(error)}`, lastVerified: [] as Identity[] }));
+    if (listed.status === "ended") return;
+    if (listed.status === "incomplete") this.record({ soldier: session.spec.key, type: "tree_record", data: { listed: false, reason: listed.reason } }, session);
+    await tree.listing(listed.status === "listed" ? listed.processes : listed.lastVerified);
   }
 
   /** WSP-2: the lease must hold while the session is open, so keep renewing it until release. Owner, pid and claims name it: no two live leases overlap. */
@@ -879,6 +966,7 @@ export class PostOffice {
   private start(session: Session): void {
     const generation = ++session.generation;
     session.restartPending = false;
+    session.identified = false;
     session.channel = this.factory({ cwd: session.cwd, model: session.spec.model, autonomy: session.spec.autonomy, instructions: session.instructions,
       onEvent: (event: ChannelEvent) => {
         if (generation !== session.generation) return;
@@ -1034,6 +1122,8 @@ export class PostOffice {
     }
     // WSP-10: an office that stops with a turn open leaves the next one the state trusted before it, not the state it finds.
     await this.hold?.setTurnOpen(++this.openTurns > 0).catch((error: unknown) => { startFailure ??= `the hold could not mark the turn open: ${String(error)}`; session.stopRequested = true; });
+    // PO-11: the guardian goes into the tree's record before the channel's first turn; a failed write sends nothing.
+    if (!session.stopRequested) await this.identify(session).catch((error: unknown) => { startFailure ??= message(error); session.stopRequested = true; });
     let result: TurnResult;
     try {
       this.check();
@@ -1051,6 +1141,7 @@ export class PostOffice {
     this.flushBlocks(session, true);
     if (result.status === "completed") session.loginNeeded = false;
     else if (result.error?.kind === "login_needed") session.loginNeeded = true;
+    await this.listTree(session).catch((error: unknown) => this.record({ soldier: session.spec.key, type: "tree_record", data: { listed: false, reason: message(error) } }, session));
     const changes: string[] = startFailure ? [`checkout guard could not start: ${startFailure}`] : [];
     const start = session.turnStart;
     session.turnStart = undefined;
