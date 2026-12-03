@@ -1317,8 +1317,9 @@ export class PostOffice {
       this.record({ soldier: key, type: "containment_failed", data: { message: containmentFailedMessage(this.names.get(key) ?? key, failure ? { reason: failure } : { leftovers: "unknown" }) } }, session);
       throw new Error(`native descendants for ${key} were not confirmed stopped`);
     }
-    // PO-16: the tree has ended, so its entry goes. A failed removal is logged; the next sweep finds an empty tree.
-    await session.tree?.remove().catch((error: unknown) => this.record({ soldier: key, type: "tree_record", data: { removed: false, reason: String(error) } }, session));
+    // PO-16: the tree has ended, so its entry goes, unless a turn's baseline is still pending (PO-1, C6): a later start
+    // judges that turn by this record's office line. A failed removal is logged; the next sweep finds an empty tree.
+    await this.removeTree(session)?.catch((error: unknown) => this.record({ soldier: key, type: "tree_record", data: { removed: false, reason: String(error) } }, session));
     await this.releaseWrite(session);
     // WSP-11: the snapshot goes with its session. A tainted one keeps the partial work its guard line names.
     const retained = !session.snapshot || session.tainted || !await this.dropSnapshot(session.snapshot, session);

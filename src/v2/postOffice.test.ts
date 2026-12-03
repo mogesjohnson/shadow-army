@@ -1416,6 +1416,24 @@ describe("M1b-26 PO-1 recovery of earlier offices' trees, turns and snapshots (f
     expect(result.error?.message ?? "").toMatch(/Containment failed for .*tree record not written/);
     expect(made.downSoldiers.isDown("scout")).toBe(true);
   });
+
+  it("keeps the tree record while a turn's baseline is pending, so a start after a clean close checks it (C6, PO-1)", async () => {
+    const repo = makeRepo(); repos.push(repo);
+    const index = join(repo.dir, ".git", "index");
+    let saved: Buffer | undefined;
+    const first = await PostOffice.create({ cwd: repo.dir, credential, roster, processOps: fakeOps(new Map()), channelFactory: (options) => ({ ...idle(options),
+      async send(text) { saved = await readFile(index); await writeFile(index, "not an index"); return { status: "completed", text, refusal: false }; } }) });
+    await first.send("scout", "break");
+    await first.close();
+    // The tree record behavior 4 wrote stays, with the office's own line, beside the pending baseline.
+    expect([treeFiles(repo.dir).length, readdirSync(v2(repo.dir, "turns")).length]).toEqual([1, 1]);
+    await writeFile(index, saved!);
+    const events: OfficeEvent[] = [];
+    const second = await start(repo.dir, fakeOps(new Map([[process.pid, 2]])), events);
+    await second.open("scout");
+    expect(readdirSync(v2(repo.dir, "turns"))).toEqual([]);
+    expect(events.some((event) => event.type === "late_guard" && /checked after its post office stopped/.test((event.data as { line: string }).line))).toBe(true);
+  });
 });
 
 describe("M1b-26 review 11: write sessions on harness git, and reconnect cleanup", () => {
