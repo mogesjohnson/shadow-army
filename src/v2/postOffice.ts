@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmdirSync, rmSync, statSync } from "node:fs";
 import { mkdir, open, readdir, readFile, stat, unlink } from "node:fs/promises";
 import { homedir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import type { Roster, SoldierSpec } from "../core/roster.js";
 import { applyAudited } from "./apply.js";
 import type { AppliedFile, ApplyResult } from "../workspace/apply.js";
@@ -79,6 +79,8 @@ export interface OfficeOptions {
 
 /** PO-1: each turn's checkout baseline is kept on disk while the turn runs, so a later post office can close its guard. */
 const turnsDir = (root: string) => join(root, ".shadow", "v2", "turns");
+/** WSP-11: each snapshot's path and git folder as read when it was made, so a later start never reads them from the snapshot. */
+const snapshotsDir = (root: string) => join(root, ".shadow", "v2", "snapshots");
 const stateToJson = (state: RepoState) => ({ ...state, dirty: [...state.dirty], index: [...state.index], refs: [...state.refs] });
 const stateFromJson = (value: ReturnType<typeof stateToJson>): RepoState => ({ head: value.head, branch: value.branch, dirty: new Map(value.dirty), index: new Map(value.index), refs: new Map(value.refs) });
 /** PO-1: one line per finished turn, by turn ID, flushed before its baseline goes; a later start never reports it twice. */
@@ -601,6 +603,59 @@ export class PostOffice {
       }
       await unlink(file).catch(() => {});
     }
+    for (const name of (await readdir(snapshotsDir(this.root)).catch(() => [] as string[])).filter((name) => name.endsWith(".json"))) {
+      const id = name.slice(0, -".json".length), file = join(snapshotsDir(this.root), name);
+      const state = await identity(id);
+      if (state === "unknown") unresolved(id, `${id}'s snapshot`);
+      if (state !== "stopped") continue;
+      let recorded: { path?: string; root?: string; gitDir?: string; head?: string } = {};
+      try { recorded = JSON.parse(await readFile(file, "utf8")); } catch { /* reported below */ }
+      // WSP-11: the root the snapshot was made under, as recorded; the current setting only for records older than that.
+      const root = recorded.root ?? (this.snapshots.ok ? this.snapshots.root : undefined);
+      if (!recorded.path || !root) { unresolved(id, `${id}'s snapshot (no usable record)`); continue; }
+      const snapshot: Snapshot = { path: recorded.path, subfolder: dirname(recorded.path), gitDir: recorded.gitDir ?? "", commonDir: this.repo.commonDir };
+      try {
+        if (!recorded.gitDir) {
+          // A snapshot started but not made: removed as one that timed out (WSP-10).
+          removeInside(root, snapshot.path);
+          this.record({ type: "snapshot", data: { session: id, removed: true, made: false } });
+          await this.durable();
+          await unlink(file).catch(() => {});
+          continue;
+        }
+        if (!existsSync(snapshot.path)) {
+          // An orphan: its folder is gone, its worktree entry may not be. Only that entry goes, never a repository-wide prune.
+          const admin = resolve(snapshot.gitDir);
+          const entry = within(resolve(this.repo.commonDir, "worktrees"), admin) && existsSync(admin);
+          this.record({ type: "snapshot", data: { session: id, orphan: true, line: `${id}'s snapshot at ${snapshot.path} was gone; ${entry ? "its worktree entry is removed" : "it left no worktree entry"}` } });
+          await this.durable();
+          if (entry) rmSync(admin, { recursive: true, force: true });
+          await unlink(file).catch(() => {});
+          continue;
+        }
+        // The git identity recorded as the snapshot was made, never re-read from the snapshot (WSP-10).
+        await this.unheld();
+        const own = this.git({ gitDir: snapshot.gitDir, workTree: snapshot.path, commonDir: snapshot.commonDir });
+        const status = await own.run(["status", "--porcelain", "--untracked-files=all"], "guard");
+        if (status.code !== 0) throw new Error(`git status failed: ${status.stderr.trim() || `exit ${status.code}`}`);
+        const headNow = recorded.head ? await own.run(["rev-parse", "HEAD"], "guard") : undefined;
+        await this.unheld();
+        if (headNow && headNow.code !== 0) throw new Error(`git rev-parse HEAD failed: ${headNow.stderr.trim() || `exit ${headNow.code}`}`);
+        const files = status.stdout.split(/\r?\n/).filter(Boolean).map((line) => line.slice(3));
+        const head = headNow && headNow.stdout.trim() !== recorded.head ? { from: recorded.head!, to: headNow.stdout.trim() } : undefined;
+        if (files.length || head) {
+          const what = [...(files.length ? [`writes: ${files.join(", ")}`] : []), ...(head ? [`HEAD moved from ${head.from} to ${head.to}`] : [])];
+          this.record({ type: "read_violation", data: { session: id, files, ...(head ? { head } : {}), line: `a read-only snapshot the last post office left had ${what.join("; ")}` } });
+        }
+        // The report is on disk before the snapshot it describes goes.
+        await this.durable();
+      } catch (error) {
+        pending ??= error;
+        this.record({ type: "snapshot", data: { session: id, pending: true, reason: String(error) } });
+        continue;
+      }
+      if (!await this.dropSnapshot(snapshot, undefined, root)) pending ??= new Error(`the snapshot ${snapshot.path} could not be removed`);
+    }
     await this.logPending;
     if (pending) throw pending;
   }
@@ -694,7 +749,7 @@ export class PostOffice {
       // A tainted snapshot keeps the partial work its guard line names; an untainted one goes, logged, as at close.
       // A failed removal keeps the session down and its snapshot recorded: the next reconnect or close tries again,
       // and the logged intent lets a later start finish it (PO-1 startup).
-      if (existing.snapshot && !existing.tainted && !await this.dropSnapshot(existing)) {
+      if (existing.snapshot && !existing.tainted && !await this.dropSnapshot(existing.snapshot, existing)) {
         throw new Error(`the old snapshot ${existing.snapshot.path} could not be removed; reconnect or close ${key} to try again`);
       }
       if (existing.snapshot && existing.tainted) this.record({ soldier: key, type: "snapshot", data: { path: existing.snapshot.path, retained: true } }, existing);
@@ -874,7 +929,7 @@ export class PostOffice {
       session.restarts = session.crashes.length;
       // WSP-11: a fresh session gets a fresh snapshot; the old one's writes were reported when its turn's guard closed.
       if (session.snapshot && this.snapshots.ok) {
-        if (!await this.dropSnapshot(session)) throw new Error(`the old snapshot ${session.snapshot.path} could not be removed; reconnect explicitly`);
+        if (!await this.dropSnapshot(session.snapshot, session)) throw new Error(`the old snapshot ${session.snapshot.path} could not be removed; reconnect explicitly`);
         // Removed, so no longer this session's: a failed open below leaves nothing for reconnect to remove again.
         session.snapshot = undefined;
         session.snapshot = await openSnapshot({ root: this.snapshots.root, folder: this.root, sessionId: `${session.id}-r${session.restarts}`, repo: this.repo, git: this.harness });
@@ -1134,7 +1189,7 @@ export class PostOffice {
     await session.tree?.remove().catch((error: unknown) => this.record({ soldier: key, type: "tree_record", data: { removed: false, reason: String(error) } }, session));
     await this.releaseWrite(session);
     // WSP-11: the snapshot goes with its session. A tainted one keeps the partial work its guard line names.
-    const retained = !session.snapshot || session.tainted || !await this.dropSnapshot(session);
+    const retained = !session.snapshot || session.tainted || !await this.dropSnapshot(session.snapshot, session);
     this.record({ soldier: key, type: "session_closed", data: { cwd: session.cwd, retained } }, session);
     // C19/C20: a gap no send claimed, or the close record's own, is reported with its soldier before the session goes.
     await this.settleLogs(session);
@@ -1145,11 +1200,9 @@ export class PostOffice {
    * WSP-11: removes this session's snapshot alone, by `git worktree remove` on its own path (never a repository-wide prune), and
    * checks the result. The intent is logged before and the outcome after, so a later start can find an unfinished removal.
    */
-  private async dropSnapshot(session: Session): Promise<boolean> {
-    const snapshot = session.snapshot;
-    if (!snapshot || !this.snapshots.ok) return false;
-    const root = this.snapshots.root;
-    const note = (data: Record<string, unknown>) => this.record({ soldier: session.spec.key, type: "snapshot", data: { path: snapshot.path, ...data } }, session);
+  private async dropSnapshot(snapshot: Snapshot | undefined, session?: Session, root = this.snapshots.ok ? this.snapshots.root : undefined): Promise<boolean> {
+    if (!snapshot || !root) return false;
+    const note = (data: Record<string, unknown>) => this.record({ ...(session ? { soldier: session.spec.key } : {}), type: "snapshot", data: { path: snapshot.path, ...data } }, session);
     try {
       const real = realish(snapshot.path);
       if (lstatSync(snapshot.path, { throwIfNoEntry: false })?.isSymbolicLink() || real === realish(root) || !within(realish(root), real)) throw new Error(`refusing to remove ${snapshot.path}: not a folder inside ${root}`);
@@ -1161,6 +1214,9 @@ export class PostOffice {
         if (readdirSync(snapshot.subfolder).every((name) => name === FOLDER_FILE)) { rmSync(join(snapshot.subfolder, FOLDER_FILE), { force: true }); rmdirSync(snapshot.subfolder); }
       } catch { /* not there, or not empty */ }
       note({ removed: true });
+      // Its record goes once the removal is logged, so a later start doesn't recover it again (WSP-11).
+      await this.logPending;
+      await unlink(join(snapshotsDir(this.root), `${basename(snapshot.path)}.json`)).catch(() => {});
       return true;
     } catch (error) {
       note({ removed: false, reason: String(error) });

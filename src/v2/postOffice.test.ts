@@ -1282,6 +1282,60 @@ describe("M1b-26 PO-1 recovery of earlier offices' trees, turns and snapshots (f
     await first.open("scout");
     expect(alive.size).toBe(0);
   });
+
+  /** A read-only snapshot a stopped office left: a real worktree under the snapshot root, its record and a dead office's tree. */
+  async function leftSnapshot(repo: ReturnType<typeof makeRepo>, id: string) {
+    const path = join(snapshots, `left-${Date.now()}`, id);
+    await mkdir(dirname(path), { recursive: true });
+    await git(repo.dir, ["worktree", "add", "--detach", path]);
+    const gitDir = (await git(path, ["rev-parse", "--absolute-git-dir"])).trim();
+    const head = (await git(path, ["rev-parse", "HEAD"])).trim();
+    await earlier(repo.dir, { [`snapshots/${id}.json`]: JSON.stringify({ path, root: snapshots, gitDir, head }), [`trees/${id}.jsonl`]: office(999, 5) });
+    return { path, gitDir, record: v2(repo.dir, "snapshots", `${id}.json`) };
+  }
+
+  it("reports a write in a snapshot a dead office left, then removes it and its record (WSP-11)", async () => {
+    const repo = makeRepo(); repos.push(repo);
+    const left = await leftSnapshot(repo, "s-snap");
+    await writeFile(join(left.path, "soldier.txt"), "a write\n");
+    const events: OfficeEvent[] = [];
+    const made = await start(repo.dir, fakeOps(new Map()), events);
+    expect(events.find((event) => event.type === "read_violation")?.data).toMatchObject({ session: "s-snap", files: ["soldier.txt"] });
+    expect([existsSync(left.path), existsSync(left.record)]).toEqual([false, false]);
+    await made.close();
+  }, 60_000);
+
+  it("reports an orphan snapshot whose folder is gone and removes only its own worktree entry (WSP-11)", async () => {
+    const repo = makeRepo(); repos.push(repo);
+    const left = await leftSnapshot(repo, "s-orphan");
+    rmSync(left.path, { recursive: true, force: true });
+    const events: OfficeEvent[] = [];
+    await start(repo.dir, fakeOps(new Map()), events);
+    expect(events.find((event) => event.type === "snapshot" && (event.data as { orphan?: boolean }).orphan)?.data).toMatchObject({ session: "s-orphan", line: expect.stringMatching(/was gone; its worktree entry is removed/) });
+    expect([existsSync(left.gitDir), existsSync(left.record)]).toEqual([false, false]);
+  }, 60_000);
+
+  it("keeps a dead office's turn and snapshot while harness git is held, and recovers both once a hold check passes (WSP-10)", async () => {
+    const repo = makeRepo(); repos.push(repo);
+    // A hook added while the first office runs holds it, and an office that ended held stays held at the next start.
+    const first = await start(repo.dir, fakeOps(new Map()));
+    const hook = join(repo.dir, ".git", "hooks", "post-checkout");
+    await writeFile(hook, "#!/bin/sh\n");
+    await expect(first.open("scout")).rejects.toThrow(/harness git held/);
+    await first.close();
+    const left = await leftSnapshot(repo, "s-held");
+    await earlier(repo.dir, { "turns/s-held.json": JSON.stringify({ turn: "t-held", soldier: "scout", time: new Date().toISOString(), base }) });
+    const events: OfficeEvent[] = [];
+    const second = await start(repo.dir, fakeOps(new Map()), events);
+    expect(events.some((event) => event.type === "startup" && (event.data as { pending?: boolean }).pending)).toBe(true);
+    await expect(second.open("scout")).rejects.toThrow(/harness git held/);
+    expect([existsSync(v2(repo.dir, "turns", "s-held.json")), existsSync(left.path), existsSync(left.record)]).toEqual([true, true, true]);
+    rmSync(hook);
+    await second.open("scout");
+    expect([existsSync(v2(repo.dir, "turns", "s-held.json")), existsSync(left.path), existsSync(left.record)]).toEqual([false, false, false]);
+    expect(events.some((event) => event.type === "late_guard" && /checked after its post office stopped/.test((event.data as { line: string }).line))).toBe(true);
+    await second.close();
+  }, 60_000);
 });
 
 describe("M1b-26 review 11: write sessions on harness git, and reconnect cleanup", () => {
