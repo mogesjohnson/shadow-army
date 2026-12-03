@@ -1,9 +1,9 @@
 // Shadow Army's Windows guardian (spec v2 PO-9, PO-10, PO-19), loaded by sa-contain.ps1 with
 // `Add-Type -Path`: the script compiles nothing. Built for .NET Framework 4 (Windows PowerShell 5.1)
 // by scripts/build-native-windows.mjs. Written as C# 5 so either compiler builds it.
-// Not here yet (M1b-17a): the DACL, folders, process and watch operations, and the guardian's own
-// DACL before it creates the job (PO-9, PO-3).
+// Run with no argument, it does one of PO-19's other operations, named by its request line.
 using System;
+using System.Collections;
 using System.Collections.Generic;
 using System.ComponentModel;
 using System.Globalization;
@@ -44,12 +44,61 @@ public static class SaContain {
   [DllImport("kernel32.dll",SetLastError=true)] static extern bool GetProcessTimes(IntPtr process,out long creation,out long exit,out long kernel,out long user);
   [DllImport("kernel32.dll",SetLastError=true)] static extern bool IsProcessInJob(IntPtr process,IntPtr job,out bool result);
   [DllImport("kernel32.dll")] static extern uint GetCurrentProcessId();
+  [DllImport("kernel32.dll")] static extern IntPtr GetCurrentProcess();
   static void Check(bool value) { if(!value) throw new Win32Exception(Marshal.GetLastWin32Error()); }
 
   // Exit codes as sa-contain.ps1 lists them: 0 ended and confirmed, 1 failed, 2 refused (on standard output).
   public static int Main(string[] args) {
-    if(args.Length!=1 || args[0]!="guard") { Console.Out.WriteLine("{\"kind\":\"refused\",\"reason\":\"unknown operation\"}"); return 2; }
-    return Guard(Console.OpenStandardInput());
+    if(args.Length==1 && args[0]=="guard") return Guard(Console.OpenStandardInput());
+    if(args.Length==0) return Operation(Console.OpenStandardInput());
+    Console.Out.WriteLine("{\"kind\":\"refused\",\"reason\":\"unknown operation\"}"); return 2;
+  }
+
+  // PO-19's one-shot operations (src/v2/contain/windowsOps.ts): one JSON request line with its "op", then one JSON line
+  // per result on standard output, in UTF-8. A failure is one {"error"} line and exit 0, so the post office gets its reason.
+  static StreamWriter Out;
+  static void Emit(object value) { Out.Write(Json.Serialize(value)+"\n"); }
+  static int Operation(Stream input) {
+    Out=new StreamWriter(Console.OpenStandardOutput(),new UTF8Encoding(false)); Out.AutoFlush=true;
+    try {
+      var request=Bootstrap(input);
+      switch(Text(request,"op")) {
+        case "process":
+          // PO-1: null when no live process has the pid; a creation time that can't be read is an error, not "ended".
+          foreach(uint pid in Pids(request)) {
+            long start=StartTimeOf(pid,IntPtr.Zero); if(start<0) throw new Exception("the creation time of pid "+pid+" can't be read");
+            Emit(new Dictionary<string,object> { {"pid",pid}, {"created",start>0 ? (object)Stamp(start) : null} });
+          }
+          return 0;
+        case "watch": return Watch(Pid(request.ContainsKey("pid") ? request["pid"] : null),input);
+      }
+    } catch(Exception error) { Emit(new Dictionary<string,object> { {"error",error.Message} }); return 0; }
+    Out.Write("{\"kind\":\"refused\",\"reason\":\"unknown operation\"}\n"); return 2;
+  }
+  static uint Pid(object value) {
+    long pid=value is int ? (int)value : value is long ? (long)value : 0;
+    if(pid<1 || pid>uint.MaxValue) throw new Exception("not a process id: "+value); return (uint)pid;
+  }
+  static List<uint> Pids(Dictionary<string,object> request) {
+    object value; var list=request.TryGetValue("pids",out value) ? value as IList : null; if(list==null) throw new Exception("the request has no pids");
+    var pids=new List<uint>(); foreach(object item in list) pids.Add(Pid(item)); return pids;
+  }
+
+  // PO-19's watch: the process that started the post office, opened with SYNCHRONIZE and PROCESS_QUERY_LIMITED_INFORMATION.
+  // "gone" only when no process has the pid; it reports "ended" when that process ends, and stops when its standard input closes.
+  static int Watch(uint pid,Stream input) {
+    IntPtr handle=OpenProcess(0x101000,false,pid);
+    if(handle==IntPtr.Zero) { int error=Marshal.GetLastWin32Error(); if(error!=87) throw new Win32Exception(error); Emit(new Dictionary<string,object> { {"event","gone"} }); return 0; }
+    try {
+      long creation,exit,kernel,user; Check(GetProcessTimes(handle,out creation,out exit,out kernel,out user));
+      Emit(new Dictionary<string,object> { {"event","started"}, {"created",Stamp(creation)} });
+      var ended=new ManualResetEvent(false); ended.SafeWaitHandle=new Microsoft.Win32.SafeHandles.SafeWaitHandle(handle,false);
+      var closed=new ManualResetEvent(false);
+      var reader=new Thread(delegate() { try { while(input.ReadByte()!=-1) {} } catch {} closed.Set(); });
+      reader.IsBackground=true; reader.Start();
+      if(WaitHandle.WaitAny(new WaitHandle[] { ended, closed })==0) Emit(new Dictionary<string,object> { {"event","ended"} });
+      return 0;
+    } finally { CloseHandle(handle); }
   }
 
   static readonly object JobGate=new object(),WriteGate=new object();

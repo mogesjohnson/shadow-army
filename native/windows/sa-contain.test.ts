@@ -8,6 +8,7 @@ import net from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { creationTimes, watchProcess } from "../../src/v2/contain/windowsOps.js";
 // @ts-expect-error: a plain .mjs script with no declarations
 import { cscFrom, compileArgs, main, OUT_DIR, peProblem } from "../../scripts/build-native-windows.mjs";
 
@@ -17,6 +18,8 @@ const powershell = join(process.env.SystemRoot ?? "C:\\Windows", "System32", "Wi
 const live = process.platform === "win32" && spawnSync("dotnet", ["--list-sdks"]).status === 0;
 let dir = "";
 let cli = "";
+let built = false;
+const build = () => { if (!built) expect(main({ log: () => {} })).toBe(0); built = true; };
 
 describe("build-native-windows (pure)", () => {
   it("finds the newest SDK's csc.dll and builds deterministically with the path mapped", () => {
@@ -75,7 +78,7 @@ async function guard(env: Record<string, string> = {}, start: Record<string, unk
 
 describe.skipIf(!live)("sa-contain.ps1 guardian (Windows)", () => {
   beforeAll(() => {
-    expect(main({ log: () => {} })).toBe(0);
+    build();
     dir = mkdtempSync(join(tmpdir(), "sa-contain-win-"));
     cli = join(dir, "cli.js");
     // The CLI starts a detached grandchild that outlives it, echoes its standard input, and exits at EOF unless HOLD.
@@ -188,5 +191,62 @@ setInterval(() => {}, 1000);\n`);
     await g.next("closed");
     expect(alive(grandchild)).toBe(false);
     expect(await g.code).toBe(0); // the guardian has exited before afterAll removes its folder
+  });
+});
+
+/** A node process that idles until killed: a stand-in for the post office's starter. */
+const sleeper = () => spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore", windowsHide: true });
+const exited = (child: { once: (event: "exit", done: () => void) => unknown }) => new Promise<void>((done) => { child.once("exit", done); });
+
+describe.skipIf(!live)("sa-contain.ps1 operations, through 17c's client (Windows)", () => {
+  beforeAll(build);
+  const ops = { script };
+
+  it("process: each pid's creation time in order, null for a pid no process has (PO-1)", async () => {
+    const gone = sleeper();
+    const goneEnd = exited(gone);
+    gone.kill();
+    await goneEnd;
+    const times = await creationTimes(ops, [process.pid, gone.pid!]);
+    expect([...times.keys()]).toEqual([process.pid, gone.pid]);
+    expect(times.get(process.pid)).toMatch(/^[1-9]\d+$/);
+    expect(times.get(gone.pid!)).toBeNull();
+    expect((await creationTimes(ops, [process.pid])).get(process.pid)).toBe(times.get(process.pid));
+  });
+
+  it("watch: reports the starter's creation time, then its end (PO-19, PO-7)", async () => {
+    const starter = sleeper();
+    const created = (await creationTimes(ops, [starter.pid!])).get(starter.pid!)!;
+    const watch = watchProcess(ops, starter.pid!, created);
+    expect(await watch.started).toBe(created);
+    starter.kill();
+    expect(await watch.ended).toBe("ended");
+  });
+
+  it("watch: another creation time is a reused pid, and no process is an end", async () => {
+    const starter = sleeper();
+    try {
+      const reused = watchProcess(ops, starter.pid!, "1");
+      expect(await reused.ended).toBe("pid reused");
+      const gone = sleeper();
+      const goneEnd = exited(gone);
+      gone.kill();
+      await goneEnd;
+      const missing = watchProcess(ops, gone.pid!, "1");
+      await expect(missing.started).rejects.toThrow(/could not be opened/);
+      expect(await missing.ended).toBe("ended");
+    } finally { starter.kill(); }
+  });
+
+  it("watch: stops when its standard input closes, with the starter still running", async () => {
+    const starter = sleeper();
+    try {
+      const created = (await creationTimes(ops, [starter.pid!])).get(starter.pid!)!;
+      const watch = watchProcess(ops, starter.pid!, created);
+      await watch.started;
+      watch.stop();
+      expect(await watch.ended).toBe("script exited");
+      expect(alive(starter.pid!)).toBe(true);
+    } finally { starter.kill(); }
   });
 });
