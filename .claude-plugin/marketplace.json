@@ -1,0 +1,14 @@
+{
+  "name": "shadow-army",
+  "owner": { "name": "Shadow Army" },
+  "metadata": {
+    "description": "Shadow Army's own mod, installed from this package (HOST-1, D-28). It depends on no other marketplace."
+  },
+  "plugins": [
+    {
+      "name": "shadow-army",
+      "source": "./plugin",
+      "description": "The /send command and its summary card; the post office runs from the copy of the runtime it carries at runtime/."
+    }
+  ]
+}
