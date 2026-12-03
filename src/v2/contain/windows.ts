@@ -9,6 +9,7 @@ import { delimiter, dirname, extname, isAbsolute, join, relative, resolve, sep, 
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { Writable, type Readable } from "node:stream";
+import { LAUNCHER, LAUNCHER_SUM, verifyLauncher } from "./checksums.js";
 import { windowsIdentity, type Identity } from "./trees.js";
 
 export interface ProcessExit { code: number | null; signal: NodeJS.Signals | null }
@@ -237,6 +238,85 @@ function windowsCommand(file: string, args: string[], env: NodeJS.ProcessEnv): {
   return { file: comspec, commandLine: `${windowsArgument(comspec)} /d /s /v:off /c "${command}"` };
 }
 
+export type ControlEvent = { nonce?: string; kind?: string; pid?: number; code?: number; message?: string; id?: string; guardian?: unknown; processes?: unknown; unverified?: unknown };
+
+/**
+ * PO-19 and PO-2: the loopback listener a guardian connects back to, one connection per nonce. A socket's first
+ * line must be the guardian's hello with this launch's nonce; any other first line, a hello once the nonce is spent,
+ * or 16 KiB without a line closes that socket. Accepted sockets that have not said hello are tracked, and destroyed
+ * once the guardian authenticates and when the launch closes the listener (review 181 C3). Exported for its tests.
+ */
+export function controlListener(nonce: string, onEvent: (event: ControlEvent) => void) {
+  let control: Socket | undefined;
+  const pending = new Set<Socket>();
+  const dropPending = () => { for (const socket of pending) socket.destroy(); pending.clear(); };
+  const server = createServer((socket) => {
+    if (control) { socket.destroy(); return; } // The nonce is spent.
+    pending.add(socket);
+    socket.once("close", () => pending.delete(socket));
+    let buffer = "";
+    let authenticated = false;
+    socket.setEncoding("utf8");
+    socket.on("error", () => {});
+    socket.on("data", (data: string) => {
+      buffer += data;
+      // A listing of a large tree is one long line; only an unauthenticated peer is held to 16 KiB.
+      if (buffer.length > (authenticated ? 4_194_304 : 16_384)) { socket.destroy(); return; }
+      for (let end; (end = buffer.indexOf("\n")) >= 0;) {
+        const line = buffer.slice(0, end); buffer = buffer.slice(end + 1);
+        let event: ControlEvent;
+        try { event = JSON.parse(line); } catch { socket.destroy(); return; }
+        if (!authenticated) {
+          if (control || event.kind !== "hello" || event.nonce !== nonce) { socket.destroy(); return; }
+          authenticated = true; control = socket; pending.delete(socket); dropPending(); server.close();
+          continue;
+        }
+        onEvent(event);
+      }
+    });
+  });
+  return {
+    server,
+    get control() { return control; },
+    /** Ends the guardian's connection, every peer that never said hello, and the listener. */
+    close() { control?.destroy(); dropPending(); server.close(); },
+  };
+}
+
+/** The environment's set values only: the bootstrap line's `env` holds strings (SaContain.cs refuses anything else). */
+const definedEntries = (env: NodeJS.ProcessEnv): Record<string, string> =>
+  Object.fromEntries(Object.entries(env).filter((entry): entry is [string, string] => typeof entry[1] === "string"));
+
+/** What the guardian itself needs from Windows and the .NET runtime; nothing of the CLI's (review 181 C2). */
+const GUARDIAN_ENV = /^(?:systemroot|systemdrive|windir|temp|tmp|comspec|pathext|number_of_processors|processor_architecture)$/i;
+
+/** The guardian's own environment, taken from the soldier's: the CLI's whole environment goes on the bootstrap line (PO-19). */
+export function guardianEnvironment(env: NodeJS.ProcessEnv): Record<string, string> {
+  return Object.fromEntries(Object.entries(definedEntries(env)).filter(([name]) => GUARDIAN_ENV.test(name)));
+}
+
+/** A source run (vitest, tsx) has no built `sa-launcher:` sum, so it pins the checked record's at its first launch. */
+const RUNS_FROM_SOURCE = fileURLToPath(import.meta.url).endsWith(".ts");
+let pinnedSourceSum: string | undefined;
+/** The sum this process holds for the launcher: the built literal, or in a source run the first launch's record. */
+const heldLauncherSum = (recorded: string) => LAUNCHER_SUM ?? (RUNS_FROM_SOURCE ? (pinnedSourceSum ??= recorded) : undefined);
+
+/**
+ * PO-13 and PO-14 step 2 before each guardian spawn (review 181 C1): the launcher against the sum this process
+ * loaded, the `sa-launcher:` literal the build wrote into checksums.js, never a fresh import. A launcher rebuilt
+ * or updated under a running post office no longer matches: the start fails as a containment failure, with no
+ * process started, so PO-15 drops the earlier pass. A source run pins the record's sum at its first launch, so a
+ * rebuild under it fails the same way. A build with no recorded sum is a refused start.
+ */
+export async function checkLauncherSum(held: string | undefined = LAUNCHER_SUM, verify: typeof verifyLauncher = verifyLauncher): Promise<void> {
+  const failure = await verify({ sums: held ? { [LAUNCHER]: held } : {} });
+  if (!failure) return;
+  if (failure.cause === "changed") {
+    throw Object.assign(new Error(`the Windows launcher ${LAUNCHER} changed since this post office loaded its checksum; restart Shadow Army to use the new build`), { containmentFailed: true });
+  }
+  throw refuse(new Error(`No containment on Windows: ${"detail" in failure && failure.detail ? failure.detail : `${LAUNCHER} failed its checksum check`}`));
+}
+
 async function spawnWindows(options: ManagedProcessOptions): Promise<ManagedProcess> {
   // C10 (#123): every setup step can resume after the abort, so each one checks before the next and nothing is spawned.
   const stopIfCancelled = () => { if (options.signal?.aborted) throw new Error("the launch was cancelled"); };
@@ -252,9 +332,9 @@ async function spawnWindows(options: ManagedProcessOptions): Promise<ManagedProc
   // PO-19: a one-time nonce of 32 random bytes; the guardian presents it on its connection back over loopback (PO-2).
   const nonce = randomBytes(32).toString("hex");
   // PO-19: the packaged launcher, checked on every launch; a missing or altered one is a refused start (C11), before any process exists.
-  const supervisor = await supervisorBinary().catch((error: unknown) => { throw refuse(error); });
+  const { binary: supervisor, sha256: recorded } = await checkedSupervisor().catch((error: unknown) => { throw refuse(error); });
+  await checkLauncherSum(heldLauncherSum(recorded));
   stopIfCancelled();
-  let control: Socket | undefined;
   let treeClosed = false;
   let rootPid: number | undefined;
   let guardian: Identity | undefined;
@@ -272,43 +352,24 @@ async function spawnWindows(options: ManagedProcessOptions): Promise<ManagedProc
   const cancel = () => failed(new Error("the launch was cancelled"));
   options.signal?.addEventListener("abort", cancel, { once: true });
   if (options.signal?.aborted) cancel();
-  const server = createServer((socket) => {
-    let buffer = "";
-    let authenticated = false;
-    socket.setEncoding("utf8");
-    socket.on("error", () => {});
-    socket.on("data", (data: string) => {
-      buffer += data;
-      // A listing of a large tree is one long line; only an unauthenticated peer is held to 16 KiB.
-      if (buffer.length > (authenticated ? 4_194_304 : 16_384)) { socket.destroy(); return; }
-      for (let end; (end = buffer.indexOf("\n")) >= 0;) {
-        const line = buffer.slice(0, end); buffer = buffer.slice(end + 1);
-        let event: { nonce?: string; kind?: string; pid?: number; code?: number; message?: string; id?: string; guardian?: unknown; processes?: unknown; unverified?: unknown };
-        try { event = JSON.parse(line); } catch { socket.destroy(); return; }
-        if (!authenticated) {
-          // One connection per nonce: its first line is the guardian's hello. Then the nonce is spent and nothing else is accepted.
-          if (control || event.kind !== "hello" || event.nonce !== nonce) { socket.destroy(); return; }
-          authenticated = true; control = socket; server.close();
-          continue;
-        }
-        if (event.kind === "started" && typeof event.pid === "number") {
-          rootPid = event.pid;
-          guardian = identityFrom(event.guardian);
-          started();
-        } else if (event.kind === "list" && typeof event.id === "string") {
-          const waiting = listings.get(event.id);
-          listings.delete(event.id);
-          if (!waiting) continue;
-          const listing = listingFrom(event, lastVerified);
-          if (listing.status === "listed") lastVerified = listing.processes;
-          waiting(listing);
-        }
-        else if (event.kind === "exited") settleExit({ code: event.code ?? null, signal: null });
-        else if (event.kind === "closed") treeClosed = true;
-        else if (event.kind === "error") failed(new Error(event.message ?? "Windows process containment failed"));
-      }
-    });
+  const link = controlListener(nonce, (event) => {
+    if (event.kind === "started" && typeof event.pid === "number") {
+      rootPid = event.pid;
+      guardian = identityFrom(event.guardian);
+      started();
+    } else if (event.kind === "list" && typeof event.id === "string") {
+      const waiting = listings.get(event.id);
+      listings.delete(event.id);
+      if (!waiting) return;
+      const listing = listingFrom(event, lastVerified);
+      if (listing.status === "listed") lastVerified = listing.processes;
+      waiting(listing);
+    }
+    else if (event.kind === "exited") settleExit({ code: event.code ?? null, signal: null });
+    else if (event.kind === "closed") treeClosed = true;
+    else if (event.kind === "error") failed(new Error(event.message ?? "Windows process containment failed"));
   });
+  const { server } = link;
   const endedOrIncomplete = (): TreeListing => treeClosed ? { status: "ended" }
     : { status: "incomplete", reason: "Windows supervisor stopped without confirming the tree ended", lastVerified };
   let child: ChildProcessWithoutNullStreams | undefined;
@@ -317,7 +378,7 @@ async function spawnWindows(options: ManagedProcessOptions): Promise<ManagedProc
     const { port } = server.address() as AddressInfo;
     stopIfCancelled();
     child = spawn(supervisor, ["guard"], {
-      cwd: options.cwd, env, windowsHide: true, stdio: "pipe",
+      cwd: options.cwd, env: guardianEnvironment(env), windowsHide: true, stdio: "pipe",
     });
     const wrapper = child;
     let diagnostic = "";
@@ -335,32 +396,35 @@ async function spawnWindows(options: ManagedProcessOptions): Promise<ManagedProc
       failed(new Error(`Windows supervisor exited before launch${diagnostic ? `: ${diagnostic}` : ""}`));
       done();
     }));
-    wrapper.stdin.write(`${JSON.stringify({ ...command, cwd: options.cwd, host: LOOPBACK, port, nonce, exitGraceMs, ...(options.listDelayMs ? { listDelayMs: options.listDelayMs } : {}) })}\n`);
+    // PO-19: the CLI's environment travels on the bootstrap line, not by inheritance (review 181 C2).
+    const bootstrap = { ...command, cwd: options.cwd, env: definedEntries(env), host: LOOPBACK, port, nonce, exitGraceMs, ...(options.listDelayMs ? { listDelayMs: options.listDelayMs } : {}) };
+    // Review 181 C4: a bootstrap line that can't be written fails the start now, not after the 15-second timer.
+    wrapper.stdin.write(`${JSON.stringify(bootstrap)}\n`, (error) => { if (error) failed(new Error(`could not send the Windows supervisor its bootstrap line: ${error.message}`)); });
     const launchTimer = setTimeout(() => failed(new Error(`Windows supervisor did not launch within 15 seconds${diagnostic ? `: ${diagnostic}` : ""}`)), 15_000);
     try { await ready; } finally { clearTimeout(launchTimer); options.signal?.removeEventListener("abort", cancel); }
     wrapper.stderr.off("data", captureDiagnostic);
     let closing: Promise<void> | undefined;
     const close = ({ grace = true }: { grace?: boolean } = {}) => {
-      if (closing && !grace) control?.write("kill\n"); // Escalates a graceful close in progress.
+      if (closing && !grace) link.control?.write("kill\n"); // Escalates a graceful close in progress.
       return closing ??= closeOnce(grace);
     };
     const closeOnce = async (grace: boolean) => {
       // The supervisor may wait up to a grace for EOF to reach a CLI that is not reading,
       // then the grace itself, then its tree-empty wait; this timer is only the last resort.
       const killed = setTimeout(() => wrapper.kill(), (grace ? 2 * exitGraceMs : 0) + 15_000);
-      if (!grace) control?.write("kill\n");
+      if (!grace) link.control?.write("kill\n");
       wrapper.stdin.end();
-      if (grace) control?.write("close\n");
-      try { await wrapperClosed; } finally { clearTimeout(killed); control?.destroy(); server.close(); }
+      if (grace) link.control?.write("close\n");
+      try { await wrapperClosed; } finally { clearTimeout(killed); link.close(); }
       if (!treeClosed) throw new Error("Windows supervisor ended without confirming session process-tree cleanup");
     };
     return {
       pid: rootPid!, stdin: wrapper.stdin, stdout: wrapper.stdout, stderr: wrapper.stderr, exited, guardian, droppedPath: dropped,
       list() {
         if (ended || treeClosed) return Promise.resolve(endedOrIncomplete());
-        if (!control || control.destroyed) return Promise.resolve({ status: "incomplete", reason: "Windows supervisor control pipe is closed", lastVerified });
+        if (!link.control || link.control.destroyed) return Promise.resolve({ status: "incomplete", reason: "Windows supervisor control pipe is closed", lastVerified });
         const id = String(++listSequence);
-        const socket = control;
+        const socket = link.control;
         return new Promise<TreeListing>((done) => {
           const timer = setTimeout(() => {
             listings.delete(id);
@@ -377,7 +441,7 @@ async function spawnWindows(options: ManagedProcessOptions): Promise<ManagedProc
     };
   } catch (error) {
     options.signal?.removeEventListener("abort", cancel);
-    control?.destroy(); server.close();
+    link.close();
     if (child && child.exitCode === null) {
       child.kill();
       await new Promise<void>((done) => { child!.once("close", done); setTimeout(done, exitGraceMs).unref(); });
@@ -418,6 +482,11 @@ export function packagedSupervisor(): { binary: string; record: string; script: 
  * or in a checkout by `npm run build` on Windows.
  */
 export async function supervisorBinary(files: { binary: string; record: string; source?: string } = packagedSupervisor()): Promise<string> {
+  return (await checkedSupervisor(files)).binary;
+}
+
+/** supervisorBinary's check, also returning the record's SHA-256 that the launcher matched. */
+async function checkedSupervisor(files: { binary: string; record: string; source?: string } = packagedSupervisor()): Promise<{ binary: string; sha256: string }> {
   const refuse = (why: string) => new Error(
     `No containment on Windows ${release()} ${process.arch}, so no soldier can start: the packaged launcher ${why}. Reinstall Shadow Army; in a checkout, run \`npm run build\` on Windows.`);
   const plain = async (path: string) => {
@@ -438,7 +507,7 @@ export async function supervisorBinary(files: { binary: string; record: string; 
   let current: string | undefined;
   try { if (files.source) current = sha256(await readFile(files.source)); } catch { /* no source here */ }
   if (current !== undefined && source !== current) throw refuse(`${files.binary} was built from an older ${GUARDIAN_SOURCE}`);
-  return files.binary;
+  return { binary: files.binary, sha256: expected };
 }
 
 // PO-16's sweep on Windows. Each call opens the process once and checks it, and ends it, through that one handle:
