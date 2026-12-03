@@ -349,6 +349,18 @@ process.stdout.write(run() + run()); setInterval(() => {}, 1000);`;
       }
     });
 
+    it("a missing folder under a junction is refused in the dry pass: nothing in the batch is created", () => {
+      const real = join(base, "real"), up = join(base, "up"), first = join(base, "first"), shadow = join(up, ".shadow");
+      mkdirSync(real);
+      symlinkSync(real, up, "junction");
+      const lines = folderLines([{ path: first, create: true }, { path: shadow, create: true }]);
+      expect(lines).toEqual([
+        { ...result(first, { ownedByUser: false }), exists: false },
+        { ...result(shadow, { ownedByUser: false, reparsePoint: true }), exists: false, reason: expect.stringContaining(up) },
+      ]);
+      expect([existsSync(first), existsSync(join(real, ".shadow"))]).toEqual([false, false]);
+    });
+
     it("a folder that can't be read is its own line, after the lines before it", () => {
       const v2 = join(base, "v2"), file = join(base, "file");
       mkdirSync(v2);

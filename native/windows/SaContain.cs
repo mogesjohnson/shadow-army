@@ -164,6 +164,7 @@ public static class SaContain {
   // or can't be read, nothing is created or narrowed, and the lines are what that look found. Otherwise each is created, or
   // narrowed to the user, SYSTEM and Administrators, while every folder before it passed: it existed (or was made), the user
   // owns it, and it is no reparse point. A missing folder that wasn't made adds "exists":false; one that can't be read, "error".
+  // A missing folder is checked by the nearest folder above it that exists: under a reparse point, it is one too.
   static string FolderRights(string user) { return "D:P(A;OICI;FA;;;"+user+")(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"; }
   static void Folders(Dictionary<string,object> request) {
     object value; var list=request.TryGetValue("folders",out value) ? value as IList : null; if(list==null) throw new Exception("the request has no folders");
@@ -174,7 +175,7 @@ public static class SaContain {
       paths.Add((string)path); wanted.Add(folder.TryGetValue("create",out create) && create is bool && (bool)create);
     }
     string user=User(); var looked=new List<Dictionary<string,object>>(); bool clear=true;
-    foreach(string path in paths) { var result=Guarded(path,user,false,false); looked.Add(result); clear=clear && !result.ContainsKey("error") && (result.ContainsKey("exists") || Passed(result)); }
+    foreach(string path in paths) { var result=Guarded(path,user,false,false); looked.Add(result); clear=clear && !result.ContainsKey("error") && !(bool)result["reparsePoint"] && (result.ContainsKey("exists") || Passed(result)); }
     if(!clear) { foreach(var result in looked) Emit(result); return; }
     bool passing=true;
     for(int i=0;i<paths.Count;i++) {
@@ -199,6 +200,11 @@ public static class SaContain {
   static Dictionary<string,object> Folder(string path,string user,bool create,bool narrow) {
     var result=new Dictionary<string,object> { {"path",path}, {"ownedByUser",false}, {"reparsePoint",false}, {"created",false}, {"narrowed",false} };
     bool writable; IntPtr handle=OpenFolder(path,out writable);
+    if(handle==IntPtr.Zero) {
+      // A missing folder's nearest folder that exists is checked before anything is made, in the dry pass and again here.
+      string above=Above(path);
+      if(above!=null) { result["reparsePoint"]=true; result["reason"]=above; result["exists"]=false; return result; }
+    }
     if(handle==IntPtr.Zero && create) {
       var made=new System.Security.AccessControl.RawSecurityDescriptor("O:"+user+FolderRights(user));
       var bytes=new byte[made.BinaryLength]; made.GetBinaryForm(bytes,0); var pin=GCHandle.Alloc(bytes,GCHandleType.Pinned);
@@ -228,6 +234,18 @@ public static class SaContain {
       Check(SetKernelObjectSecurity(handle,0x80000004,bytes));
       result["narrowed"]=true; return result;
     } finally { CloseHandle(handle); }
+  }
+  // For a missing folder: why the nearest folder above it that exists is a reparse point or reached through one, else null.
+  static string Above(string path) {
+    for(string up=Path.GetDirectoryName(path);up!=null;up=Path.GetDirectoryName(up)) {
+      bool writable; IntPtr handle=OpenFolder(up,out writable); if(handle==IntPtr.Zero) continue;
+      try {
+        FILE_INFO info; Check(GetFileInformationByHandle(handle,out info));
+        if((info.attributes&0x400)!=0) return "a folder above it is a reparse point: "+up;
+        string actual=Redirected(handle,up); return actual==null ? null : "a folder above it is a reparse point: it is "+actual;
+      } finally { CloseHandle(handle); }
+    }
+    return null;
   }
   // OPEN_EXISTING with BACKUP_SEMANTICS | OPEN_REPARSE_POINT: FILE_READ_ATTRIBUTES | READ_CONTROL, with WRITE_DAC unless on a folder
   // whose DACL the user can't change. Zero when there is no such folder.
