@@ -322,6 +322,7 @@ describe("the packaged Windows launcher (PO-19, checked before every launch as P
   it("has no run-time launcher compile left in the module (PO-19)", async () => {
     const source = await readFile(new URL("./windows.ts", import.meta.url), "utf8");
     expect(source).not.toMatch(/OutputAssembly|mkdtemp|writeFile/); // It writes no file at all.
+    expect(source).not.toMatch(/SUPERVISOR_SOURCE|CreateJobObject/); // The guardian's C# is no longer a string (VER-6).
     const files = packagedSupervisor();
     expect(files.binary).toMatch(/[\\/]dist[\\/]native[\\/]windows[\\/]shadow-supervisor\.exe$/);
     expect([files.script, files.dll]).toEqual([join(dirname(files.binary), "sa-contain.ps1"), join(dirname(files.binary), "SaContain.dll")]);
