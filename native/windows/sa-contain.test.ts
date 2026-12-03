@@ -322,7 +322,7 @@ process.stdout.write(run() + run()); setInterval(() => {}, 1000);`;
       symlinkSync(target, logs, "junction");
       const before = [v2, trees, target, join(target, "old.log")].map(sddl);
       const results = await checkFolders(ops, [{ path: v2, create: false }, { path: logs, create: true }, { path: trees, create: true }, { path: made, create: true }]);
-      expect(results).toEqual([result(v2), result(logs, { reparsePoint: true }), result(trees), result(made, { ownedByUser: false })]);
+      expect(results).toEqual([result(v2), result(logs, { reparsePoint: true }), result(trees), result(made, { ownedByUser: false, exists: false })]);
       expect(existsSync(made)).toBe(false);
       expect([v2, trees, target, join(target, "old.log")].map(sddl)).toEqual(before);
     });
@@ -347,6 +347,18 @@ process.stdout.write(run() + run()); setInterval(() => {}, 1000);`;
       for (const path of [`\\\\?\\${base}`, `\\\\.\\${base}`, "C:relative", "\\rooted"]) {
         expect(folderLines([{ path, create: true }])).toEqual([{ error: expect.stringContaining("not a folder request") }]);
       }
+    });
+
+    it("a missing folder under a junction is refused in the dry pass: nothing in the batch is created", () => {
+      const real = join(base, "real"), up = join(base, "up"), first = join(base, "first"), shadow = join(up, ".shadow");
+      mkdirSync(real);
+      symlinkSync(real, up, "junction");
+      const lines = folderLines([{ path: first, create: true }, { path: shadow, create: true }]);
+      expect(lines).toEqual([
+        { ...result(first, { ownedByUser: false }), exists: false },
+        { ...result(shadow, { ownedByUser: false, reparsePoint: true }), exists: false, reason: expect.stringContaining(up) },
+      ]);
+      expect([existsSync(first), existsSync(join(real, ".shadow"))]).toEqual([false, false]);
     });
 
     it("a folder that can't be read is its own line, after the lines before it", () => {

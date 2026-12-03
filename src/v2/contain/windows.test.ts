@@ -1,6 +1,6 @@
 import { execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { link, lstat, mkdtemp, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { cp, link, lstat, mkdtemp, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { renameSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
@@ -640,20 +640,30 @@ describe("the guardian's environment and the launcher's loaded sum (review 181 C
   }, 30_000);
 });
 
-// Last in this file: it rebuilds the launcher, and this file's source run pinned the earlier build's sum.
+// It rebuilds the launcher in a temporary copy of the built package, never the checkout's (review 183 C2).
 describe("the built driver checks the launcher against the sum it loaded (review 181 C1, PO-13)", () => {
   windowsOnly("refuses a second spawn after the launcher is rebuilt under a running post office", async () => {
-    const built = join(process.cwd(), "dist", "v2", "contain");
+    const checkout = process.cwd(), copy = await directory();
+    const kept = [join("dist", "native", "windows", "shadow-supervisor.exe"), join("dist", "native", "windows", "shadow-supervisor.json"), join("dist", "v2", "contain", "checksums.js")];
+    const digests = () => Promise.all(kept.map(async (file) => createHash("sha256").update(await readFile(join(checkout, file))).digest("hex")));
+    const before = await digests();
+    for (const part of ["dist", join("native", "windows", "SaContain.cs")]) await cp(join(checkout, part), join(copy, part), { recursive: true });
+    await writeFile(join(copy, "package.json"), '{ "type": "module" }\n');
+    const built = join(copy, "dist", "v2", "contain");
     const driver = await import(pathToFileURL(join(built, "windows.js")).href) as typeof import("./windows.js");
     const sums = await import(pathToFileURL(join(built, "checksums.js")).href) as typeof import("./checksums.js");
     expect(sums.LAUNCHER_SUM).toMatch(/^[0-9a-f]{64}$/); // `npm run build` wrote it.
     expect(await sums.verifyLauncher()).toBeNull();
     const first = await driver.spawnManagedProcess({ file: process.execPath, args: ["-e", "process.stdin.resume();setInterval(()=>{},1000);"], cwd: await directory(), exitGraceMs: 0 });
     sessions.push(first); first.stdout.resume(); first.stderr.resume();
-    execFileSync(process.execPath, [join(process.cwd(), "scripts", "build-windows-launcher.mjs")], { stdio: "ignore", windowsHide: true });
-    const record = JSON.parse(await readFile(packagedSupervisor().record, "utf8")) as { sha256: string };
+    const { main } = await import(pathToFileURL(join(checkout, "scripts", "build-windows-launcher.mjs")).href) as { main: (options: { cwd: string }) => Promise<number> };
+    vi.spyOn(console, "log").mockImplementation(() => {});
+    expect(await main({ cwd: copy })).toBe(0);
+    vi.mocked(console.log).mockRestore();
+    const record = JSON.parse(await readFile(driver.packagedSupervisor().record, "utf8")) as { sha256: string };
     expect(record.sha256).not.toBe(sums.LAUNCHER_SUM); // csc stamps each build.
     expect(await sums.verifyLauncher()).toEqual({ cause: "changed", file: sums.LAUNCHER });
     await expect(driver.spawnManagedProcess({ file: process.execPath, args: ["-e", ""], cwd: await directory() })).rejects.toMatchObject({ containmentFailed: true });
+    expect(await digests()).toEqual(before); // The checkout's launcher, record and compiled sum are as they were.
   }, 120_000);
 });
