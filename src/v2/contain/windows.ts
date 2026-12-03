@@ -400,22 +400,24 @@ export const GUARDIAN_SOURCE = "native/windows/SaContain.cs";
  * (scripts/build-windows-launcher.mjs), beside a record of its hashes. A guardian starts through the
  * launcher: about 75 ms against 320 ms for PowerShell and the script (#144's speed).
  */
-export function packagedSupervisor(): { binary: string; record: string; script: string; dll: string } {
+export function packagedSupervisor(): { binary: string; record: string; script: string; dll: string; source: string } {
   const folder = fileURLToPath(new URL("../../../dist/native/windows/", import.meta.url));
   return {
     binary: join(folder, "shadow-supervisor.exe"), record: join(folder, "shadow-supervisor.json"),
     script: join(folder, "sa-contain.ps1"), dll: join(folder, "SaContain.dll"),
+    source: fileURLToPath(new URL("../../../native/windows/SaContain.cs", import.meta.url)),
   };
 }
 
 /**
  * PO-14 steps 1 and 2 for the Windows launcher, on every launch: the packaged launcher and its record
  * are there as plain files (lstat: no symbolic link or junction), the record names the guardian's source,
- * and the launcher's bytes hash to the record. Anything else throws, and nothing starts. The launcher is
+ * and the launcher's bytes hash to the record (the sum in the post office's own code is checked by
+ * checksums.ts's verifyLauncher, PO-14 step 2). Anything else throws, and nothing starts. The launcher is
  * never compiled or written here (PO-19). The check runs just before the launch by path; a same-user swap between them is out of scope (PR note): a missing or altered one is fixed by reinstalling the package,
  * or in a checkout by `npm run build` on Windows.
  */
-export async function supervisorBinary(files = packagedSupervisor()): Promise<string> {
+export async function supervisorBinary(files: { binary: string; record: string; source?: string } = packagedSupervisor()): Promise<string> {
   const refuse = (why: string) => new Error(
     `No containment on Windows ${release()} ${process.arch}, so no soldier can start: the packaged launcher ${why}. Reinstall Shadow Army; in a checkout, run \`npm run build\` on Windows.`);
   const plain = async (path: string) => {
@@ -427,10 +429,15 @@ export async function supervisorBinary(files = packagedSupervisor()): Promise<st
   await plain(files.binary);
   let record: unknown;
   try { record = JSON.parse(await readFile(files.record, "utf8")); } catch { throw refuse(`record ${files.record} is not readable JSON`); }
-  const { from, sha256: expected } = (typeof record === "object" && record !== null ? record : {}) as { from?: unknown; sha256?: unknown };
+  const { from, source, sha256: expected } = (typeof record === "object" && record !== null ? record : {}) as { from?: unknown; source?: unknown; sha256?: unknown };
   if (from !== GUARDIAN_SOURCE) throw refuse(`${files.binary} was built from other source`);
   if (typeof expected !== "string" || !/^[0-9a-f]{64}$/.test(expected)) throw refuse(`record ${files.record} names no SHA-256`);
-  if (sha256(await readFile(files.binary)) !== expected) throw refuse(`${files.binary} does not match its recorded SHA-256`);
+  const actual = sha256(await readFile(files.binary));
+  if (actual !== expected) throw refuse(`${files.binary} does not match its recorded SHA-256`);
+  // A launcher left from older source (a csc that failed after an edit) is refused; a package ships no source, so only a checkout has it to compare.
+  let current: string | undefined;
+  try { if (files.source) current = sha256(await readFile(files.source)); } catch { /* no source here */ }
+  if (current !== undefined && source !== current) throw refuse(`${files.binary} was built from an older ${GUARDIAN_SOURCE}`);
   return files.binary;
 }
 

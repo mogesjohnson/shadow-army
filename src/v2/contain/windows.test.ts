@@ -272,9 +272,11 @@ describe("reading the supervisor's listing reply (PO-11)", () => {
 describe("the packaged Windows launcher (PO-19, checked before every launch as PO-14 steps 1 and 2 say)", () => {
   const hashOf = (bytes: string | Buffer) => createHash("sha256").update(bytes).digest("hex");
   // A launcher and record as the build writes them, in a folder of the test's own.
+  const launcher = (files: Parameters<typeof supervisorBinary>[0]) => supervisorBinary(files);
   const packaged = async (bytes = "MZ launcher", ...record: unknown[]) => {
     const folder = await directory();
-    const files = { binary: join(folder, "shadow-supervisor.exe"), record: join(folder, "shadow-supervisor.json") };
+    const files = { binary: join(folder, "shadow-supervisor.exe"), record: join(folder, "shadow-supervisor.json"), source: join(folder, "SaContain.cs") };
+    await writeFile(files.source, "cs");
     await writeFile(files.binary, bytes);
     await writeFile(files.record, JSON.stringify(record.length ? record[0] : { from: GUARDIAN_SOURCE, source: hashOf("cs"), sha256: hashOf(bytes) }));
     return files;
@@ -282,31 +284,37 @@ describe("the packaged Windows launcher (PO-19, checked before every launch as P
 
   it("accepts the launcher its record names, built from the guardian's source", async () => {
     const files = await packaged();
-    expect(await supervisorBinary(files)).toBe(files.binary);
+    expect(await launcher(files)).toBe(files.binary);
+  });
+
+  it("refuses a launcher built from older source than the checkout's", async () => {
+    const files = await packaged();
+    await writeFile(files.source, "cs edited");
+    await expect(launcher(files)).rejects.toThrow(/built from an older native\/windows\/SaContain\.cs/);
   });
 
   it("refuses a missing launcher or record, and writes or compiles nothing in their place", async () => {
     const files = await packaged();
     await rm(files.binary);
-    await expect(supervisorBinary(files)).rejects.toThrow(/no soldier can start: the packaged launcher .*shadow-supervisor\.exe is missing/);
-    expect(await readdir(dirname(files.binary))).toEqual(["shadow-supervisor.json"]);
+    await expect(launcher(files)).rejects.toThrow(/no soldier can start: the packaged launcher .*shadow-supervisor\.exe is missing/);
+    expect((await readdir(dirname(files.binary))).sort()).toEqual(["SaContain.cs", "shadow-supervisor.json"]);
     const other = await packaged();
     await rm(other.record);
-    await expect(supervisorBinary(other)).rejects.toThrow(/shadow-supervisor\.json is missing/);
-    expect(await readdir(dirname(other.binary))).toEqual(["shadow-supervisor.exe"]);
+    await expect(launcher(other)).rejects.toThrow(/shadow-supervisor\.json is missing/);
+    expect((await readdir(dirname(other.binary))).sort()).toEqual(["SaContain.cs", "shadow-supervisor.exe"]);
   });
 
   it("refuses an altered launcher, a record for other source, and a record that names no hash", async () => {
     const altered = await packaged();
     await writeFile(altered.binary, "MZ planted");
-    await expect(supervisorBinary(altered)).rejects.toThrow(/does not match its recorded SHA-256/);
-    await expect(supervisorBinary(await packaged("MZ old", { source: "0".repeat(64), sha256: hashOf("MZ old") }))).rejects.toThrow(/built from other source/);
+    await expect(launcher(altered)).rejects.toThrow(/does not match its recorded SHA-256/);
+    await expect(launcher(await packaged("MZ old", { source: "0".repeat(64), sha256: hashOf("MZ old") }))).rejects.toThrow(/built from other source/);
     for (const record of [null, [], { from: "supervisor.cs", sha256: hashOf("MZ launcher") }, { from: GUARDIAN_SOURCE }, { from: GUARDIAN_SOURCE, sha256: "X".repeat(64) }]) {
-      await expect(supervisorBinary(await packaged("MZ launcher", record))).rejects.toThrow(/built from other source|names no SHA-256/);
+      await expect(launcher(await packaged("MZ launcher", record))).rejects.toThrow(/built from other source|names no SHA-256/);
     }
     const unreadable = await packaged();
     await writeFile(unreadable.record, "{");
-    await expect(supervisorBinary(unreadable)).rejects.toThrow(/is not readable JSON/);
+    await expect(launcher(unreadable)).rejects.toThrow(/is not readable JSON/);
   });
 
   it("refuses a launcher or record behind a link or junction", async () => {
@@ -314,8 +322,8 @@ describe("the packaged Windows launcher (PO-19, checked before every launch as P
     const linked = await directory();
     const files = { binary: join(linked, "shadow-supervisor.exe"), record: real.record };
     await symlink(await directory(), files.binary, "junction"); // Needs no privilege on Windows.
-    await expect(supervisorBinary(files)).rejects.toThrow(/is not a plain file/);
-    await expect(supervisorBinary({ binary: real.binary, record: files.binary })).rejects.toThrow(/is not a plain file/);
+    await expect(launcher(files)).rejects.toThrow(/is not a plain file/);
+    await expect(launcher({ binary: real.binary, record: files.binary })).rejects.toThrow(/is not a plain file/);
   });
 
   // The launcher only: the sweep helper's Add-Type predates this PR (PO-16), a separate build note.
