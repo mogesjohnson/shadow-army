@@ -78,8 +78,8 @@ function stripItem(s: Soldier, mode: StripMode): Row {
   return row;
 }
 
-function stripAt(soldiers: Soldier[], mode: StripMode, ascii: boolean, marker: Row = []): Row {
-  const row: Row = [seg(" "), seg("army", "ac", true), seg("  ")];
+function stripAt(soldiers: Soldier[], mode: StripMode, ascii: boolean, marker: Row = [], prefix = true): Row {
+  const row: Row = prefix ? [seg(" "), seg("army", "ac", true), seg("  ")] : [seg(" ")];
   soldiers.forEach((s, i) => {
     if (i) row.push(seg("  "));
     row.push(...asciiRow(stripItem(s, mode), ascii));
@@ -104,13 +104,16 @@ export function stripRow(view: ArmyView, right: Row = []): Row {
   }
   const shown = [...view.soldiers];
   const folded: Soldier[] = [];
+  // Every candidate keeps both counts whole: `+N more` and `+M · /decisions`. A shorter form of the same marker
+  // is tried before folding one more soldier; the decorative "army" prefix goes only when no soldier is left.
   const markers = (): Row[] => {
     const owner = folded.filter((s) => needs(s.state)).length;
     const more = folded.length - owner;
     const m = (t: string, tone: Tone): Row => [seg(t, tone, true)];
-    const decisions = m(`+${owner} · /decisions`, "wn");
     if (!owner) return [m(`+${more} more`, "dm")];
-    return more ? [[...m(`+${more} more`, "dm"), seg("  "), ...decisions], decisions] : [decisions];
+    const decisions = m(`+${owner} · /decisions`, "wn");
+    if (!more) return [decisions];
+    return [[...m(`+${more} more`, "dm"), seg("  "), ...decisions], [...m(`+${more}`, "dm"), seg(" "), ...m(`+${owner} /decisions`, "wn")]];
   };
   // Fold the last soldier that needs nothing; once only owner-attention soldiers remain, fold from the end.
   while (shown.length) {
@@ -122,7 +125,12 @@ export function stripRow(view: ArmyView, right: Row = []): Row {
       if (rowWidth(row) <= room) return done(row);
     }
   }
-  return done(stripAt([], "tag", ascii, markers()[0]));
+  const last = markers();
+  for (const marker of last) {
+    const row = stripAt([], "tag", ascii, marker);
+    if (rowWidth(row) <= room) return done(row);
+  }
+  return done(stripAt([], "tag", ascii, last[last.length - 1], false));
 }
 
 /**

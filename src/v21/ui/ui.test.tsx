@@ -42,8 +42,22 @@ describe("v2.1 strip (HOST-6)", () => {
     expect(strip(44, false, late)).toEqual([" army  ! Be waiting  ! Bl waiting  +4 more"]);
     const rows = strip(30, false, late);
     expect(rows[0]).toContain("/decisions");
-    expect(rows[0]).toMatch(/\+\d+ · \/decisions/);
+    expect(rows[0]).toMatch(/\+\d+ (· )?\/decisions/);
     expect(Array.from(rows[0]).length).toBeLessThanOrEqual(30);
+  });
+
+  it("keeps both overflow counts and the decisions link with one idle and eight waiting soldiers (C1)", () => {
+    const army = Array.from({ length: 9 }, (_, i) => ({ ...ROSTER[0], id: `s${i}`, name: `Soldier${i}`, tag: `S${i}`, state: i === 0 ? ("idle" as const) : ("wait" as const) }));
+    const right = [{ text: "x".repeat(26) }];
+    for (const [w, r] of [[44, []], [44, right], [60, right]] as const) {
+      for (const ascii of [false, true]) {
+        const row = plain(stripRow(warTable(w, ascii, army), [...r]));
+        expect(stringWidth(row)).toBe(w);
+        expect(row).toMatch(/\+1(?!\d)/);
+        expect(row).toMatch(/\+\d+ ([·.] )?\/decisions/);
+        if (r.length) expect(row.endsWith("x".repeat(26))).toBe(true);
+      }
+    }
   });
 
   it("keeps the right-hand segment when the strip folds", () => {
