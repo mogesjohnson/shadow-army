@@ -6,6 +6,12 @@
 # Exit codes: 0 ended and confirmed, 1 failed, 2 refused (an unknown operation),
 # 3 ConstrainedLanguage mode, 4 the DLL failed to load. A refusal is one JSON line on standard output,
 # where nothing else is yet: no CLI has started. That mode allows no method call that writes to standard error.
+#
+# Stopping a stuck post office or guardian by hand: the dacl operation (PO-3) leaves the user only
+# PROCESS_TERMINATE, SYNCHRONIZE and PROCESS_QUERY_LIMITED_INFORMATION on it, so taskkill /F, Stop-Process -Force
+# and Node's process.kill(pid) are refused. A handle asking for PROCESS_TERMINATE alone ends it, from Windows PowerShell:
+#   [Diagnostics.Process]::GetProcessById(<pid>).Kill()
+# Ending a guardian closes its job, which ends its CLI and everything the CLI started.
 $ErrorActionPreference = 'Stop'
 
 # Smart App Control's state (PO-19): 0 off, 1 on, 2 evaluation; -1 when it can't be read.

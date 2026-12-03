@@ -60,6 +60,9 @@ public static class SaContain {
   [DllImport("advapi32.dll")] static extern uint GetSecurityInfo(IntPtr handle,int type,uint info,out IntPtr owner,out IntPtr group,out IntPtr dacl,out IntPtr sacl,out IntPtr descriptor);
   [DllImport("advapi32.dll")] static extern uint GetSecurityDescriptorLength(IntPtr descriptor);
   [DllImport("kernel32.dll")] static extern IntPtr LocalFree(IntPtr memory);
+  [DllImport("advapi32.dll",SetLastError=true)] static extern bool SetKernelObjectSecurity(IntPtr handle,uint info,byte[] descriptor);
+  [DllImport("kernel32.dll",CharSet=CharSet.Unicode,SetLastError=true)] static extern uint GetFinalPathNameByHandle(IntPtr file,StringBuilder path,uint length,uint flags);
+  [DllImport("kernel32.dll",CharSet=CharSet.Unicode,SetLastError=true)] static extern uint GetLongPathName(string path,StringBuilder full,uint length);
   [StructLayout(LayoutKind.Sequential)] struct SECURITY_ATTRIBUTES { public int length; public IntPtr descriptor; public bool inherit; }
   [StructLayout(LayoutKind.Sequential)] struct FILE_INFO { public uint attributes,c1,c2,a1,a2,w1,w2,volume,sizeHigh,sizeLow,links,indexHigh,indexLow; }
   static void Check(bool value) { if(!value) throw new Win32Exception(Marshal.GetLastWin32Error()); }
@@ -121,19 +124,24 @@ public static class SaContain {
     string user=User(); uint error=SetDacl(process,Dacl(Rights("0x101001",user)));
     var result=new Dictionary<string,object> { {"process",error==0} };
     if(error!=0) result["reason"]=new Win32Exception((int)error).Message;
-    byte[] threadDacl=Dacl(Rights("0x100800",user)); int set=0,open=0;
-    IntPtr snapshot=CreateToolhelp32Snapshot(4,0); if(snapshot==new IntPtr(-1)) throw new Win32Exception(Marshal.GetLastWin32Error());
-    try {
+    byte[] threadDacl=Dacl(Rights("0x100800",user)); int[] counts=new int[2]; // threads set, threads left open
+    // A snapshot or a listing that fails keeps the process result, and says the thread count is partial.
+    IntPtr snapshot=CreateToolhelp32Snapshot(4,0);
+    if(snapshot==new IntPtr(-1)) result["threadError"]="the threads can't be listed: "+new Win32Exception(Marshal.GetLastWin32Error()).Message;
+    else try {
       var entry=new THREADENTRY32(); entry.size=(uint)Marshal.SizeOf(typeof(THREADENTRY32));
-      for(bool more=Thread32First(snapshot,ref entry);more;more=Thread32Next(snapshot,ref entry)) {
-        if(entry.owner!=pid) continue;
-        IntPtr thread=OpenThread(0x40800,false,entry.thread); // WRITE_DAC | THREAD_QUERY_LIMITED_INFORMATION
-        if(thread==IntPtr.Zero) { open++; continue; }
-        // A thread id the snapshot listed can have been reused by another process's thread since.
-        try { if(GetProcessIdOfThread(thread)!=pid) continue; if(SetDacl(thread,threadDacl)==0) set++; else open++; } finally { CloseHandle(thread); }
-      }
+      for(bool more=Thread32First(snapshot,ref entry);more;more=Thread32Next(snapshot,ref entry)) ShieldThread(entry,pid,threadDacl,counts);
+      int last=Marshal.GetLastWin32Error(); // ERROR_NO_MORE_FILES is the listing's normal end
+      if(last!=18) result["threadError"]="the thread listing stopped early: "+new Win32Exception(last).Message;
     } finally { CloseHandle(snapshot); }
-    result["threads"]=set; result["open"]=open; return result;
+    result["threads"]=counts[0]; result["open"]=counts[1]; return result;
+  }
+  static void ShieldThread(THREADENTRY32 entry,uint pid,byte[] dacl,int[] counts) {
+    if(entry.owner!=pid) return;
+    IntPtr thread=OpenThread(0x40800,false,entry.thread); // WRITE_DAC | THREAD_QUERY_LIMITED_INFORMATION
+    if(thread==IntPtr.Zero) { counts[1]++; return; }
+    // A thread id the snapshot listed can have been reused by another process's thread since.
+    try { if(GetProcessIdOfThread(thread)!=pid) return; if(SetDacl(thread,dacl)==0) counts[0]++; else counts[1]++; } finally { CloseHandle(thread); }
   }
 
   // The dacl operation's target is the post office: the process that started this one, and started before it.
@@ -151,28 +159,43 @@ public static class SaContain {
     finally { if(handle!=IntPtr.Zero) CloseHandle(handle); }
   }
 
-  // PO-19's folders: one line per folder, in the order asked. A folder is opened without following a reparse point. It is
-  // created, or narrowed to the user, SYSTEM and Administrators, only while every folder before it passed: it existed (or was
-  // made), the user owns it, and it is no reparse point. A missing folder that wasn't made adds "exists":false.
+  // PO-19's folders: one line per folder, in the order asked. A folder is opened without following a reparse point. PO-5:
+  // every folder is checked before anything is written. If one that exists is another user's, a reparse point, under one,
+  // or can't be read, nothing is created or narrowed, and the lines are what that look found. Otherwise each is created, or
+  // narrowed to the user, SYSTEM and Administrators, while every folder before it passed: it existed (or was made), the user
+  // owns it, and it is no reparse point. A missing folder that wasn't made adds "exists":false; one that can't be read, "error".
   static string FolderRights(string user) { return "D:P(A;OICI;FA;;;"+user+")(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"; }
   static void Folders(Dictionary<string,object> request) {
     object value; var list=request.TryGetValue("folders",out value) ? value as IList : null; if(list==null) throw new Exception("the request has no folders");
-    string user=User(); bool passing=true;
+    var paths=new List<string>(); var wanted=new List<bool>();
     foreach(object item in list) {
       var folder=item as Dictionary<string,object>; object path,create;
       if(folder==null || !folder.TryGetValue("path",out path) || !Absolute(path as string)) throw new Exception("not a folder request: "+Json.Serialize(item));
-      bool wanted=folder.TryGetValue("create",out create) && create is bool && (bool)create;
-      var result=Folder((string)path,user,passing && wanted,passing);
-      passing=passing && (bool)result["ownedByUser"] && !(bool)result["reparsePoint"];
-      Emit(result);
+      paths.Add((string)path); wanted.Add(folder.TryGetValue("create",out create) && create is bool && (bool)create);
+    }
+    string user=User(); var looked=new List<Dictionary<string,object>>(); bool clear=true;
+    foreach(string path in paths) { var result=Guarded(path,user,false,false); looked.Add(result); clear=clear && !result.ContainsKey("error") && (result.ContainsKey("exists") || Passed(result)); }
+    if(!clear) { foreach(var result in looked) Emit(result); return; }
+    bool passing=true;
+    for(int i=0;i<paths.Count;i++) {
+      var result=Guarded(paths[i],user,passing && wanted[i],passing);
+      passing=passing && !result.ContainsKey("error") && Passed(result); Emit(result);
     }
   }
-  // A drive's root ("C:\...") or a UNC path; never "C:foo" or "\foo", which depend on the current directory.
+  static bool Passed(Dictionary<string,object> result) { return (bool)result["ownedByUser"] && !(bool)result["reparsePoint"]; }
+  // A folder that can't be read is its own line, so the folders before it keep theirs.
+  static Dictionary<string,object> Guarded(string path,string user,bool create,bool narrow) {
+    try { return Folder(path,user,create,narrow); }
+    catch(Exception error) { return new Dictionary<string,object> { {"path",path}, {"ownedByUser",false}, {"reparsePoint",false}, {"created",false}, {"narrowed",false}, {"error",error.Message} }; }
+  }
+  // A drive's root ("C:\...") or a UNC path ("\\server\share\..."); never "C:foo" or "\foo", which depend on the current
+  // directory, nor a device namespace ("\\?\", "\\.\"), which skips Windows' path rules.
   static bool Absolute(string path) {
     if(path==null || path.Length<3 || path.IndexOf('\0')>=0) return false;
-    if(path.StartsWith("\\\\")) return true;
-    return char.IsLetter(path[0]) && path[1]==':' && (path[2]=='\\' || path[2]=='/');
+    if(Slash(path[0]) && Slash(path[1])) return path[2]!='?' && path[2]!='.' && !Slash(path[2]);
+    return char.IsLetter(path[0]) && path[1]==':' && Slash(path[2]);
   }
+  static bool Slash(char c) { return c=='\\' || c=='/'; }
   static Dictionary<string,object> Folder(string path,string user,bool create,bool narrow) {
     var result=new Dictionary<string,object> { {"path",path}, {"ownedByUser",false}, {"reparsePoint",false}, {"created",false}, {"narrowed",false} };
     bool writable; IntPtr handle=OpenFolder(path,out writable);
@@ -191,13 +214,18 @@ public static class SaContain {
       FILE_INFO info; Check(GetFileInformationByHandle(handle,out info));
       bool reparse=(info.attributes&0x400)!=0; result["reparsePoint"]=reparse;
       if(!reparse && (info.attributes&0x10)==0) throw new Exception(path+" is not a folder");
+      // The leaf isn't followed, but a folder above it can be a link: then the folder opened is somewhere else.
+      string actual=reparse ? null : Redirected(handle,path);
+      if(actual!=null) { reparse=true; result["reparsePoint"]=true; result["reason"]="a folder above it is a reparse point: it is "+actual; }
       var descriptor=Descriptor(handle); bool owned=descriptor.Owner!=null && descriptor.Owner.Value==user; result["ownedByUser"]=owned;
       if(!narrow || reparse || !owned || !Wide(descriptor,user)) return result;
       if(!writable) throw new Exception(path+" can't be narrowed: its DACL can't be written");
-      // SE_FILE_OBJECT, by the handle opened above, so a folder swapped since can't take the change. Entries already
-      // inherited by what is inside stay: PO-5's folders are made by the post office, and so have none to begin with.
-      uint failed=SetSecurityInfo(handle,1,0x80000004,IntPtr.Zero,IntPtr.Zero,Dacl(FolderRights(user)),IntPtr.Zero);
-      if(failed!=0) throw new Win32Exception((int)failed);
+      // By the handle opened above, so a folder swapped since can't take the change. SetKernelObjectSecurity sets this
+      // folder's DACL alone: unlike SetSecurityInfo it doesn't propagate it to what is already inside, which keeps its own
+      // entries (a folder inside that PO-5 names is narrowed on its own line). DACL_SECURITY_INFORMATION | PROTECTED_DACL.
+      var narrowed=new System.Security.AccessControl.RawSecurityDescriptor(FolderRights(user));
+      var bytes=new byte[narrowed.BinaryLength]; narrowed.GetBinaryForm(bytes,0);
+      Check(SetKernelObjectSecurity(handle,0x80000004,bytes));
       result["narrowed"]=true; return result;
     } finally { CloseHandle(handle); }
   }
@@ -210,6 +238,18 @@ public static class SaContain {
       int error=Marshal.GetLastWin32Error(); if(error==2 || error==3) { writable=false; return IntPtr.Zero; } if(error!=5) throw new Win32Exception(error);
     }
     throw new Exception(path+" can't be opened: "+new Win32Exception(5).Message);
+  }
+  // The folder's own path when an ancestor is a link (a junction, a symbolic link, a mount point), else null. FILE_NAME_NORMALIZED
+  // | VOLUME_NAME_DOS, compared with the request's long form, so an 8.3 name in it ("RUNNER~1") isn't taken for a link.
+  static string Redirected(IntPtr handle,string path) {
+    var actual=new StringBuilder(32768); uint length=GetFinalPathNameByHandle(handle,actual,32768,0); Check(length>0 && length<32768);
+    var asked=new StringBuilder(32768); length=GetLongPathName(Path.GetFullPath(path),asked,32768); Check(length>0 && length<32768);
+    string found=Canonical(actual.ToString()); return string.Equals(found,Canonical(asked.ToString()),StringComparison.OrdinalIgnoreCase) ? null : found;
+  }
+  static string Canonical(string path) {
+    path=path.Replace('/','\\');
+    if(path.StartsWith("\\\\?\\UNC\\")) path="\\\\"+path.Substring(8); else if(path.StartsWith("\\\\?\\")) path=path.Substring(4);
+    return path.TrimEnd('\\');
   }
   // OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION.
   static System.Security.AccessControl.RawSecurityDescriptor Descriptor(IntPtr handle) {
@@ -233,7 +273,13 @@ public static class SaContain {
   // "gone" only when no process has the pid; it reports "ended" when that process ends, and stops when its standard input closes.
   static int Watch(uint pid,Stream input) {
     IntPtr handle=OpenProcess(0x101000,false,pid);
-    if(handle==IntPtr.Zero) { int error=Marshal.GetLastWin32Error(); if(error!=87) throw new Win32Exception(error); Emit(new Dictionary<string,object> { {"event","gone"} }); return 0; }
+    // PO-19: a starter the script can't open has ended. "gone" alone when no process has the pid; with a reason when one
+    // does but refused the handle, so the log can tell the two apart. Neither is a watcher failure.
+    if(handle==IntPtr.Zero) {
+      int error=Marshal.GetLastWin32Error(); var gone=new Dictionary<string,object> { {"event","gone"} };
+      if(error!=87) gone["reason"]="the starter can't be opened: "+new Win32Exception(error).Message;
+      Emit(gone); return 0;
+    }
     try {
       long creation,exit,kernel,user; Check(GetProcessTimes(handle,out creation,out exit,out kernel,out user));
       Emit(new Dictionary<string,object> { {"event","started"}, {"created",Stamp(creation)} });
@@ -320,7 +366,8 @@ public static class SaContain {
       var config=Bootstrap(input); string nonce=Text(config,"nonce");
       client=Connect(config,nonce); var stream=client.GetStream();
       Reports=new StreamWriter(stream,new UTF8Encoding(false)); Reports.AutoFlush=true;
-      Report(new Dictionary<string,object> { {"kind","hello"}, {"nonce",nonce} });
+      // Written directly, not through Report: a hello the post office didn't get ends the guardian before any CLI starts.
+      string hello=Json.Serialize(new Dictionary<string,object> { {"kind","hello"}, {"nonce",nonce} }); lock(WriteGate) { Reports.Write(hello+"\n"); }
       env=EnvironmentBlock(config);
       // PO-3: the guardian holds the job and the socket, so it takes the post office's DACL before it makes the job.
       var protection=Shield(GetCurrentProcessId(),GetCurrentProcess());
