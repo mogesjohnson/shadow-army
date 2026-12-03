@@ -45,6 +45,15 @@ public static class SaContain {
   [DllImport("kernel32.dll",SetLastError=true)] static extern bool IsProcessInJob(IntPtr process,IntPtr job,out bool result);
   [DllImport("kernel32.dll")] static extern uint GetCurrentProcessId();
   [DllImport("kernel32.dll")] static extern IntPtr GetCurrentProcess();
+  [StructLayout(LayoutKind.Sequential)] struct BASIC_INFO { public IntPtr exitStatus,peb,affinity,priority,id,parent; }
+  [StructLayout(LayoutKind.Sequential)] struct THREADENTRY32 { public uint size,usage,thread,owner; public int basePriority,deltaPriority; public uint flags; }
+  [DllImport("ntdll.dll")] static extern int NtQueryInformationProcess(IntPtr process,int kind,ref BASIC_INFO info,int length,IntPtr returned);
+  [DllImport("kernel32.dll",SetLastError=true)] static extern IntPtr CreateToolhelp32Snapshot(uint flags,uint pid);
+  [DllImport("kernel32.dll",SetLastError=true)] static extern bool Thread32First(IntPtr snapshot,ref THREADENTRY32 entry);
+  [DllImport("kernel32.dll",SetLastError=true)] static extern bool Thread32Next(IntPtr snapshot,ref THREADENTRY32 entry);
+  [DllImport("kernel32.dll",SetLastError=true)] static extern IntPtr OpenThread(uint access,bool inherit,uint tid);
+  [DllImport("kernel32.dll",SetLastError=true)] static extern uint GetProcessIdOfThread(IntPtr thread);
+  [DllImport("advapi32.dll")] static extern uint SetSecurityInfo(IntPtr handle,int type,uint info,IntPtr owner,IntPtr group,byte[] dacl,IntPtr sacl);
   static void Check(bool value) { if(!value) throw new Win32Exception(Marshal.GetLastWin32Error()); }
 
   // Exit codes as sa-contain.ps1 lists them: 0 ended and confirmed, 1 failed, 2 refused (on standard output).
@@ -71,6 +80,7 @@ public static class SaContain {
           }
           return 0;
         case "watch": return Watch(Pid(request.ContainsKey("pid") ? request["pid"] : null),input);
+        case "dacl": Emit(ShieldParent()); return 0;
       }
     } catch(Exception error) { Emit(new Dictionary<string,object> { {"error",error.Message} }); return 0; }
     Out.Write("{\"kind\":\"refused\",\"reason\":\"unknown operation\"}\n"); return 2;
@@ -82,6 +92,54 @@ public static class SaContain {
   static List<uint> Pids(Dictionary<string,object> request) {
     object value; var list=request.TryGetValue("pids",out value) ? value as IList : null; if(list==null) throw new Exception("the request has no pids");
     var pids=new List<uint>(); foreach(object item in list) pids.Add(Pid(item)); return pids;
+  }
+
+  // PO-3: the owner's user and SYSTEM get PROCESS_QUERY_LIMITED_INFORMATION, SYNCHRONIZE and PROCESS_TERMINATE on the process,
+  // THREAD_QUERY_LIMITED_INFORMATION and SYNCHRONIZE on each thread, and nothing else. The OWNER RIGHTS (OW) entry takes away
+  // the owner's implicit READ_CONTROL and WRITE_DAC, so no process of the user's can put the old DACL back.
+  static byte[] Dacl(string sddl) {
+    var acl=new System.Security.AccessControl.RawSecurityDescriptor(sddl).DiscretionaryAcl;
+    var bytes=new byte[acl.BinaryLength]; acl.GetBinaryForm(bytes,0); return bytes;
+  }
+  static string User() { return System.Security.Principal.WindowsIdentity.GetCurrent().User.Value; }
+  static string Rights(string mask,string user) { return "D:P(A;;"+mask+";;;"+user+")(A;;"+mask+";;;SY)(A;;"+mask+";;;OW)"; }
+  // SE_KERNEL_OBJECT, DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION: no inherited entry is added back.
+  static uint SetDacl(IntPtr handle,byte[] dacl) { return SetSecurityInfo(handle,6,0x80000004,IntPtr.Zero,IntPtr.Zero,dacl,IntPtr.Zero); }
+
+  // "process": the process DACL was set; "threads": threads given theirs; "open": threads that kept the default one.
+  // A thread started later gets Windows' default thread DACL (PO-3), and the token's default DACL is left as it is.
+  static Dictionary<string,object> Shield(uint pid,IntPtr process) {
+    string user=User(); uint error=SetDacl(process,Dacl(Rights("0x101001",user)));
+    var result=new Dictionary<string,object> { {"process",error==0} };
+    if(error!=0) result["reason"]=new Win32Exception((int)error).Message;
+    byte[] threadDacl=Dacl(Rights("0x100800",user)); int set=0,open=0;
+    IntPtr snapshot=CreateToolhelp32Snapshot(4,0); if(snapshot==new IntPtr(-1)) throw new Win32Exception(Marshal.GetLastWin32Error());
+    try {
+      var entry=new THREADENTRY32(); entry.size=(uint)Marshal.SizeOf(typeof(THREADENTRY32));
+      for(bool more=Thread32First(snapshot,ref entry);more;more=Thread32Next(snapshot,ref entry)) {
+        if(entry.owner!=pid) continue;
+        IntPtr thread=OpenThread(0x40800,false,entry.thread); // WRITE_DAC | THREAD_QUERY_LIMITED_INFORMATION
+        if(thread==IntPtr.Zero) { open++; continue; }
+        // A thread id the snapshot listed can have been reused by another process's thread since.
+        try { if(GetProcessIdOfThread(thread)!=pid) continue; if(SetDacl(thread,threadDacl)==0) set++; else open++; } finally { CloseHandle(thread); }
+      }
+    } finally { CloseHandle(snapshot); }
+    result["threads"]=set; result["open"]=open; return result;
+  }
+
+  // The dacl operation's target is the post office: the process that started this one, and started before it.
+  static Dictionary<string,object> ShieldParent() {
+    var info=new BASIC_INFO(); int status=NtQueryInformationProcess(GetCurrentProcess(),0,ref info,Marshal.SizeOf(typeof(BASIC_INFO)),IntPtr.Zero);
+    if(status!=0) throw new Exception("the parent process can't be read: NTSTATUS 0x"+status.ToString("X8"));
+    uint parent=(uint)info.parent.ToInt64(); string refusal=null;
+    IntPtr handle=OpenProcess(0x41000,false,parent); // WRITE_DAC | PROCESS_QUERY_LIMITED_INFORMATION
+    if(handle==IntPtr.Zero) refusal="the post office can't be opened: "+new Win32Exception(Marshal.GetLastWin32Error()).Message;
+    else {
+      long created,self,exit,kernel,user;
+      if(!GetProcessTimes(handle,out created,out exit,out kernel,out user) || !GetProcessTimes(GetCurrentProcess(),out self,out exit,out kernel,out user) || created>=self) refusal="the process that started the script has ended";
+    }
+    try { return refusal==null ? Shield(parent,handle) : new Dictionary<string,object> { {"process",false}, {"threads",0}, {"open",0}, {"reason",refusal} }; }
+    finally { if(handle!=IntPtr.Zero) CloseHandle(handle); }
   }
 
   // PO-19's watch: the process that started the post office, opened with SYNCHRONIZE and PROCESS_QUERY_LIMITED_INFORMATION.
