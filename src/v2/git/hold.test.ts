@@ -240,8 +240,9 @@ describe("a new registration's pointers, overlap and record (C15, C16, C17)", ()
     const { base, repo, hooksDir, main, statePath } = setup();
     const env = { ...process.env, GIT_CONFIG_GLOBAL: repo.globalConfig, GIT_CONFIG_NOSYSTEM: "1" };
     let planted = false;
-    const hold = new HarnessHold({ repo: main, statePath, gitFor: (where, config = []) => {
-      // The scan's first step, after the pointer check: an optional `gitdir` naming another folder appears.
+    // Without reuse the scan makes its runner first, after the pointer check: there an optional `gitdir` naming another
+    // folder appears. (With reuse, a runner is made only when git runs, later in the scan.)
+    const hold = new HarnessHold({ repo: main, statePath, reuse: false, gitFor: (where, config = []) => {
       if (where.gitDir.endsWith("snap") && !planted) { planted = true; writeFileSync(join(where.gitDir, "gitdir"), `${join(temp(), ".git")}\n`); }
       return new HarnessGit({ repo: where, hooksDir, env: withConfig(env, config) });
     } });
@@ -1168,6 +1169,21 @@ describe("a check reads files, not git, while what git read is unchanged", () =>
     expect(calls.some((call) => call.startsWith("config --list"))).toBe(true);
     undo();
     expect(await hold.check()).toEqual({ held: false });
+  }, 60_000);
+
+  // Making a runner resolves git across PATH: a few hundred real paths on Windows, for every repository at every check.
+  it("makes no git runner for a check whose calls are all reused, and one when git runs again", async () => {
+    const { repo, open } = setup();
+    let made = 0;
+    const hold = open((_, runner) => { made++; return runner; }, true);
+    await hold.start();
+    await hold.check();
+    made = 0;
+    expect(await hold.check()).toEqual({ held: false });
+    expect(made).toBe(0);
+    appendFileSync(repo.globalConfig, "[user]\n\tname = changed\n");
+    expect(await hold.check()).toMatchObject({ held: true });
+    expect(made).toBeGreaterThan(0);
   }, 60_000);
 
   it("catches a config file changed with the same size and time, by its content", async () => {

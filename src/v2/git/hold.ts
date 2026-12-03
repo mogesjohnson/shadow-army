@@ -148,8 +148,11 @@ export class GitMemo {
   /** `gitFor`, with the scan's calls reused while their inputs hold. A call with command-line config always runs. */
   gitFor(gitFor: HarnessHoldOptions["gitFor"]): HarnessHoldOptions["gitFor"] {
     return (repo, config) => {
-      const git = gitFor(repo, config);
-      if (config?.length) return git;
+      if (config?.length) return gitFor(repo, config);
+      // Made only when git runs: making one resolves git across PATH, a few hundred real paths on Windows, and a
+      // reused call runs nothing. The command's own runner still resolves git and its untrusted folders (WSP-10).
+      let made: GitRunner | undefined;
+      const git = { run: (...args: Parameters<GitRunner["run"]>) => (made ??= gitFor(repo, config)).run(...args) };
       return {
         run: async (args, ...rest) => {
           const key = `${keyOf(repo)}\0${canon(repo.workTree)}\0${args.join("\0")}`, last = this.entries.get(key);

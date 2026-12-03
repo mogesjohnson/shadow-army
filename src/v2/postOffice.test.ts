@@ -23,7 +23,7 @@ import { credential, factory, roster, until } from "./fixture-main.testutil.js";
 const snapshots = mkdtempSync(join(homedir(), ".sa-test-snapshots-"));
 process.env.SHADOW_ARMY_SNAPSHOTS = snapshots;
 afterAll(() => rmSync(snapshots, { recursive: true, force: true }));
-// A pass-through wrapper, so one test can fail the removal of the Windows supervisor's temp folder (#111 C19).
+// A pass-through wrapper, so one test can fail the removal of Claude's instruction folder at a stop (#111 C19).
 vi.mock("node:fs/promises", async (original) => {
   const real = await original<typeof import("node:fs/promises")>();
   return { ...real, rm: vi.fn(real.rm) };
@@ -544,7 +544,7 @@ describe("M1a write path: claims, claim audit and checkout guard (M1-AC24, M1-AC
     try {
       await office.open("tank", { claims: ["src/**"] });
       remove.mockImplementation((async (path: string, options?: object) => {
-        if (!/shadow-job-/.test(String(path))) return realRm(path, options);
+        if (!/shadow-claude-instructions-/.test(String(path))) return realRm(path, options);
         left.push(String(path));
         throw Object.assign(new Error("EBUSY: resource busy or locked"), { code: "EBUSY" });
       }) as typeof rm);
@@ -1319,7 +1319,8 @@ describe("M1b-26 review 11: write sessions on harness git, and reconnect cleanup
     await until(() => (post as unknown as { sessions: Map<string, { guardBase?: unknown }> }).sessions.get("scout")?.guardBase !== undefined);
     const result = await post.send("tank", "edit", { claims: ["src/a.ts"] }).finally(release);
     expect(result.write?.apply).toMatchObject({ applied: true, files: [expect.objectContaining({ path: "src/a.ts" })] });
-    expect(result.write?.reason).toMatch(/harness git held/);
+    // #92 C6: a hold after the apply is reported beside the applied outcome, never in place of it.
+    expect(result.logFailure).toMatch(/harness git held.*post-checkout/);
     rmSync(hook);
     expect((await scout).status).toBe("failed");
   }, 60_000);

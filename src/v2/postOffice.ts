@@ -856,7 +856,6 @@ export class PostOffice {
     let failure: string | undefined;
     if (write?.applicable) {
       const audited = write;
-      let after: string | undefined;
       const apply = await this.exclusive(async (): Promise<ApplyResult> => {
         const others = [...this.sessions.values()].filter((other) => other !== session && other.guardBase);
         let before: RepoState | undefined;
