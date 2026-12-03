@@ -16,6 +16,7 @@ import type { ChannelOptions, NativeChannel } from "./channel.js";
 import { ClaudeChannel } from "./claude.js";
 import * as managedProcesses from "./processTree.js";
 import { buildStandingInstructions, estimateInstructionTokens, MAX_INSTRUCTION_TOKENS } from "./instructions.js";
+import type { EndResult, SweepOps } from "./contain/sweep.js";
 import { PostOffice, type OfficeEvent } from "./postOffice.js";
 import { credential, factory, roster, until } from "./fixture-main.testutil.js";
 
@@ -1210,6 +1211,76 @@ describe("M1b-26 harness git and outside snapshots", () => {
     const outside = mkdtempSync(join(homedir(), ".sa-test-nogit-"));
     try { await expect(PostOffice.create({ cwd: outside, credential, roster })).rejects.toThrow("the army runs only inside a git working tree"); }
     finally { rmSync(outside, { recursive: true, force: true }); }
+  });
+});
+
+describe("M1b-26 PO-1 recovery of earlier offices' trees, turns and snapshots (fake processes, no real waits)", () => {
+  /** pid -> start time of the processes that run; an end removes one unless `end` says otherwise. */
+  function fakeOps(alive: Map<number, number>, ended: number[] = [], end: { result: EndResult } = { result: "ended" }): SweepOps {
+    let clock = 0;
+    return { platform: "linux", trust: null, probe: async (pid) => alive.get(pid) ?? "absent", commandOf: async (pid) => `fake ${pid}`,
+      endIdentity: async (target) => { if (end.result !== "ended") return end.result; ended.push(target.pid); alive.delete(target.pid); return "ended"; },
+      wait: async (ms) => { clock += ms; }, now: () => clock };
+  }
+  const idle = (options: ChannelOptions): NativeChannel => ({ async send(text) { return { status: "completed", text, refusal: false }; }, async interrupt() {}, async respondApproval() {}, async close() {}, ...{ options } });
+  const v2 = (dir: string, ...path: string[]) => join(dir, ".shadow", "v2", ...path);
+  const office = (pid: number, startTime: number) => `${JSON.stringify({ kind: "post-office", pid, startTime })}\n`;
+  const base = { head: "", branch: "", dirty: [], index: [], refs: [] };
+  const completions = async (dir: string) => (await readFile(v2(dir, "completed-turns.jsonl"), "utf8")).split("\n").filter(Boolean).map((line) => JSON.parse(line) as { turn: string });
+  async function earlier(dir: string, files: Record<string, string>) {
+    for (const [path, text] of Object.entries(files)) { await mkdir(dirname(v2(dir, path)), { recursive: true }); await writeFile(v2(dir, path), text); }
+  }
+  const start = (dir: string, ops: SweepOps, events: OfficeEvent[] = []) => PostOffice.create({ cwd: dir, credential, roster, processOps: ops, onEvent: (event) => events.push(event), channelFactory: idle })
+    .then((made) => { offices.push(made); return made; });
+
+  it("ends a dead office's tree, closes its turn's guard late, and leaves turns whose office runs or can't be identified (PO-1, PO-15)", async () => {
+    const repo = makeRepo(); repos.push(repo);
+    const turn = (id: string) => JSON.stringify({ turn: `t-${id}`, soldier: "scout", time: new Date().toISOString(), base });
+    await earlier(repo.dir, { "trees/s-dead.jsonl": `${office(999, 5)}${JSON.stringify({ kind: "process", pid: 501, startTime: 3 })}\n`, "trees/s-live.jsonl": office(700, 7),
+      "turns/s-dead.json": turn("dead"), "turns/s-live.json": turn("live"), "turns/s-none.json": turn("none"), "turns/s-broken.json": "{" });
+    await writeFile(v2(repo.dir, "trees", "s-broken.jsonl"), office(998, 4));
+    const events: OfficeEvent[] = [], ended: number[] = [];
+    await start(repo.dir, fakeOps(new Map([[501, 3], [700, 7]]), ended), events);
+    expect(ended).toEqual([501]);
+    expect(readdirSync(v2(repo.dir, "trees")).sort()).toEqual(["s-live.jsonl"]);
+    const lines = events.filter((event) => event.type === "late_guard").map((event) => (event.data as { line: string }).line);
+    expect(lines).toEqual(expect.arrayContaining([expect.stringMatching(/^s-broken's turn at an unknown time not checked: baseline missing$/), expect.stringMatching(/turn at \d\d:\d\d checked after its post office stopped: /)]));
+    expect(lines).toHaveLength(2);
+    expect(readdirSync(v2(repo.dir, "turns")).sort()).toEqual(["s-live.json", "s-none.json"]);
+    expect(events.find((event) => event.type === "startup" && (event.data as { unresolved?: boolean }).unresolved)?.data).toMatchObject({ session: "s-none" });
+    expect((await completions(repo.dir)).map((line) => line.turn).sort()).toEqual(["s-broken:unreadable", "t-dead"]);
+  });
+
+  it("removes a baseline whose completion is on disk without reporting it again, and keeps one whose completion can't be written (PO-1)", async () => {
+    const repo = makeRepo(); repos.push(repo);
+    for (const [session, turn] of [["s-done", "t-done"], ["s-open", "t-open"]]) {
+      await earlier(repo.dir, { [`turns/${session}.json`]: JSON.stringify({ turn, soldier: "scout", time: new Date().toISOString(), base }), [`trees/${session}.jsonl`]: office(998, 4) });
+    }
+    // s-done finished, but its office stopped before the baseline went; the completion file can't be appended to.
+    await mkdir(v2(repo.dir, "completed-turns.jsonl"));
+    const events: OfficeEvent[] = [];
+    const first = await start(repo.dir, fakeOps(new Map()), events);
+    expect(readdirSync(v2(repo.dir, "turns")).sort()).toEqual(["s-done.json", "s-open.json"]);
+    expect(events.some((event) => event.type === "startup" && (event.data as { pending?: boolean }).pending)).toBe(true);
+    rmSync(v2(repo.dir, "completed-turns.jsonl"), { recursive: true });
+    await writeFile(v2(repo.dir, "completed-turns.jsonl"), `${JSON.stringify({ turn: "t-done" })}\n`);
+    events.length = 0;
+    await first.open("scout");
+    expect(readdirSync(v2(repo.dir, "turns"))).toEqual([]);
+    expect(events.filter((event) => event.type === "late_guard").map((event) => (event.data as { session: string }).session)).toEqual(["s-open"]);
+    expect((await completions(repo.dir)).map((line) => line.turn)).toEqual(["t-done", "t-open"]);
+  });
+
+  it("starts no soldier while an earlier tree's process can't be ended, and starts once it can (C1)", async () => {
+    const repo = makeRepo(); repos.push(repo);
+    await earlier(repo.dir, { "trees/s-dead.jsonl": `${office(999, 5)}${JSON.stringify({ kind: "process", pid: 501, startTime: 3 })}\n` });
+    const end = { result: "declined" as EndResult }, alive = new Map([[501, 3]]);
+    const first = await start(repo.dir, fakeOps(alive, [], end));
+    await expect(first.open("scout")).rejects.toThrow(/earlier trees still run, and no soldier starts until they stop: 501 fake 501/);
+    expect(readdirSync(v2(repo.dir, "trees"))).toEqual(["s-dead.jsonl"]);
+    end.result = "ended";
+    await first.open("scout");
+    expect(alive.size).toBe(0);
   });
 });
 

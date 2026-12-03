@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmdirSync, rmSync, statSync } from "node:fs";
+import { mkdir, open, readdir, readFile, stat, unlink } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import type { Roster, SoldierSpec } from "../core/roster.js";
@@ -17,7 +18,8 @@ import type { ChannelEvent, ChannelFactory, NativeChannel, RetryNotice, TurnResu
 import { ClaudeChannel } from "./claude.js";
 import { buildStandingInstructions, InstructionsTooLargeError, MAX_INSTRUCTION_TOKENS } from "./instructions.js";
 import { redact, REDACTED, SessionLogs } from "./logs.js";
-import { containmentFailedMessage, DownSoldiers, type TreeRecord } from "./contain/trees.js";
+import { compareStart, containmentFailedMessage, DownSoldiers, treesDir, type TreeRecord } from "./contain/trees.js";
+import { readVerifiedTrees, sweepTrees, systemOps, type SweepOps, type VerifiedTree } from "./contain/sweep.js";
 import type { LeaseRecord } from "./lease.js";
 import { loadV2Roster, resolveShadowNames } from "./roster.js";
 
@@ -71,6 +73,29 @@ export interface OfficeOptions {
   inspect?: (dir: string) => FolderFacts;
   /** Harness git for a repository (WSP-10); tests pass their own. */
   gitFactory?: GitFactory;
+  /** The machine's processes (PO-15, PO-16); tests pass fakes. `null` where the platform has none yet (macOS: M1b-18). */
+  processOps?: SweepOps | null;
+}
+
+/** PO-1: each turn's checkout baseline is kept on disk while the turn runs, so a later post office can close its guard. */
+const turnsDir = (root: string) => join(root, ".shadow", "v2", "turns");
+const stateToJson = (state: RepoState) => ({ ...state, dirty: [...state.dirty], index: [...state.index], refs: [...state.refs] });
+const stateFromJson = (value: ReturnType<typeof stateToJson>): RepoState => ({ head: value.head, branch: value.branch, dirty: new Map(value.dirty), index: new Map(value.index), refs: new Map(value.refs) });
+/** PO-1: one line per finished turn, by turn ID, flushed before its baseline goes; a later start never reports it twice. */
+const completedFile = (root: string) => join(root, ".shadow", "v2", "completed-turns.jsonl");
+/** The turn IDs whose completion is on disk; a line that doesn't parse is skipped (PO-5). */
+async function completedTurns(root: string): Promise<Set<string>> {
+  const text = await readFile(completedFile(root), "utf8").catch((error: NodeJS.ErrnoException) => { if (error.code === "ENOENT") return ""; throw error; });
+  const done = new Set<string>();
+  for (const line of text.split(/\r?\n/)) { try { const turn = (JSON.parse(line) as { turn?: unknown }).turn; if (typeof turn === "string") done.add(turn); } catch { /* skipped */ } }
+  return done;
+}
+/** Appends a turn's completion, flushed, and reads it back: only a completion found on disk lets the baseline go. */
+async function completeTurn(root: string, entry: { turn: string } & Record<string, unknown>): Promise<void> {
+  await mkdir(dirname(completedFile(root)), { recursive: true });
+  const handle = await open(completedFile(root), "a", 0o600);
+  try { await handle.appendFile(`${JSON.stringify(entry)}\n`); await handle.sync(); } finally { await handle.close(); }
+  if (!(await completedTurns(root)).has(entry.turn)) throw new Error(`turn ${entry.turn}'s completion is not on disk`);
 }
 
 /** The repository `cwd` is in, found from its `.git` as git finds it, so nothing the repository names runs to find it. */
@@ -266,6 +291,13 @@ export class PostOffice {
   private recovery?: Promise<void>;
   private recovered = false;
   private holdStarted = false;
+  /** The machine's processes; undefined where there are none, so the recovery leaves everything (PO-15). */
+  private readonly ops: SweepOps | undefined;
+  /** C1: earlier trees verified and swept with nothing left; until then the recovery fails and no new soldier starts. */
+  private swept = false;
+  /** What the recovery reads once: the last log's end, and earlier offices' tree records as read before the sweep. */
+  private lastLogEnd?: string;
+  private earlierTrees?: VerifiedTree[];
   /** One harness git for the folder, so a guard timed out twice stays held (WSP-10). */
   private readonly officeGit: { run: RunGit };
   /** WSP-10: harness git for any repository, each command between a hold check before and one after (once the hold is set). */
@@ -298,6 +330,8 @@ export class PostOffice {
     private readonly snapshots: { ok: true; root: string } | { ok: false; reason: string }, private readonly options: OfficeOptions) {
     this.root = root;
     this.officeGit = this.harness(repo);
+    if (options.processOps !== undefined) this.ops = options.processOps ?? undefined;
+    else { try { this.ops = systemOps(); } catch { this.ops = undefined; } }
     const loaded = options.roster
       ? { roster: options.roster, names: resolveShadowNames([...options.roster.soldiers.keys()], options.names ? Object.fromEntries(options.names) : {}) }
       : loadV2Roster(root);
@@ -463,6 +497,7 @@ export class PostOffice {
     const repo = { ...found, workTree: root };
     await ensureShadowRoot(join(root, ".shadow"));
     const office = new PostOffice(root, repo, gitFor, snapshots, options);
+    office.lastLogEnd = await stat(join(root, ".shadow", "v2", "logs", "post-office.jsonl")).then((file) => file.mtime.toISOString(), () => undefined);
     await office.logs.write("post-office", { type: "started", time: new Date().toISOString(), pid: process.pid });
     if (!snapshots.ok) office.record({ type: "snapshot_root", data: { ok: false, reason: snapshots.reason } });
     // WSP-10: every office-side git call checks the repository's git state against the trusted one, before and after.
@@ -484,12 +519,102 @@ export class PostOffice {
           this.holdStarted = true;
           if (held.held) this.record({ type: "git_hold", data: { held: true, line: held.line } });
         }
+        await this.finishLast();
         this.recovered = true;
       } catch (error) {
         this.record({ type: "startup", data: { finished: false, pending: true, reason: String(error) } });
         throw error;
       } finally { this.recovery = undefined; }
     })();
+  }
+
+  /**
+   * PO-1, PO-15: ends what earlier post offices left. Their trees are swept first (C1: anything left, unhandled or kept
+   * fails the recovery, so no soldier starts). Then each turn baseline and snapshot record whose office is identified as
+   * stopped is closed: the turn's guard runs late, the snapshot is checked for writes and removed. One whose office can't
+   * be identified is logged unresolved and left; a held or failed step stays for the next attempt.
+   */
+  private async finishLast(): Promise<void> {
+    const ops = this.ops;
+    if (!ops) { this.record({ type: "startup", data: { finished: false, reason: `no process operations on ${process.platform}; earlier trees, turns and snapshots are left` } }); return; }
+    await this.unheld();
+    if (!this.swept) {
+      const message = (error: unknown) => error instanceof Error ? error.message : String(error);
+      // No trees folder: no earlier office recorded one, so there is nothing to read or sweep.
+      if (existsSync(treesDir(this.root))) {
+        try { this.earlierTrees ??= await readVerifiedTrees(this.root, ops.trust); } catch (error) { throw new Error(`earlier trees not swept, and no soldier starts: ${message(error)}`); }
+        let swept: Awaited<ReturnType<typeof sweepTrees>>;
+        try { swept = await sweepTrees(this.root, ops); } catch (error) { throw new Error(`earlier trees not swept, and no soldier starts: ${message(error)}`); }
+        if (swept.swept || swept.left.length || swept.unhandled || swept.kept.length) this.record({ type: "swept", data: swept });
+        if (swept.left.length || swept.unhandled || swept.kept.length) {
+          const named = swept.left.map((one) => `${one.pid}${one.command ? ` ${one.command}` : ""}`).join(", ");
+          const kept = swept.kept.map((one) => `${one.id} (${one.reason})`).join(", ");
+          throw new Error(`earlier trees still run, and no soldier starts until they stop: ${named || "no process named"}${swept.unhandled ? `; ${swept.unhandled} job(s) this machine can't end` : ""}${kept ? `; kept: ${kept}` : ""}`);
+        }
+      } else this.earlierTrees ??= [];
+      this.swept = true;
+    }
+    const trees = this.earlierTrees ?? [];
+    // An office is stopped only when its probe compares "different" with its record; a probe that can't tell is unknown.
+    const identity = async (id: string): Promise<"running" | "stopped" | "unknown"> => {
+      const office = trees.find((tree) => tree.id === id.replace(/-r\d+$/, ""))?.lines.find((line) => line.kind === "post-office");
+      if (!office || !("pid" in office)) return "unknown";
+      const now = await ops.probe(office.pid).catch(() => "unknown" as const);
+      if (now === "unknown") return "unknown";
+      const compared = compareStart(office, now === "absent" ? undefined : now);
+      return compared === "same" ? "running" : compared === "different" ? "stopped" : "unknown";
+    };
+    const unresolved = (id: string, what: string) => this.record({ type: "startup", data: { session: id, unresolved: true, line: `${what} left: the post office that ran it can't be identified as stopped` } });
+    let pending: unknown, done: Set<string> | undefined;
+    for (const name of (await readdir(turnsDir(this.root)).catch(() => [] as string[])).filter((name) => name.endsWith(".json"))) {
+      const id = name.slice(0, -".json".length), file = join(turnsDir(this.root), name);
+      const state = await identity(id);
+      if (state === "unknown") unresolved(id, `${id}'s turn`);
+      if (state !== "stopped") continue;
+      let turn: { turn?: string; soldier?: string; time?: string; base?: ReturnType<typeof stateToJson> } = {};
+      try { turn = JSON.parse(await readFile(file, "utf8")); } catch { /* reported as missing below */ }
+      // A turn whose completion is already on disk was reported; only its baseline is left to remove.
+      const turnId = turn.turn ?? `${id}:unreadable`;
+      if ((done ??= await completedTurns(this.root)).has(turnId)) { await unlink(file).catch(() => {}); continue; }
+      const who = `${turn.soldier ? this.names.get(turn.soldier) ?? turn.soldier : id}'s turn at ${turn.time ? new Date(turn.time).toTimeString().slice(0, 5) : "an unknown time"}`;
+      let line = `${who} not checked: baseline missing`;
+      if (turn.base) {
+        try {
+          const changes = diffState(stateFromJson(turn.base), await this.exclusive(() => this.guardState()));
+          line = `${who} checked after its post office stopped: this compares the checkout now with the turn's start; the last post office's log ends at ${this.lastLogEnd ?? "an unknown time"}, and changes made since then, the owner's own included, show too: ${changes.length ? changes.join("; ") : "no change"}`;
+        } catch (error) {
+          // WSP-10: a held or refused check keeps the baseline for the next attempt.
+          pending ??= error;
+          this.record({ ...(turn.soldier ? { soldier: turn.soldier } : {}), type: "late_guard", data: { session: id, pending: true, line: `${who} not checked yet: ${String(error)}` } });
+          continue;
+        }
+      }
+      this.record({ ...(turn.soldier ? { soldier: turn.soldier } : {}), type: "late_guard", data: { session: id, line } });
+      try {
+        await this.durable();
+        await completeTurn(this.root, { turn: turnId, session: id, late: true, line });
+        done.add(turnId);
+      } catch (error) {
+        // The baseline stays as evidence; the next attempt reports the turn again rather than lose it.
+        pending ??= error;
+        continue;
+      }
+      await unlink(file).catch(() => {});
+    }
+    await this.logPending;
+    if (pending) throw pending;
+  }
+
+  /** Waits for the log's pending lines; throws if a write failed, so what they report is kept (PO-5). */
+  private async durable(): Promise<void> {
+    await this.logPending;
+    if (this.logFailure) throw this.logFailure;
+  }
+
+  /** Throws while WSP-10's hold is on: nothing office-side runs git then. */
+  private async unheld(): Promise<void> {
+    const state = await this.hold?.check();
+    if (state?.held) throw new HarnessGitHeld(state.line);
   }
 
   /** The worktree a held `worktree add` made: its registration and its folder, each only inside its own root. Its branch stays, recorded. */
