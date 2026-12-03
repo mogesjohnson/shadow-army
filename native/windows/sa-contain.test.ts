@@ -3,12 +3,12 @@
 // live tests skip (D-34); the build script's pure parts run everywhere.
 import { spawn, spawnSync, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { copyFileSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import net from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { creationTimes, watchProcess } from "../../src/v2/contain/windowsOps.js";
+import { checkFolders, creationTimes, watchProcess } from "../../src/v2/contain/windowsOps.js";
 // @ts-expect-error: a plain .mjs script with no declarations
 import { cscFrom, compileArgs, main, OUT_DIR, peProblem } from "../../scripts/build-native-windows.mjs";
 
@@ -38,6 +38,8 @@ const run = (args: string[], options: { command?: string } = {}) => spawnSync(po
   ? ["-NoProfile", "-NonInteractive", "-Command", options.command]
   : ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", script, ...args], { encoding: "utf8", input: "" });
 const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } };
+/** "read" when this user's process can read the pid's main module (PROCESS_VM_READ), "denied" when its DACL refuses: Windows PowerShell's MainModule is then null. */
+const moduleOf = (pid: number) => run([], { command: `try { if ([Diagnostics.Process]::GetProcessById(${pid}).MainModule) { 'read' } else { 'denied' } } catch { 'denied' }` }).stdout.trim();
 const until = async (check: () => boolean, ms = 10_000) => { const end = Date.now() + ms; while (!check() && Date.now() < end) await new Promise((r) => setTimeout(r, 50)); return check(); };
 
 interface Guarded { child: ChildProcessWithoutNullStreams; reports: any[]; socket: Promise<net.Socket>; out: () => string; code: Promise<number | null>; next: (kind: string) => Promise<any> }
@@ -120,6 +122,10 @@ setInterval(() => {}, 1000);\n`);
     expect(g.reports[0]).toEqual({ kind: "hello", nonce: expect.stringMatching(/^[0-9a-f]{64}$/) });
     expect(started.creationTime).toMatch(/^[1-9]\d+$/);
     expect(started.guardian).toEqual({ pid: g.child.pid, creationTime: expect.stringMatching(/^[1-9]\d+$/) });
+    // PO-3: the guardian shields itself before it makes the job.
+    expect(started.protection).toEqual({ process: true, threads: expect.any(Number), open: 0 });
+    expect(started.protection.threads).toBeGreaterThan(0);
+    expect(moduleOf(g.child.pid!)).toBe("denied");
     expect(await until(() => /grandchild \d+ foo=bar\n/.test(g.out()))).toBe(true);
     const grandchild = Number(/grandchild (\d+)/.exec(g.out())![1]);
     g.child.stdin.write("ping\n");
@@ -171,7 +177,7 @@ setInterval(() => {}, 1000);\n`);
     const started = await g.next("started");
     await until(() => /grandchild \d+/.test(g.out()));
     const grandchild = Number(/grandchild (\d+)/.exec(g.out())![1]);
-    spawnSync("taskkill", ["/F", "/PID", String(g.child.pid)]);
+    g.child.kill(); // TerminateProcess on the spawn handle: taskkill asks for more than the shielded guardian grants (PO-3).
     await g.code;
     expect(await until(() => !alive(grandchild) && !alive(started.pid))).toBe(true);
   });
@@ -248,5 +254,53 @@ describe.skipIf(!live)("sa-contain.ps1 operations, through 17c's client (Windows
       expect(await watch.ended).toBe("script exited");
       expect(alive(starter.pid!)).toBe(true);
     } finally { starter.kill(); }
+  });
+
+  it("dacl: shields the process that started the script, which then can't undo it, and still reads and ends (PO-3)", async () => {
+    // A stand-in post office: it runs the op twice, prints both lines, and idles.
+    const runner = `const run = () => require("child_process").spawnSync(process.argv[1], ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", process.argv[2]], { input: '{"op":"dacl"}\\n', encoding: "utf8" }).stdout;
+process.stdout.write(run() + run()); setInterval(() => {}, 1000);`;
+    const office = spawn(process.execPath, ["-e", runner, powershell, script], { stdio: ["ignore", "pipe", "ignore"], windowsHide: true });
+    try {
+      expect(moduleOf(process.pid)).toBe("read"); // The probe reads an unshielded process.
+      let out = "";
+      office.stdout.on("data", (chunk) => { out += chunk.toString(); });
+      expect(await until(() => out.split("\n").length > 2, 30_000)).toBe(true);
+      const [first, second] = out.trim().split("\n").map((line) => JSON.parse(line));
+      expect(first).toEqual({ process: true, threads: expect.any(Number), open: 0 });
+      expect(first.threads).toBeGreaterThan(0);
+      // OWNER RIGHTS took the user's WRITE_DAC away: the second run can set neither DACL.
+      expect(second).toEqual({ process: false, threads: 0, open: expect.any(Number), reason: expect.any(String) });
+      expect(moduleOf(office.pid!)).toBe("denied");
+      expect((await creationTimes(ops, [office.pid!])).get(office.pid!)).toMatch(/^[1-9]\d+$/);
+      const end = exited(office);
+      office.kill();
+      await end;
+      expect((await creationTimes(ops, [office.pid!])).get(office.pid!)).toBeNull(); // process.kill(pid, 0) is refused, not a test.
+    } finally { office.kill(); }
+  });
+
+  it("folders: creates, narrows, reports a junction, and changes nothing after it (PO-5)", async () => {
+    const base = mkdtempSync(join(tmpdir(), "sa-folders-"));
+    const sddl = (path: string) => run([], { command: `(Get-Acl -LiteralPath '${path}').Sddl` }).stdout.trim();
+    // Protected, and exactly the user, SYSTEM and Administrators with full control, in Windows' own order.
+    const narrow = /D:PA?I?(?=.*\(A;OICI;FA;;;SY\))(?=.*\(A;OICI;FA;;;BA\))(?=.*\(A;OICI;FA;;;S-1-5-21-[\d-]+\))(\(A;OICI;FA;;;[^)]+\)){3}$/;
+    try {
+      const [made, wide, link, after] = ["made", "wide", "link", "after"].map((name) => join(base, name)) as [string, string, string, string];
+      mkdirSync(wide); // It inherits the temp folder's entries.
+      symlinkSync(wide, link, "junction");
+      const results = await checkFolders(ops, [{ path: made, create: true }, { path: wide, create: false }, { path: link, create: false }, { path: after, create: true }]);
+      const result = (path: string, rest: object) => ({ path, ownedByUser: true, reparsePoint: false, created: false, narrowed: false, ...rest });
+      expect(results).toEqual([
+        result(made, { created: true }), result(wide, { narrowed: true }), result(link, { reparsePoint: true }), result(after, { ownedByUser: false }),
+      ]);
+      expect(existsSync(after)).toBe(false);
+      expect(sddl(made)).toMatch(narrow);
+      expect(sddl(wide)).toMatch(narrow);
+      // Nothing left to narrow; a missing folder not asked for says so.
+      const again = await checkFolders(ops, [{ path: made, create: true }, { path: wide, create: false }]);
+      expect(again.map((r) => [r.created, r.narrowed])).toEqual([[false, false], [false, false]]);
+      const raw = spawnSync(powershell, ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", script], { encoding: "utf8", input: `${JSON.stringify({ op: "folders", folders: [{ path: after, create: false }] })}\n` });
+      expect(JSON.parse(raw.stdout)).toEqual({ ...result(after, { ownedByUser: false }), exists: false });    } finally { rmSync(base, { recursive: true, force: true }); }
   });
 });

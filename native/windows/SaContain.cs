@@ -54,6 +54,14 @@ public static class SaContain {
   [DllImport("kernel32.dll",SetLastError=true)] static extern IntPtr OpenThread(uint access,bool inherit,uint tid);
   [DllImport("kernel32.dll",SetLastError=true)] static extern uint GetProcessIdOfThread(IntPtr thread);
   [DllImport("advapi32.dll")] static extern uint SetSecurityInfo(IntPtr handle,int type,uint info,IntPtr owner,IntPtr group,byte[] dacl,IntPtr sacl);
+  [DllImport("kernel32.dll",CharSet=CharSet.Unicode,SetLastError=true)] static extern IntPtr CreateFile(string path,uint access,uint share,IntPtr security,uint disposition,uint flags,IntPtr template);
+  [DllImport("kernel32.dll",CharSet=CharSet.Unicode,SetLastError=true)] static extern bool CreateDirectory(string path,ref SECURITY_ATTRIBUTES security);
+  [DllImport("kernel32.dll",SetLastError=true)] static extern bool GetFileInformationByHandle(IntPtr file,out FILE_INFO info);
+  [DllImport("advapi32.dll")] static extern uint GetSecurityInfo(IntPtr handle,int type,uint info,out IntPtr owner,out IntPtr group,out IntPtr dacl,out IntPtr sacl,out IntPtr descriptor);
+  [DllImport("advapi32.dll")] static extern uint GetSecurityDescriptorLength(IntPtr descriptor);
+  [DllImport("kernel32.dll")] static extern IntPtr LocalFree(IntPtr memory);
+  [StructLayout(LayoutKind.Sequential)] struct SECURITY_ATTRIBUTES { public int length; public IntPtr descriptor; public bool inherit; }
+  [StructLayout(LayoutKind.Sequential)] struct FILE_INFO { public uint attributes,c1,c2,a1,a2,w1,w2,volume,sizeHigh,sizeLow,links,indexHigh,indexLow; }
   static void Check(bool value) { if(!value) throw new Win32Exception(Marshal.GetLastWin32Error()); }
 
   // Exit codes as sa-contain.ps1 lists them: 0 ended and confirmed, 1 failed, 2 refused (on standard output).
@@ -81,6 +89,7 @@ public static class SaContain {
           return 0;
         case "watch": return Watch(Pid(request.ContainsKey("pid") ? request["pid"] : null),input);
         case "dacl": Emit(ShieldParent()); return 0;
+        case "folders": Folders(request); return 0;
       }
     } catch(Exception error) { Emit(new Dictionary<string,object> { {"error",error.Message} }); return 0; }
     Out.Write("{\"kind\":\"refused\",\"reason\":\"unknown operation\"}\n"); return 2;
@@ -140,6 +149,84 @@ public static class SaContain {
     }
     try { return refusal==null ? Shield(parent,handle) : new Dictionary<string,object> { {"process",false}, {"threads",0}, {"open",0}, {"reason",refusal} }; }
     finally { if(handle!=IntPtr.Zero) CloseHandle(handle); }
+  }
+
+  // PO-19's folders: one line per folder, in the order asked. A folder is opened without following a reparse point. It is
+  // created, or narrowed to the user, SYSTEM and Administrators, only while every folder before it passed: it existed (or was
+  // made), the user owns it, and it is no reparse point. A missing folder that wasn't made adds "exists":false.
+  static string FolderRights(string user) { return "D:P(A;OICI;FA;;;"+user+")(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"; }
+  static void Folders(Dictionary<string,object> request) {
+    object value; var list=request.TryGetValue("folders",out value) ? value as IList : null; if(list==null) throw new Exception("the request has no folders");
+    string user=User(); bool passing=true;
+    foreach(object item in list) {
+      var folder=item as Dictionary<string,object>; object path,create;
+      if(folder==null || !folder.TryGetValue("path",out path) || !Absolute(path as string)) throw new Exception("not a folder request: "+Json.Serialize(item));
+      bool wanted=folder.TryGetValue("create",out create) && create is bool && (bool)create;
+      var result=Folder((string)path,user,passing && wanted,passing);
+      passing=passing && (bool)result["ownedByUser"] && !(bool)result["reparsePoint"];
+      Emit(result);
+    }
+  }
+  // A drive's root ("C:\...") or a UNC path; never "C:foo" or "\foo", which depend on the current directory.
+  static bool Absolute(string path) {
+    if(path==null || path.Length<3 || path.IndexOf('\0')>=0) return false;
+    if(path.StartsWith("\\\\")) return true;
+    return char.IsLetter(path[0]) && path[1]==':' && (path[2]=='\\' || path[2]=='/');
+  }
+  static Dictionary<string,object> Folder(string path,string user,bool create,bool narrow) {
+    var result=new Dictionary<string,object> { {"path",path}, {"ownedByUser",false}, {"reparsePoint",false}, {"created",false}, {"narrowed",false} };
+    bool writable; IntPtr handle=OpenFolder(path,out writable);
+    if(handle==IntPtr.Zero && create) {
+      var made=new System.Security.AccessControl.RawSecurityDescriptor("O:"+user+FolderRights(user));
+      var bytes=new byte[made.BinaryLength]; made.GetBinaryForm(bytes,0); var pin=GCHandle.Alloc(bytes,GCHandleType.Pinned);
+      try {
+        var security=new SECURITY_ATTRIBUTES(); security.length=Marshal.SizeOf(typeof(SECURITY_ATTRIBUTES)); security.descriptor=pin.AddrOfPinnedObject();
+        if(CreateDirectory(path,ref security)) result["created"]=true; else { int error=Marshal.GetLastWin32Error(); if(error!=183) throw new Win32Exception(error); }
+      } finally { pin.Free(); }
+      // Made here, or by someone else since the first look: either way it is checked like any other folder.
+      handle=OpenFolder(path,out writable);
+    }
+    if(handle==IntPtr.Zero) { result["exists"]=false; return result; }
+    try {
+      FILE_INFO info; Check(GetFileInformationByHandle(handle,out info));
+      bool reparse=(info.attributes&0x400)!=0; result["reparsePoint"]=reparse;
+      if(!reparse && (info.attributes&0x10)==0) throw new Exception(path+" is not a folder");
+      var descriptor=Descriptor(handle); bool owned=descriptor.Owner!=null && descriptor.Owner.Value==user; result["ownedByUser"]=owned;
+      if(!narrow || reparse || !owned || !Wide(descriptor,user)) return result;
+      if(!writable) throw new Exception(path+" can't be narrowed: its DACL can't be written");
+      // SE_FILE_OBJECT, by the handle opened above, so a folder swapped since can't take the change. Entries already
+      // inherited by what is inside stay: PO-5's folders are made by the post office, and so have none to begin with.
+      uint failed=SetSecurityInfo(handle,1,0x80000004,IntPtr.Zero,IntPtr.Zero,Dacl(FolderRights(user)),IntPtr.Zero);
+      if(failed!=0) throw new Win32Exception((int)failed);
+      result["narrowed"]=true; return result;
+    } finally { CloseHandle(handle); }
+  }
+  // OPEN_EXISTING with BACKUP_SEMANTICS | OPEN_REPARSE_POINT: READ_CONTROL | WRITE_DAC, or READ_CONTROL alone on a folder
+  // whose DACL the user can't change. Zero when there is no such folder.
+  static IntPtr OpenFolder(string path,out bool writable) {
+    foreach(uint access in new uint[] { 0x60000, 0x20000 }) {
+      IntPtr handle=CreateFile(path,access,7,IntPtr.Zero,3,0x02200000,IntPtr.Zero);
+      if(handle!=new IntPtr(-1)) { writable=access==0x60000; return handle; }
+      int error=Marshal.GetLastWin32Error(); if(error==2 || error==3) { writable=false; return IntPtr.Zero; } if(error!=5) throw new Win32Exception(error);
+    }
+    throw new Exception(path+" can't be opened: "+new Win32Exception(5).Message);
+  }
+  // OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION.
+  static System.Security.AccessControl.RawSecurityDescriptor Descriptor(IntPtr handle) {
+    IntPtr owner,group,dacl,sacl,descriptor; uint error=GetSecurityInfo(handle,1,5,out owner,out group,out dacl,out sacl,out descriptor);
+    if(error!=0) throw new Win32Exception((int)error);
+    try { var bytes=new byte[GetSecurityDescriptorLength(descriptor)]; Marshal.Copy(descriptor,bytes,0,bytes.Length); return new System.Security.AccessControl.RawSecurityDescriptor(bytes,0); }
+    finally { LocalFree(descriptor); }
+  }
+  // Wide: inheriting, or any entry but an allow for the user, SYSTEM or Administrators (a NULL DACL grants everyone everything).
+  static bool Wide(System.Security.AccessControl.RawSecurityDescriptor descriptor,string user) {
+    var acl=descriptor.DiscretionaryAcl;
+    if(acl==null || (descriptor.ControlFlags&System.Security.AccessControl.ControlFlags.DiscretionaryAclProtected)==0) return true;
+    foreach(System.Security.AccessControl.GenericAce ace in acl) {
+      var common=ace as System.Security.AccessControl.CommonAce; if(common==null || common.AceQualifier!=System.Security.AccessControl.AceQualifier.AccessAllowed) return true;
+      string sid=common.SecurityIdentifier.Value; if(sid!=user && sid!="S-1-5-18" && sid!="S-1-5-32-544") return true;
+    }
+    return false;
   }
 
   // PO-19's watch: the process that started the post office, opened with SYNCHRONIZE and PROCESS_QUERY_LIMITED_INFORMATION.
@@ -235,6 +322,8 @@ public static class SaContain {
       Reports=new StreamWriter(stream,new UTF8Encoding(false)); Reports.AutoFlush=true;
       Report(new Dictionary<string,object> { {"kind","hello"}, {"nonce",nonce} });
       env=EnvironmentBlock(config);
+      // PO-3: the guardian holds the job and the socket, so it takes the post office's DACL before it makes either.
+      var protection=Shield(GetCurrentProcessId(),GetCurrentProcess());
       IntPtr job=CreateJobObject(IntPtr.Zero,null); Check(job!=IntPtr.Zero); lock(JobGate) { Job=job; }
       var limits=new EXTENDED_LIMIT(); limits.basic.flags=0x2000; // KILL_ON_JOB_CLOSE; never BREAKAWAY_OK or SILENT_BREAKAWAY_OK.
       Check(SetInformationJobObject(job,9,ref limits,(uint)Marshal.SizeOf(typeof(EXTENDED_LIMIT))));
@@ -254,7 +343,7 @@ public static class SaContain {
       Check(CreateProcess(Text(config,"file"),new StringBuilder(Text(config,"commandLine")),IntPtr.Zero,IntPtr.Zero,handles.Count>0,0x08080404,env,Text(config,"cwd"),ref startup,out process));
       Check(ResumeThread(process.thread)!=0xFFFFFFFF); CloseHandle(process.thread); process.thread=IntPtr.Zero;
       uint self=GetCurrentProcessId();
-      Report(new Dictionary<string,object> { {"kind","started"}, {"pid",process.pid}, {"creationTime",Stamp(StartTimeOf(process.pid,IntPtr.Zero))}, {"guardian",new Dictionary<string,object> { {"pid",self}, {"creationTime",Stamp(StartTimeOf(self,IntPtr.Zero))} }} });
+      Report(new Dictionary<string,object> { {"kind","started"}, {"pid",process.pid}, {"creationTime",Stamp(StartTimeOf(process.pid,IntPtr.Zero))}, {"guardian",new Dictionary<string,object> { {"pid",self}, {"creationTime",Stamp(StartTimeOf(self,IntPtr.Zero))} }}, {"protection",protection} });
       return Supervise(config,process.process,stream);
     } catch(Exception error) {
       if(Reports!=null) { try { Report(new Dictionary<string,object> { {"kind","error"}, {"message",error.Message} }); } catch {} }
