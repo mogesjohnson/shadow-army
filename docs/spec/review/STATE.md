@@ -2,13 +2,11 @@
 
 A short current state, rewritten at each orchestrator handoff. The working detail is in [`handoffs/LATEST.md`](handoffs/LATEST.md). The log up to 2026-11-25 is in git: `git show 013be2e:docs/spec/review/STATE.md`.
 
-Updated by orch-81, 2026-12-03 21:35.
+Updated by orch-82, 2026-12-03 22:30.
 
-- **Main:** `4415152`. Today #161 (Windows script ops), #163 (Windows guardian exe, launcher pinned) and #136 (post office onto harness git) merged.
-- **Open and under Codex review:**
-  - #162 packaging: review 185.
-  - #164 Windows test probes after the shielded guardian: review 186.
-- **Being re-cut:** #137 (PO-1 startup) conflicts in design with main's PO-16 sweep. w317 is re-cutting it from main; #137 closes once the replacement PR is up. #139-#143 wait on it.
+- **Main:** `76efc78`. Today also #164 (Windows test probes), #162 (packaging), #145 (Ink v2.1 start) and #166 (Windows P2 follow-ups) merged.
+- **Reviews:** Claude reviewer sessions while Codex is out of usage (owner, 2026-12-03).
+- **Open:** #165 (PO-1 re-cut from main, replaces #137; behaviors 2-3 in progress, 4-8 next). #146 Ink cards under Claude review 190; #147-#151 follow one at a time.
 - **On hold by the owner:** macOS (plan rows 8, 11, 12, the macOS half of 13).
-- **Next:** the P2 follow-ups from reviews 182-184, M1b-20b Windows half, M1b-33b CI, then the M1b-34b release.
-- **Orchestrator:** orch-82.
+- **Next:** finish #165, the Ink stack, then M1b-20b Windows half, M1b-33b CI, M1b-34b release.
+- **Orchestrator:** orch-83.
