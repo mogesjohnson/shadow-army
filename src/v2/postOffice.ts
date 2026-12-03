@@ -1,13 +1,18 @@
 import { randomUUID } from "node:crypto";
-import { join } from "node:path";
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmdirSync, rmSync, statSync } from "node:fs";
+import { homedir } from "node:os";
+import { dirname, join, resolve } from "node:path";
 import type { Roster, SoldierSpec } from "../core/roster.js";
 import { applyAudited } from "./apply.js";
-import type { AppliedFile } from "../workspace/apply.js";
-import { captureState, diffState, type RepoState } from "../workspace/guard.js";
+import type { AppliedFile, ApplyResult } from "../workspace/apply.js";
+import { diffState, MAX_HASHED, type RepoState } from "../workspace/guard.js";
+import { splitZ } from "../workspace/git.js";
 import { Locks } from "../workspace/locks.js";
-import { git, repoRoot, splitZ } from "../workspace/git.js";
-import { ensureShadowRoot, openWriteSession, type WriteSession } from "../workspace/session.js";
-import { createSnapshot } from "../workspace/worktree.js";
+import { ensureShadowRoot, openWriteSession, type SessionGit, type WriteSession } from "../workspace/session.js";
+import { HarnessGit, HarnessGitHeld, type GitResult } from "./git/harness.js";
+import { HarnessHold, type GitRepo } from "./git/hold.js";
+import { beginTurn, discardWrites, findWrites, FOLDER_FILE, openSnapshot, realish, removeInside, validateSnapshotRoot, within, type FolderFacts, type GitFactory, type RunGit, type Snapshot, type TurnStart } from "./snapshot.js";
+import { platformInspect } from "./winAcl.js";
 import type { ChannelEvent, ChannelFactory, NativeChannel, RetryNotice, TurnResult, WriteOutcome } from "./channel.js";
 import { ClaudeChannel } from "./claude.js";
 import { buildStandingInstructions, InstructionsTooLargeError, MAX_INSTRUCTION_TOKENS } from "./instructions.js";
@@ -62,6 +67,23 @@ export interface OfficeOptions {
   onEvent?: (event: OfficeEvent) => void;
   /** Waits before the first, second and third automatic restart (PO-1: 1, 5 and 30 seconds). */
   restartDelaysMs?: readonly number[];
+  /** The snapshot root's owner and permission check (WSP-11); tests pass their own. */
+  inspect?: (dir: string) => FolderFacts;
+  /** Harness git for a repository (WSP-10); tests pass their own. */
+  gitFactory?: GitFactory;
+}
+
+/** The repository `cwd` is in, found from its `.git` as git finds it, so nothing the repository names runs to find it. */
+export function findRepo(cwd: string): GitRepo {
+  for (let dir = resolve(cwd), past = ""; dir !== past; past = dir, dir = dirname(dir)) {
+    const dotGit = join(dir, ".git");
+    let gitDir: string;
+    try { gitDir = statSync(dotGit).isDirectory() ? dotGit : resolve(dir, readFileSync(dotGit, "utf8").replace(/^gitdir:\s*/, "").trim()); } catch { continue; }
+    let commonDir = gitDir;
+    try { commonDir = resolve(gitDir, readFileSync(join(gitDir, "commondir"), "utf8").trim()); } catch { /* the main working tree */ }
+    return { gitDir, workTree: dir, commonDir };
+  }
+  throw new Error("the army runs only inside a git working tree");
 }
 /** v1's heartbeat stops at the first audit, so the office renews the claims lease for the session's whole life and at every turn (WSP-2). */
 const WRITE_LEASE_MS = 60 * 60_000;
@@ -75,7 +97,7 @@ interface Session {
   /** A turn was reserved on this session. */
   used?: boolean;
   /** `tip` is the full commit ID of the branch tip the last audit resolved; `lease` is v1's claims lease, renewed here; `leaseLost` sticks once a renewal fails. */
-  write?: { ws: WriteSession; claims: string[]; tip?: string; lease?: { locks: Locks; id: string }; leaseLost?: boolean; heartbeat?: ReturnType<typeof setInterval> };
+  write?: { ws: WriteSession; repo: GitRepo; claims: string[]; tip?: string; lease?: { locks: Locks; id: string }; leaseLost?: boolean; heartbeat?: ReturnType<typeof setInterval> };
   /** The checkout state at the start of the running turn, carried past Shadow Army's own applies (W12-3). */
   guardBase?: RepoState;
   /** Times of the crashes counted toward PO-1's limit. */
@@ -96,6 +118,10 @@ interface Session {
   restartPending: boolean;
   stopRequested?: boolean;
   containmentFailed?: boolean;
+  /** WSP-11's throwaway snapshot of HEAD, outside the folder; a read-only session's working directory. */
+  snapshot?: Snapshot;
+  /** WSP-11: what the running read-only turn began with. */
+  turnStart?: TurnStart;
   /** PO-16's record of the soldier's process tree, removed once the tree has ended. Created before start in M1b-26. */
   tree?: TreeRecord;
 }
@@ -112,7 +138,10 @@ function retryMessage(soldier: string, cli: string, retry: RetryNotice): string 
 const message = (error: unknown) => error instanceof Error ? error.message : String(error);
 /** An index entry as `git add -N` writes it: the empty blob (SHA-1 or SHA-256) at stage 0. */
 const INTENT_TO_ADD = /^100(644|755) (e69de29bb2d1d6434b8b29ae775ad8c2e48c5391|473a0f4c3be8a93681a267e3b1e9a7dcda1185436fe141f7749120a303721813) 0\n$/;
-const blob = (root: string, rev: string, path: string) => git(root, ["rev-parse", "--verify", "-q", `${rev}:${path}`]).then((out) => out.trim() || undefined, () => undefined);
+/** A harness git command's output, thrown on a non-zero exit (WSP-10). */
+type RunText = (args: string[]) => Promise<string>;
+const slashKey = (path: string) => { const out = resolve(path).replace(/\\/g, "/"); return process.platform === "linux" ? out : out.toLowerCase(); };
+const blob = (run: RunText, rev: string, path: string) => run(["rev-parse", "--verify", "-q", `${rev}:${path}`]).then((out) => out.trim() || undefined, () => undefined);
 
 /**
  * After an apply, move each running turn's guard base past exactly what the apply changed: a path whose state the turn
@@ -125,16 +154,16 @@ const blob = (root: string, rev: string, path: string) => git(root, ["rev-parse"
  * staged one is in `diff --cached`. An added path that is not verified intent-to-add carries neither its index nor its
  * worktree state, so the guard still names it.
  */
-async function carryApply(root: string, sessions: Session[], before: RepoState, after: RepoState, files: AppliedFile[], commit: string): Promise<void> {
+async function carryApply(run: RunText, sessions: Session[], before: RepoState, after: RepoState, files: AppliedFile[], commit: string): Promise<void> {
   const own = { dirty: [] as string[], index: [] as string[] };
   const staged = files.some((file) => file.change === "A")
-    ? new Set(splitZ(await git(root, ["diff", "--cached", "--no-renames", "--name-only", "-z"]))) : new Set<string>();
+    ? new Set(splitZ(await run(["diff", "--cached", "--no-renames", "--name-only", "-z"]))) : new Set<string>();
   for (const { path, change } of files) {
     const intentToAdd = INTENT_TO_ADD.test(after.index.get(path) ?? "") && !staged.has(path);
     if (change === "A" && !intentToAdd) continue;
     const entry = after.dirty.get(path);
-    const hash = entry === undefined ? await blob(root, "HEAD", path) : entry.slice(entry.lastIndexOf(" ") + 1);
-    if (hash !== "" && (hash === "gone" ? undefined : hash) === await blob(root, commit, path)) own.dirty.push(path);
+    const hash = entry === undefined ? await blob(run, "HEAD", path) : entry.slice(entry.lastIndexOf(" ") + 1);
+    if (hash !== "" && (hash === "gone" ? undefined : hash) === await blob(run, commit, path)) own.dirty.push(path);
     if (change === "A") own.index.push(path);
   }
   for (const session of sessions) {
@@ -148,6 +177,56 @@ async function carryApply(root: string, sessions: Session[], before: RepoState, 
       }
     }
   }
+}
+
+/**
+ * Each path's `git hash-object`, "gone" where it can't be hashed (deleted, a folder), as guard.ts records it.
+ * One call per chunk of paths: a harness git call costs about 440 ms on Windows. A chunk that fails is hashed path by path.
+ */
+async function hashAll(run: (args: string[]) => Promise<string>, root: string, all: string[]): Promise<Map<string, string>> {
+  const hashes = new Map<string, string>();
+  // A deleted path would fail its whole chunk; it is "gone" without a call. One deleted later still falls back below.
+  const paths: string[] = [];
+  for (const path of all) if (existsSync(join(root, path))) paths.push(path); else hashes.set(path, "gone");
+  for (let from = 0; from < paths.length;) {
+    let to = from, length = 0;
+    while (to < paths.length && (to === from || length + paths[to]!.length < 8000)) length += paths[to++]!.length + 1;
+    const chunk = paths.slice(from, to);
+    from = to;
+    const lines = await run(["hash-object", "--", ...chunk]).then((out) => out.split("\n").map((line) => line.trim()).filter(Boolean), () => []);
+    if (lines.length === chunk.length) { chunk.forEach((path, i) => hashes.set(path, lines[i]!)); continue; }
+    for (const path of chunk) hashes.set(path, (await run(["hash-object", "--", path]).catch(() => "gone")).trim());
+  }
+  return hashes;
+}
+
+/** guard.ts's checkout state, read through harness git (WSP-10), so `diffState` compares the same fields. */
+async function harnessState(run: (args: string[]) => Promise<string>, root: string): Promise<RepoState> {
+  const head = (await run(["rev-parse", "-q", "--verify", "HEAD"]).catch(() => "")).trim();
+  const branch = (await run(["symbolic-ref", "-q", "--short", "HEAD"]).catch(() => "")).trim();
+  const dirty = new Map<string, string>();
+  const listed: { path: string; code: string; hashed: boolean }[] = [];
+  const seen = new Set<string>();
+  const entries = splitZ(await run(["status", "--porcelain=v1", "-z", "--untracked-files=all"]));
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i]!, code = entry.slice(0, 2), path = entry.slice(3);
+    if (code.startsWith("R") || code.startsWith("C")) i++;
+    listed.push({ path, code, hashed: seen.size < MAX_HASHED });
+    seen.add(path);
+  }
+  const hashes = await hashAll(run, root, [...new Set(listed.filter((item) => item.hashed).map((item) => item.path))]);
+  for (const { path, code, hashed } of listed) dirty.set(path, `${code} ${hashed ? hashes.get(path)! : ""}`);
+  const index = new Map<string, string>();
+  for (const entry of splitZ(await run(["ls-files", "--stage", "-z"]))) {
+    const tab = entry.indexOf("\t"), path = entry.slice(tab + 1);
+    index.set(path, `${index.get(path) ?? ""}${entry.slice(0, tab)}\n`);
+  }
+  const refs = new Map<string, string>();
+  for (const line of (await run(["for-each-ref", "--format=%(refname) %(objectname)"])).split("\n")) {
+    const [name, oid] = line.trim().split(" ");
+    if (name && oid && !/^refs\/heads\/shadow\//.test(name)) refs.set(name, oid);
+  }
+  return { head, branch, dirty, index, refs };
 }
 
 /** M1 transport foundation. Routing, write claims, handoffs and background-job attribution are later milestones. */
@@ -181,9 +260,40 @@ export class PostOffice {
   private readonly secrets: string[];
   /** Applies and guard captures take turns, so no guard reads the owner's folder halfway through an apply. */
   private applying = Promise.resolve();
+  /** WSP-10's hold on harness git, set at create. */
+  private hold?: HarnessHold;
+  /** One harness git for the folder, so a guard timed out twice stays held (WSP-10). */
+  private readonly officeGit: { run: RunGit };
+  /** WSP-10: harness git for any repository, each command between a hold check before and one after (once the hold is set). */
+  private readonly harness: GitFactory = (repo) => {
+    const office = slashKey(repo.gitDir) === slashKey(this.repo.gitDir);
+    return {
+      run: async (args, kind) => {
+        const hold = this.hold;
+        if (!hold) return this.git(repo).run(args, kind);
+        // A snapshot or worktree this army made joins the hold, its metadata as it is now trusted, before git runs there.
+        if (!office && !this.registered.has(slashKey(repo.gitDir))) { await hold.register(repo); this.registered.set(slashKey(repo.gitDir), repo); }
+        // Removing one of them: begun before git, so its folder going isn't held, and unregistered once git removed it.
+        const removing = office && args[0] === "worktree" && args[1] === "remove" ? this.registeredAt(args.at(-1)!) : undefined;
+        if (!removing) return hold.run(office ? this.repo : repo, args, kind);
+        await hold.beginRemoval(removing);
+        let result: GitResult | undefined;
+        try { result = await hold.run(this.repo, args, kind); return result; }
+        finally {
+          if (result?.code === 0) { await hold.unregister(removing); this.registered.delete(slashKey(removing.gitDir)); }
+          else await hold.endRemoval(removing);
+        }
+      },
+    };
+  };
+  /** Repositories registered with the hold, by `slashKey` of their git folder. */
+  private readonly registered = new Map<string, GitRepo>();
+  private registeredAt(path: string) { return [...this.registered.values()].find((repo) => slashKey(repo.workTree) === slashKey(path)); }
 
-  private constructor(root: string, private readonly options: OfficeOptions) {
+  private constructor(root: string, private readonly repo: GitRepo, private readonly git: GitFactory,
+    private readonly snapshots: { ok: true; root: string } | { ok: false; reason: string }, private readonly options: OfficeOptions) {
     this.root = root;
+    this.officeGit = this.harness(repo);
     const loaded = options.roster
       ? { roster: options.roster, names: resolveShadowNames([...options.roster.soldiers.keys()], options.names ? Object.fromEntries(options.names) : {}) }
       : loadV2Roster(root);
@@ -320,12 +430,73 @@ export class PostOffice {
 
   static async create(options: OfficeOptions): Promise<PostOffice> {
     if (!/^[a-f0-9]{64}$/i.test(options.credential)) throw new Error("post office requires a credential of 32 random bytes");
-    const root = await repoRoot(options.cwd);
+    const found = findRepo(options.cwd);
+    // WSP-10: an empty hooks folder Shadow Army keeps; PATH may not name the folder or the snapshots.
+    const hooksDir = join(found.workTree, ".shadow", "v2", "hooks");
+    mkdirSync(hooksDir, { recursive: true });
+    // WSP-11: the snapshot root, the default one too, lies outside every linked working tree of the repository.
+    const lister = options.gitFactory ?? ((repo) => new HarnessGit({ repo, hooksDir, untrusted: [found.workTree] }));
+    const listed = await lister(found).run(["worktree", "list", "--porcelain"], "guard");
+    if (listed.code !== 0) throw new Error(`the army can't list the repository's working trees: ${listed.stderr.trim()}`);
+    const workTrees = listed.stdout.split(/\r?\n/).filter((line) => line.startsWith("worktree ")).map((line) => line.slice(9));
+    // A bad root starts no soldier, so it is kept to name at each open. Windows reads real owners and ACLs, failing closed.
+    const snapshots = validateSnapshotRoot(process.env.SHADOW_ARMY_SNAPSHOTS || join(homedir(), ".shadow-army", "snapshots"), { home: homedir(), folder: found.workTree, workTrees,
+      inspect: options.inspect ?? platformInspect() });
+    const untrusted = [found.workTree, ...workTrees, ...(snapshots.ok ? [snapshots.root] : [])];
+    const gitFor: GitFactory = options.gitFactory ?? ((repo) => new HarnessGit({ repo, hooksDir, untrusted }));
+    // The folder as `git rev-parse --show-toplevel` prints it: the army's mark is taken from this path (WSP-11).
+    const top = await gitFor(found).run(["rev-parse", "--show-toplevel"]);
+    if (top.code !== 0) throw new Error(`the army runs only inside a git working tree: ${top.stderr.trim()}`);
+    const root = top.stdout.trim();
+    const repo = { ...found, workTree: root };
     await ensureShadowRoot(join(root, ".shadow"));
-    const office = new PostOffice(root, options);
+    const office = new PostOffice(root, repo, gitFor, snapshots, options);
     await office.logs.write("post-office", { type: "started", time: new Date().toISOString(), pid: process.pid });
+    if (!snapshots.ok) office.record({ type: "snapshot_root", data: { ok: false, reason: snapshots.reason } });
+    // WSP-10: every office-side git call checks the repository's git state against the trusted one, before and after.
+    // Its state sits beside the logs, not in them: a log folder that breaks must not take the hold's record with it.
+    office.hold = new HarnessHold({ repo, gitFor, statePath: join(root, ".shadow", "v2", "git-hold.json"), log: (event) => office.record({ type: "git_hold", data: event }) });
+    const held = await office.hold.start();
+    if (held.held) office.record({ type: "git_hold", data: { held: true, line: held.line } });
     return office;
   }
+
+  /** The worktree a held `worktree add` made: its registration and its folder, each only inside its own root. Its branch stays, recorded. */
+  private dropHeldWorktree(path: string) {
+    let admin: string | undefined;
+    try { admin = resolve(path, readFileSync(join(path, ".git"), "utf8").replace(/^gitdir:\s*/, "").trim()); } catch { /* no .git file: nothing registered */ }
+    try {
+      if (admin) removeInside(join(this.repo.commonDir, "worktrees"), admin);
+      removeInside(join(this.root, ".shadow", "worktrees"), path);
+      this.record({ type: "git_hold", data: { removedWorktree: path } });
+    } catch (error) { this.record({ type: "git_hold", data: { leftoverWorktree: path, reason: String(error) } }); }
+  }
+
+  /** Harness git for a write session: the folder's own, and each worktree's bound to the identity read as it is made. */
+  private sessionGit(): SessionGit {
+    return {
+      repo: async (args, kind) => {
+        if (args[0] !== "worktree" || args[1] !== "add") return this.officeGit.run(args, kind);
+        // A hold on the check after `worktree add` comes once the worktree exists: take it out again, without git (C1).
+        const path = args.at(-2)!, before = existsSync(path);
+        try { return await this.officeGit.run(args, kind); } catch (error) {
+          if (error instanceof HarnessGitHeld && !before && existsSync(path)) this.dropHeldWorktree(path);
+          throw error;
+        }
+      },
+      worktree: (path) => { const git = this.harness(findRepo(path)); return (args, kind) => git.run(args, kind); },
+    };
+  }
+
+  /** The folder's checkout state for the guard, by harness git, each command between two hold checks (WSP-10). */
+  private async guardState(): Promise<RepoState> { return harnessState(this.guardRun, this.root); }
+
+  /** A guard command in the folder by harness git, its output or a throw. */
+  private readonly guardRun: RunText = async (args) => {
+    const result = await this.officeGit.run(args, "guard");
+    if (result.code !== 0) throw new Error(`git ${args[0]} failed: ${result.stderr.trim()}`);
+    return result.stdout;
+  };
 
   private check(): void {
     if (this.closed) throw new Error("post office is closed");
@@ -364,6 +535,13 @@ export class PostOffice {
       await existing.channel?.close();
       await this.releaseWrite(existing);
       await this.settleLogs(existing);
+      // A tainted snapshot keeps the partial work its guard line names; an untainted one goes, logged, as at close.
+      // A failed removal keeps the session down and its snapshot recorded: the next reconnect or close tries again,
+      // and the logged intent lets a later start finish it (PO-1 startup).
+      if (existing.snapshot && !existing.tainted && !await this.dropSnapshot(existing)) {
+        throw new Error(`the old snapshot ${existing.snapshot.path} could not be removed; reconnect or close ${key} to try again`);
+      }
+      if (existing.snapshot && existing.tainted) this.record({ soldier: key, type: "snapshot", data: { path: existing.snapshot.path, retained: true } }, existing);
       // A fresh snapshot keeps partial work in the previous one, never silently repeats it.
       this.sessions.delete(key);
       existing = undefined;
@@ -415,12 +593,24 @@ export class PostOffice {
       throw error;
     }
     // Bad or overlapping claims throw here, naming the holder, before any process starts (WSP-2).
-    const ws = claims?.length ? await openWriteSession({ cwd: this.root, soldier: key, claims, ttlMs: WRITE_LEASE_MS }) : undefined;
+    // WSP-10: the worktree is made by harness git under the hold, and its identity is recorded as it is made.
+    const ws = claims?.length ? await openWriteSession({ cwd: this.root, soldier: key, claims, ttlMs: WRITE_LEASE_MS, git: this.sessionGit() }) : undefined;
     const id = `session-${randomUUID()}`;
-    let cwd: string;
-    try { cwd = ws ? ws.cwd : (await createSnapshot(this.root, join(this.root, ".shadow", "v2"), "HEAD", id)).path; }
-    catch (error) { await ws?.release(); throw error; }
-    const session: Session = { spec, id, cwd, instructions, generation: 0, restarts: 0, crashes: [], down: false, tainted: false, restartPending: false, ...(ws ? { write: { ws, claims: [...claims!] } } : {}) };
+    let snapshot: Snapshot | undefined;
+    let wsRepo: GitRepo | undefined;
+    try {
+      // WSP-10: the worktree's git identity is read now, before the soldier runs, and used for its audit.
+      if (ws) {
+        wsRepo = findRepo(ws.cwd);
+        // WSP-10: one harness command here registers the worktree and trusts its metadata as made, so a change the soldier makes later is held at the audit.
+        await this.harness(wsRepo).run(["rev-parse", "--git-dir"], "other");
+      }
+      // WSP-11: a soldier whose snapshot can't be made does not start, and never runs in the folder itself.
+      if (!ws && !this.snapshots.ok) throw new Error(`${key} can't start: ${this.snapshots.reason}`);
+      if (!ws && this.snapshots.ok) snapshot = await openSnapshot({ root: this.snapshots.root, folder: this.root, sessionId: id, repo: this.repo, git: this.harness });
+    } catch (error) { await ws?.release(); throw error; }
+    const cwd = ws ? ws.cwd : snapshot!.path;
+    const session: Session = { spec, id, cwd, instructions, ...(snapshot ? { snapshot } : {}), generation: 0, restarts: 0, crashes: [], down: false, tainted: false, restartPending: false, ...(ws ? { write: { ws, repo: wsRepo!, claims: [...claims!] } } : {}) };
     // C3: other calls wait on the opening promise; the session is published only once its lease and channel exist.
     try {
       if (ws) await this.holdLease(session);
@@ -524,6 +714,14 @@ export class PostOffice {
       session.wake = undefined;
       if (this.closed || session.down) return;
       session.restarts = session.crashes.length;
+      // WSP-11: a fresh session gets a fresh snapshot; the old one's writes were reported when its turn's guard closed.
+      if (session.snapshot && this.snapshots.ok) {
+        if (!await this.dropSnapshot(session)) throw new Error(`the old snapshot ${session.snapshot.path} could not be removed; reconnect explicitly`);
+        // Removed, so no longer this session's: a failed open below leaves nothing for reconnect to remove again.
+        session.snapshot = undefined;
+        session.snapshot = await openSnapshot({ root: this.snapshots.root, folder: this.root, sessionId: `${session.id}-r${session.restarts}`, repo: this.repo, git: this.harness });
+        session.cwd = session.snapshot.path;
+      }
       this.start(session);
       this.record({ soldier: session.spec.key, type: "restarted", data: { attempt: session.restarts, replayed: false } }, session);
     })().catch((error: unknown) => {
@@ -575,8 +773,14 @@ export class PostOffice {
     // Both checks run even after transport failure/cancellation. M2 extends this native result
     // boundary to actual background jobs; persistent session services must survive ordinary turns.
     // A write session has no read-only snapshot to guard: the claim audit takes its place.
-    const snapshotBefore = session.write ? undefined : await captureState(session.cwd);
-    session.guardBase = await this.exclusive(() => captureState(this.root));
+    // WSP-11: a read-only turn begins with its snapshot's HEAD, ignore rules and audited hashes; its writes are found against them.
+    let startFailure: string | undefined;
+    if (session.snapshot) {
+      session.turnStart = await beginTurn(session.snapshot!, this.harness).catch((error: unknown) => { startFailure = String(error); return undefined; });
+    }
+    session.guardBase = await this.exclusive(() => this.guardState()).catch((error: unknown) => { startFailure ??= String(error); return undefined; });
+    // Nothing is sent without both baselines: a turn the guard can't cover never runs.
+    if (startFailure) session.stopRequested = true;
     // WSP-2 (C31): a lease that could not be renewed since the last turn may have changed hands: no opening is written.
     if (!(await this.renewLease(session))) { session.guardBase = undefined; await this.leaseLostDown(session); }
     this.openingWrites.add(session.id);
@@ -608,15 +812,29 @@ export class PostOffice {
     this.flushBlocks(session, true);
     if (result.status === "completed") session.loginNeeded = false;
     else if (result.error?.kind === "login_needed") session.loginNeeded = true;
-    let changes: string[];
+    const changes: string[] = startFailure ? [`checkout guard could not start: ${startFailure}`] : [];
+    const start = session.turnStart;
+    session.turnStart = undefined;
     try {
-      const [checkout, snapshotAfter] = await Promise.all([
-        this.exclusive(async () => { const after = await captureState(this.root); const base = session.guardBase!; session.guardBase = undefined; return diffState(base, after); }),
-        snapshotBefore ? captureState(session.cwd) : undefined]);
-      changes = [...checkout, ...(snapshotBefore && snapshotAfter ? diffState(snapshotBefore, snapshotAfter).map((message) => `read-only snapshot: ${message}`) : [])];
-    } catch (error) {
-      session.guardBase = undefined;
-      changes = [`checkout guard could not complete: ${String(error)}`];
+      // The baseline is read and cleared under the lock, so an apply queued ahead of this guard still carries into it (W12-3).
+      if (session.guardBase) changes.push(...await this.exclusive(async () => {
+        const base = session.guardBase;
+        session.guardBase = undefined;
+        return base ? diffState(base, await this.guardState()) : [];
+      }));
+    } catch (error) { changes.push(`checkout guard could not complete: ${String(error)}`); }
+    // WSP-11: the snapshot's writes are a read-violation, reported, then discarded before its next turn.
+    // A failed guard keeps them instead, as the partial work its line names.
+    if (session.snapshot && start) {
+      try {
+        const violation = await findWrites(session.snapshot, start, this.harness);
+        if (violation) {
+          const lines = [...violation.files.map((file) => `read-only snapshot: wrote ${file}`), ...(violation.head ? [`read-only snapshot: HEAD moved from ${violation.head.from} to ${violation.head.to}`] : [])];
+          this.record({ soldier: session.spec.key, type: "read_violation", data: { ...violation, cwd: session.cwd } }, session);
+          if (changes.length) changes.push(...lines);
+          else { await this.logPending; await discardWrites(session.snapshot, start, this.harness); }
+        }
+      } catch (error) { changes.push(`read-only snapshot could not be checked or put back: ${String(error)}`); }
     }
     await this.renewLease(session);
     // The audit runs once, after the turn and the guard, also for a failed or cut-short turn (WSP-2).
@@ -642,17 +860,17 @@ export class PostOffice {
     let failure: string | undefined;
     if (write?.applicable) {
       const audited = write;
-      const apply = await this.exclusive(async () => {
+      const apply = await this.exclusive(async (): Promise<ApplyResult> => {
         const others = [...this.sessions.values()].filter((other) => other !== session && other.guardBase);
-        const before = others.length ? await captureState(this.root) : undefined;
-        const applied = await applyAudited(this.root, audited);
-        // #94 C14: a temporary file left behind is a warning beside the outcome, never instead of it.
-        if (applied.cleanup) failure = `the apply's cleanup failed: ${applied.cleanup}`;
+        let before: RepoState | undefined;
+        try { before = others.length ? await this.guardState() : undefined; }
+        catch (error) { return { applied: false, reason: `the folder's state could not be read before applying: ${String(error)}`, clashes: [] }; }
+        const applied = await applyAudited(this.officeGit.run, audited);
         // W12-3: Shadow Army's own apply is no change in another running turn's checkout guard; anything else still is.
-        // #92 C6: the folder has changed by now, so a failed carry is reported, never thrown; it only leaves the
+        // #92 C6: the folder has changed by now, so a failed carry (or a hold) is reported, never thrown; it only leaves the
         // other running turns' guards naming these paths (they fail closed).
         if (before && applied.applied && applied.files.length) {
-          try { await carryApply(this.root, others, before, await captureState(this.root), applied.files, audited.tip!); }
+          try { await carryApply(this.guardRun, others, before, await this.guardState(), applied.files, audited.tip!); }
           catch (error) { failure = [failure, `other running turns' guards were not moved past this apply: ${message(error)}`].filter(Boolean).join("; "); }
         }
         return applied;
@@ -696,10 +914,18 @@ export class PostOffice {
   /** v1's claim audit: revert edits outside the claims, commit the rest on the soldier's branch, and hand B4 the audited diff. */
   private async audit(session: Session, result: TurnResult, guardChanges: string[]): Promise<WriteOutcome> {
     const info = await session.write!.ws.finish(`${session.spec.key}: turn`);
-    // Immutable IDs at the audit boundary: the apply and its record use these, never the branch name.
+    // WSP-10: the worktree's git identity recorded at open and the audit's timeout policy; immutable IDs at the audit
+    // boundary: the apply and its record use these, never the branch name.
     const start = session.write!.tip ?? info.base;
-    const tip = info.commit ? (await git(info.path, ["rev-parse", "--verify", `${info.commit}^{commit}`])).trim() : undefined;
-    const diff = tip ? await git(info.path, ["diff", start, tip]) : "";
+    let tip: string | undefined, diff = "";
+    if (info.commit) {
+      const full = await this.harness(session.write!.repo).run(["rev-parse", "-q", "--verify", `${info.commit}^{commit}`], "guard");
+      if (full.code !== 0 || !full.stdout.trim()) throw new Error(`the audited commit ${info.commit} could not be resolved: ${full.stderr.trim() || `exit ${full.code}`}`);
+      tip = full.stdout.trim();
+      const result = await this.harness(session.write!.repo).run(["diff", start, tip], "guard");
+      if (result.code !== 0) throw new Error(`git diff of the audited commit failed: ${result.stderr.trim() || `exit ${result.code}`}`);
+      diff = result.stdout;
+    }
     let reason: string | undefined;
     if (guardChanges.length) reason = guardChanges.join("; ");
     else if (result.status !== "completed") reason = `the turn ${result.status}; its claimed work stays on ${info.branch}`;
@@ -749,10 +975,39 @@ export class PostOffice {
     // PO-16: the tree has ended, so its entry goes. A failed removal is logged; the next sweep finds an empty tree.
     await session.tree?.remove().catch((error: unknown) => this.record({ soldier: key, type: "tree_record", data: { removed: false, reason: String(error) } }, session));
     await this.releaseWrite(session);
-    this.record({ soldier: key, type: "session_closed", data: { cwd: session.cwd, retained: true } }, session);
+    // WSP-11: the snapshot goes with its session. A tainted one keeps the partial work its guard line names.
+    const retained = !session.snapshot || session.tainted || !await this.dropSnapshot(session);
+    this.record({ soldier: key, type: "session_closed", data: { cwd: session.cwd, retained } }, session);
     // C19/C20: a gap no send claimed, or the close record's own, is reported with its soldier before the session goes.
     await this.settleLogs(session);
     if (this.sessions.get(key) === session) this.sessions.delete(key);
+  }
+
+  /**
+   * WSP-11: removes this session's snapshot alone, by `git worktree remove` on its own path (never a repository-wide prune), and
+   * checks the result. The intent is logged before and the outcome after, so a later start can find an unfinished removal.
+   */
+  private async dropSnapshot(session: Session): Promise<boolean> {
+    const snapshot = session.snapshot;
+    if (!snapshot || !this.snapshots.ok) return false;
+    const root = this.snapshots.root;
+    const note = (data: Record<string, unknown>) => this.record({ soldier: session.spec.key, type: "snapshot", data: { path: snapshot.path, ...data } }, session);
+    try {
+      const real = realish(snapshot.path);
+      if (lstatSync(snapshot.path, { throwIfNoEntry: false })?.isSymbolicLink() || real === realish(root) || !within(realish(root), real)) throw new Error(`refusing to remove ${snapshot.path}: not a folder inside ${root}`);
+      note({ removing: true });
+      await this.logPending;
+      const result = await this.officeGit.run(["worktree", "remove", "--force", snapshot.path], "snapshot");
+      if (result.code !== 0) throw new Error(`git worktree remove failed: ${result.stderr.trim() || `exit ${result.code}`}`);
+      try {
+        if (readdirSync(snapshot.subfolder).every((name) => name === FOLDER_FILE)) { rmSync(join(snapshot.subfolder, FOLDER_FILE), { force: true }); rmdirSync(snapshot.subfolder); }
+      } catch { /* not there, or not empty */ }
+      note({ removed: true });
+      return true;
+    } catch (error) {
+      note({ removed: false, reason: String(error) });
+      return false;
+    }
   }
 
   /** Runs `fn` alone among applies and checkout-guard captures. */

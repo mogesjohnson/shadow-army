@@ -4,7 +4,7 @@ import { homedir, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { GitResult, HarnessKind } from "./git/harness.js";
 
-export type RunGit = (args: string[], kind?: HarnessKind, cwd?: string) => Promise<GitResult>;
+export type RunGit = (args: string[], kind?: HarnessKind) => Promise<GitResult>;
 export type GitFactory = (repo: { gitDir: string; workTree: string; commonDir: string }) => { run: RunGit };
 export class SnapshotError extends Error {}
 export const FOLDER_FILE = "folder-path";
@@ -27,17 +27,19 @@ export const armyMark = (folder: string, platform: NodeJS.Platform = process.pla
   createHash("sha256").update(platform === "win32" ? folder.toLowerCase() : folder, "utf8").digest("hex").slice(0, 12);
 export const snapshotSubfolder = (root: string, folder: string) => join(root, `${basename(folder)}-${armyMark(folder)}`);
 export interface FolderFacts { owner: "owner" | "trusted" | "other"; writableByOthers: boolean }
-/** POSIX facts. Windows needs an ACL reader (M1b-17); it is not tested here. */
+/** POSIX facts; Windows's are `windowsInspector` in `winAcl.ts`. */
 export function posixInspect(dir: string): FolderFacts {
   const info = lstatSync(dir);
   return { owner: info.uid === process.getuid?.() ? "owner" : info.uid === 0 ? "trusted" : "other", writableByOthers: (info.mode & 0o022) !== 0 };
 }
 /** `SHADOW_ARMY_SNAPSHOTS`, or the default in `home`, checked as WSP-11 says: the default gets every check too. A failure starts no soldier. */
 export function validateSnapshotRoot(value: string | undefined, ctx: { home: string; folder: string; workTrees: string[]; inspect: (dir: string) => FolderFacts; exists?: (path: string) => boolean }) {
-  const name = value ? "SHADOW_ARMY_SNAPSHOTS" : "the default snapshots folder";
-  const bad = (reason: string) => ({ ok: false as const, reason: `${name} ${reason}` });
-  if (value && !isAbsolute(value)) return bad("must be an absolute path");
-  const root = realish(value || join(ctx.home, ".shadow-army", "snapshots"));
+  // The default gets the same checks as a set value (WSP-11): a home inside the folder or a working tree is no exception.
+  const unset = value === undefined || value === "";
+  const bad = (reason: string) => ({ ok: false as const, reason: `${unset ? "the default snapshot root" : "SHADOW_ARMY_SNAPSHOTS"} ${reason}` });
+  const chosen = unset ? join(ctx.home, ".shadow-army", "snapshots") : value!;
+  if (!isAbsolute(chosen)) return bad("must be an absolute path");
+  const root = realish(chosen);
   if (within(realish(ctx.folder), root)) return bad("is inside the folder");
   if (ctx.workTrees.some((tree) => within(realish(tree), root))) return bad("is inside a working tree of the repository");
   const home = realish(ctx.home);
@@ -45,7 +47,9 @@ export function validateSnapshotRoot(value: string | undefined, ctx: { home: str
     const info = lstatSync(dir, { throwIfNoEntry: false });
     if (info) {
       if (!info.isDirectory()) return bad(`has ${dir}, which is not a folder`);
-      const facts = ctx.inspect(dir);
+      // An owner or ACL that can't be read fails closed, like a bad one.
+      let facts: FolderFacts;
+      try { facts = ctx.inspect(dir); } catch (error) { return bad(`has ${dir}, whose owner and permissions can't be checked: ${error instanceof Error ? error.message : String(error)}`); }
       if (facts.owner === "other") return bad(`has ${dir}, which another user owns`);
       if (facts.writableByOthers) return bad(`has ${dir}, which another user can write`);
     }
@@ -131,7 +135,7 @@ export async function openSnapshot(options: OpenOptions): Promise<Snapshot> {
     throw new SnapshotError(`snapshot could not be made: ${message}`);
   }
 }
-const runIn = (git: GitFactory, repo: OpenOptions["repo"]): RunGit => { const handle = git(repo); return (args, kind, cwd) => handle.run(args, kind, cwd); };
+const runIn = (git: GitFactory, repo: OpenOptions["repo"]): RunGit => { const handle = git(repo); return (args, kind) => handle.run(args, kind); };
 const own = (snapshot: Snapshot, git: GitFactory) => runIn(git, { gitDir: snapshot.gitDir, workTree: snapshot.path, commonDir: snapshot.commonDir });
 /** A git command's output; a nonzero exit is an error, never empty data. */
 async function must(run: RunGit, args: string[], kind: HarnessKind = "guard") {
@@ -284,9 +288,23 @@ export async function findWrites(snapshot: Snapshot, start: TurnStart, git: GitF
 /** Puts the snapshot back as the turn began, ignored output included, before its next turn. */
 export async function discardWrites(snapshot: Snapshot, start: TurnStart, git: GitFactory) {
   const run = own(snapshot, git);
+  unlinkLinks(snapshot.path, true);
   for (const args of [["checkout", "-q", "--force", "--detach", start.head], ["reset", "-q", "--hard", start.head], ["clean", "-q", "-ffdx"]]) {
     const result = await run(args, "snapshot");
     if (result.code !== 0) throw new SnapshotError(`snapshot could not be put back: ${result.stderr.trim()}`);
+  }
+}
+
+/**
+ * Unlinks every link (junctions too) under `dir` but `.git`, never following one: Git for Windows's checkout and
+ * clean go through a junction standing for a tracked folder, writing and deleting files outside the snapshot.
+ */
+function unlinkLinks(dir: string, top = false) {
+  for (const name of readdirSync(dir)) {
+    if (top && name === ".git") continue;
+    const path = join(dir, name), info = lstatSync(path);
+    if (info.isSymbolicLink()) rmSync(path, { force: true });
+    else if (info.isDirectory()) unlinkLinks(path);
   }
 }
 
