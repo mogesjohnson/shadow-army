@@ -6,18 +6,25 @@ import { performance } from "node:perf_hooks";
 import { promisify } from "node:util";
 import { redact } from "../logs.js";
 import { helperPath, parseStat } from "./linux.js";
-import { parseTreeFile, treesDir, type Identity, type TreeLine } from "./trees.js";
+import { compareStart, parseTreeFile, treesDir, type Identity, type TreeLine } from "./trees.js";
+import { endWindowsProcess, openSweepSession, probeWindowsProcess, type SweepSession } from "./windows.js";
 
 const run = promisify(execFile);
 
-/** A probe's answer: the start time, `"absent"` when no such process runs, `"unknown"` when it couldn't be told. */
-export type Probe = number | "absent" | "unknown";
+/**
+ * A probe's answer: the start time (Linux's clock ticks, or Windows's exact FILETIME as a digit string), `"absent"`
+ * when no such process runs, `"unknown"` when it couldn't be told.
+ */
+export type Probe = number | string;
 
 /**
  * How an end went: `"ended"` once the process was signalled through a handle bound to its identity (or had
- * already gone), `"declined"` when this machine can't bind the signal to the identity, so nothing was sent.
+ * already gone), `"declined"` when this machine can't bind the signal to the identity, so nothing was sent,
+ * `"incomplete"` when the tree's descendants couldn't all be confirmed ended: the entry is then kept.
  */
-export type EndResult = "ended" | "declined";
+export type EndResult = "ended" | "declined" | "incomplete";
+/** How a record compares with a probe (PO-16): an old Windows millisecond record is never "same" to an exact time. */
+const told = (recorded: Identity, probe: Probe) => probe === "unknown" ? "unsure" : compareStart(recorded, probe === "absent" ? undefined : probe);
 
 /** What the sweep needs from the machine: injected, so it runs on fake processes. */
 export interface SweepOps {
@@ -310,8 +317,9 @@ export async function sweepTrees(root: string, ops: SweepOps): Promise<SweepRepo
     const postOffice = lines.find((line) => line.kind === "post-office");
     if (!postOffice || !("pid" in postOffice)) { report.kept.push({ id, reason: "no post office line" }); return; }
     const owner = await probe(postOffice.pid);
-    if (owner === postOffice.startTime) { report.running++; return; }
-    if (owner === "unknown") { report.kept.push({ id, reason: "the post office's state couldn't be told" }); return; }
+    const office = told(postOffice, owner);
+    if (office === "same") { report.running++; return; }
+    if (office === "unsure") { report.kept.push({ id, reason: "the post office's state couldn't be told" }); return; }
     const entry: Entry = { id, targets: [], named: new Map(), remaining: [], declined: new Set(), unknown: new Set(), unresolved: new Set(), failed: [] };
     for (const line of lines) {
       if (line.kind !== "job") continue;
@@ -331,8 +339,8 @@ export async function sweepTrees(root: string, ops: SweepOps): Promise<SweepRepo
   /** The entry's targets that still run as recorded; one whose probe can't tell is noted as unknown. */
   const matching = async (entry: Entry): Promise<Target[]> => {
     const states = await Promise.all(entry.targets.map((target) => probe(target.pid)));
-    entry.unknown = new Set(entry.targets.filter((_, index) => states[index] === "unknown").map((target) => target.pid));
-    return entry.targets.filter((target, index) => states[index] === target.startTime);
+    entry.unknown = new Set(entry.targets.filter((target, index) => told(target, states[index]!) === "unsure").map((target) => target.pid));
+    return entry.targets.filter((target, index) => told(target, states[index]!) === "same");
   };
   const open = (entry: Entry, target: Target) => !entry.declined.has(target.pid) && !entry.unresolved.has(target.pid);
   const attempt = async (entry: Entry) => {
@@ -342,7 +350,7 @@ export async function sweepTrees(root: string, ops: SweepOps): Promise<SweepRepo
         entry.named.set(target.pid, typeof command === "string" ? undefined : command.value);
       }
       const result = await bounded((signal) => ops.endIdentity(target, target.kind === "git", signal).catch((): EndResult | "failed" => "failed"), budget());
-      if (result === "late") entry.unresolved.add(target.pid);
+      if (result === "late" || (result !== "skipped" && result.value === "incomplete")) entry.unresolved.add(target.pid);
       else if (result !== "skipped" && result.value === "declined") entry.declined.add(target.pid);
     }));
   };
@@ -424,27 +432,29 @@ export function systemOps(platform: NodeJS.Platform = process.platform, helper: 
     };
   }
   if (platform === "win32") {
-    const taskkill = join(systemRoot(), "System32", "taskkill.exe");
     // `signal` kills PowerShell; `execFile` settles only once it has exited.
     const ps = async (script: string, signal?: AbortSignal) => (await powershell(script, signal)).trim();
-    const get = (pid: number) => `try { $p = Get-Process -Id ${pid} -ErrorAction Stop } catch [Microsoft.PowerShell.Commands.ProcessCommandException] { 'absent'; exit 0 }`;
-    const started = "([DateTimeOffset]$p.StartTime).ToUnixTimeMilliseconds()";
+    // One helper session per call, ended when the call's signal aborts: its pending answer is then "unknown".
+    const session = async <T>(signal: AbortSignal | undefined, call: (helper: SweepSession) => Promise<T>): Promise<T> => {
+      const helper = openSweepSession();
+      const stop = () => helper.close();
+      signal?.addEventListener("abort", stop, { once: true });
+      try { return await call(helper); } finally { signal?.removeEventListener("abort", stop); helper.close(); }
+    };
     return {
       platform, wait: pause,
+      // PO-16: the exact creation time (a FILETIME string), so an old millisecond record never matches.
       probe: async (pid, signal) => {
-        try {
-          const out = await ps(`${get(pid)}; ${started}`, signal);
-          return out === "absent" ? "absent" : /^\d+$/.test(out) ? Number(out) : "unknown";
-        } catch { return "unknown"; }
+        const time = await session(signal, (helper) => probeWindowsProcess(pid, helper));
+        return time === undefined ? "absent" : time ?? "unknown";
       },
       commandOf: async (pid, signal) => (await ps(`(Get-CimInstance Win32_Process -Filter 'ProcessId=${pid}').CommandLine`, signal)) || undefined,
-      // The handle is opened first and held: the pid can't be reused while it is open, and the start-time check and
-      // the kill both go through it. `taskkill /t` ends git's tree while that handle still holds git's pid.
+      // The helper opens the handle first and checks the exact creation time on it before ending through it; a tree
+      // whose descendants it couldn't all confirm ended is "incomplete", and the entry is kept.
       endIdentity: async (target, tree, signal) => {
-        const kill = tree ? `& '${taskkill}' /t /f /pid ${target.pid} | Out-Null` : "$p.Kill()";
-        const out = await ps(`${get(target.pid)}; $null = $p.Handle; if (${started} -ne ${target.startTime}) { 'absent'; exit 0 }; ${kill}; 'ended'`, signal);
-        if (out !== "ended" && out !== "absent") throw new Error(`unexpected output: ${out.slice(0, 80)}`);
-        return "ended";
+        const result = await session(signal, (helper) => endWindowsProcess(target.pid, target.creationTime, tree, helper));
+        if (result === "unknown") throw new Error("the process's state couldn't be told");
+        return result === "incomplete" ? "incomplete" : "ended";
       },
     };
   }

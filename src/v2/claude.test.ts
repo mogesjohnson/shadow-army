@@ -9,24 +9,11 @@ import * as managedProcesses from "./processTree.js";
 import type { ChannelEvent, NativeError, TurnUsage } from "./channel.js";
 import { ClaudeChannel, claudeChannelArgs, claudeVersionProblem, OLDEST_CLAUDE, resolveClaudeLaunch, VERSION_TIMEOUT_MS } from "./claude.js";
 
-// Pass-through wrappers, so one test can fail the instruction file's write after its folder was made (#111 C18),
-// and one can fail the removal of the Windows supervisor's temp folder after a confirmed stop (#111 C19).
+// A pass-through wrapper, so one test can fail the instruction file's write after its folder was made (#111 C18).
 vi.mock("node:fs/promises", async (original) => {
   const real = await original<typeof import("node:fs/promises")>();
-  return { ...real, writeFile: vi.fn(real.writeFile), rm: vi.fn(real.rm) };
+  return { ...real, writeFile: vi.fn(real.writeFile) };
 });
-/** #111 C19: every removal of a supervisor temp folder fails with EBUSY until the returned restore removes them. */
-function busySupervisorFolders(): () => Promise<void> {
-  const remove = vi.mocked(rm);
-  const realRm = remove.getMockImplementation()! as typeof rm;
-  const left: string[] = [];
-  remove.mockImplementation((async (path: string, options?: object) => {
-    if (!/shadow-job-/.test(String(path))) return realRm(path, options);
-    left.push(String(path));
-    throw Object.assign(new Error("EBUSY: resource busy or locked"), { code: "EBUSY" });
-  }) as typeof rm);
-  return async () => { remove.mockImplementation(realRm); await Promise.all(left.map((path) => realRm(path, { recursive: true, force: true }))); };
-}
 const channels: ClaudeChannel[] = [];
 const folders: string[] = [];
 async function setup(extra: { interruptTimeoutMs?: number; versionTimeoutMs?: number; badLineQuietMs?: number; autonomy?: "supervised" | "auto" | "full"; fakeArgs?: string[] } = {}) {
@@ -1002,29 +989,6 @@ describe("native persistent Claude channel (synthetic protocol; no provider call
     expect(events.find((event) => event.type === "closed")?.data).toMatchObject({ containmentStopped: false, refusedStart: false });
   });
 
-  // #111 C19: the cleanup proof decides confirmed or unconfirmed; a temp folder left behind is a separate diagnostic.
-  windowsOnly("opens the session when the probe's stop is confirmed but its temp folder cannot be removed (#111 C19)", async () => {
-    const restore = busySupervisorFolders();
-    try {
-      const { channel, events } = await setup();
-      expect((await channel.send("hello")).status).toBe("completed");
-      const errors = events.filter((event) => event.type === "error").map((event) => event.data as NativeError);
-      expect(errors).toEqual([expect.objectContaining({ kind: "other", message: expect.stringMatching(/--version probe: .*temp folder could not be removed.*EBUSY/) })]);
-      await channel.close();
-      expect(events.find((event) => event.type === "closed")?.data).toMatchObject({ containmentStopped: true });
-    } finally { await restore(); }
-  }, 30_000);
-
-  windowsOnly("keeps a session's confirmed stop when its temp folder cannot be removed, naming the folder as a diagnostic (#111 C19)", async () => {
-    const { channel, events } = await setup();
-    expect((await channel.send("hello")).status).toBe("completed");
-    const restore = busySupervisorFolders();
-    try { await expect(channel.close()).resolves.toBeUndefined(); } finally { await restore(); }
-    expect(events.find((event) => event.type === "closed")?.data).toMatchObject({ containmentStopped: true });
-    const errors = events.filter((event) => event.type === "error").map((event) => event.data as NativeError);
-    expect(errors).toEqual([expect.objectContaining({ kind: "other", message: expect.stringMatching(/temp folder could not be removed.*EBUSY/) })]);
-  }, 30_000);
-
   it("keeps containment unconfirmed when the probe's supervisor fails to start (#111 C12)", async () => {
     const spawn = vi.spyOn(managedProcesses, "spawnManagedProcess").mockRejectedValueOnce(Object.assign(new Error("Windows supervisor exited before launch"), { containmentFailed: true }));
     const events: ChannelEvent[] = [];
@@ -1297,5 +1261,64 @@ describe("native persistent Claude channel (synthetic protocol; no provider call
       channel.resume(); channel.pause(); // late calls on a closed channel change nothing
       expect(stdout.isPaused()).toBe(false);
     });
+  });
+});
+
+describe("the Claude channel's tree (PO-9, PO-11)", () => {
+  // The channel reads `claude --version` first (CH-2), which spawns once before the session does.
+  const version = () => {
+    const output = new PassThrough();
+    output.end("2.1.295 (Claude Code)" + String.fromCharCode(10));
+    return { pid: 2, stdin: new PassThrough(), stdout: output, stderr: new PassThrough(), exited: Promise.resolve({ code: 0, signal: null }), close: async () => {}, droppedPath: [] };
+  };
+  it("passes the driver's guardian identity and listing through", async () => {
+    const stdin = new PassThrough(), stdout = new PassThrough(), stderr = new PassThrough();
+    stdin.on("data", (chunk: Buffer) => {
+      for (const line of chunk.toString().split("\n").filter(Boolean)) {
+        const frame = JSON.parse(line);
+        if (frame.request?.subtype === "initialize") stdout.write(`${JSON.stringify({ type: "control_response", response: { subtype: "success", request_id: frame.request_id, response: {} } })}\n`);
+      }
+    });
+    const tree = [{ pid: 41, startTime: 1_795_000_000_001 }, { pid: 42, startTime: 1_795_000_000_002 }];
+    const guardian = { pid: 40, startTime: 1_795_000_000_000 };
+    const incomplete = { status: "incomplete" as const, reason: "the query failed", lastVerified: tree };
+    let reply: typeof tree | typeof incomplete = tree; // The Linux driver's plain array, then Windows' typed listing.
+    const injected = vi.spyOn(managedProcesses, "spawnManagedProcess").mockResolvedValueOnce(version()).mockResolvedValueOnce({
+      droppedPath: [], pid: 41, stdin, stdout, stderr, exited: new Promise(() => {}), close: async () => {}, guardian, list: async () => reply,
+    });
+    const channel = new ClaudeChannel({ cwd: tmpdir(), model: "synthetic", instructions: "", onEvent: () => {}, command: { file: process.execPath } });
+    channels.push(channel);
+    await until(() => channel.guardian !== undefined);
+    injected.mockRestore();
+    expect(await channel.list()).toEqual({ status: "listed", processes: tree });
+    reply = incomplete;
+    expect(await channel.list()).toEqual(incomplete);
+    await until(() => channel.guardian !== undefined);
+    expect(channel.guardian).toEqual(guardian);
+  });
+
+  it("reports an incomplete listing, never an empty one, where the driver can't list", async () => {
+    const stdin = new PassThrough(), stdout = new PassThrough(), stderr = new PassThrough();
+    const injected = vi.spyOn(managedProcesses, "spawnManagedProcess").mockResolvedValueOnce(version()).mockResolvedValueOnce({
+      pid: 1, stdin, stdout, stderr, exited: new Promise(() => {}), close: async () => {}, droppedPath: [],
+    });
+    const channel = new ClaudeChannel({ cwd: tmpdir(), model: "synthetic", instructions: "", onEvent: () => {}, command: { file: process.execPath } });
+    channels.push(channel);
+    expect(await channel.list()).toEqual({ status: "incomplete", reason: expect.stringContaining("cannot list"), lastVerified: [] });
+    injected.mockRestore(); // After list(): the version probe and the session spawn have both used their mocks.
+    expect(channel.guardian).toBeUndefined();
+  });
+
+  // A guardian is Windows' alone; Linux's containment has none, so `windowsOnly` (any containment) is too wide here.
+  it.runIf(process.platform === "win32")("lists the real fake CLI under a live guardian on Windows", async () => {
+    const { channel } = await setup();
+    const { pid } = JSON.parse((await channel.send("inspect")).text) as { pid: number };
+    const listing = await channel.list();
+    expect(listing.status).toBe("listed");
+    const listed = listing.status === "listed" ? listing.processes : [];
+    expect(listed.find((entry) => entry.pid === pid)?.startTime).toBeGreaterThan(0);
+    expect(channel.guardian?.pid).toBeGreaterThan(0);
+    expect(() => process.kill(channel.guardian!.pid, 0)).not.toThrow();
+    expect(listed.some((entry) => entry.pid === channel.guardian!.pid)).toBe(false);
   });
 });

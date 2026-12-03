@@ -74,6 +74,35 @@ describe("the sweep (PO-16, M1-AC16)", () => {
     expect(calls).toEqual(["tree 8"]);
   });
 
+  // FILETIME 116444736000800000 is Unix ms 80: the exact record differs from it only below the millisecond.
+  const windowsFake = (alive: Record<number, string>, result: "ended" | "incomplete" = "ended") => {
+    const { ops, calls } = fakeOps({}, "win32");
+    ops.probe = async (pid) => alive[pid] ?? "absent";
+    ops.endIdentity = async (target, tree) => {
+      calls.push(`${tree ? "tree" : "end"} ${target.pid}`);
+      if (result === "ended" && alive[target.pid] === target.creationTime) delete alive[target.pid];
+      return result;
+    };
+    return { ops, calls };
+  };
+  it("on Windows ends a git entry only by its exact creation time, never an old millisecond record (PO-16)", async () => {
+    const record = await TreeRecord.create(root, "w", { pid: 3, startTime: 30 });
+    await record.add({ kind: "git", pid: 8, startTime: 80, creationTime: "116444736000800001" });
+    await record.add({ kind: "git", pid: 9, startTime: 80 }); // The old format, its millisecond agreeing: unsure.
+    const { ops, calls } = windowsFake({ 8: "116444736000800001", 9: "116444736000800000" });
+    const report = await sweepTrees(root, ops);
+    expect(calls).toEqual(["tree 8"]);
+    expect(report).toMatchObject({ swept: 0, ended: [{ pid: 8 }], left: [{ pid: 9 }] });
+    expect(report.kept[0]!.reason).toMatch(/couldn't be told/);
+  });
+  it("on Windows keeps an entry whose git tree wasn't confirmed ended", async () => {
+    await (await TreeRecord.create(root, "w", { pid: 3, startTime: 30 })).add({ kind: "git", pid: 8, startTime: 80, creationTime: "116444736000800001" });
+    const { ops } = windowsFake({ 8: "116444736000800001" }, "incomplete");
+    const report = await sweepTrees(root, ops);
+    expect(report).toMatchObject({ swept: 0, ended: [], left: [{ pid: 8 }] });
+    expect(report.kept[0]!.reason).toMatch(/didn't finish/);
+  });
+
   it("on macOS removes the job and ends the coalition, and keeps an entry this machine can't handle", async () => {
     const record = await TreeRecord.create(root, "m", { pid: 3, startTime: 30 }, { pid: 4, startTime: 40 });
     await record.add({ kind: "job", label: "sa.job.1", coalition: "77" });
@@ -344,10 +373,13 @@ describe("the sweep (PO-16, M1-AC16)", () => {
     const exited = new Promise((done) => child.once("exit", done));
     try {
       const start = await ops.probe(child.pid!);
-      expect(typeof start).toBe("number");
-      expect(await ops.endIdentity({ pid: child.pid!, startTime: (start as number) + 1 }, false)).toBe("ended"); // Not the same process.
+      expect(start).toMatch(/^[1-9]\d{17}$/); // The exact FILETIME (PO-16).
+      const exact = start as string;
+      expect(await ops.endIdentity({ pid: child.pid!, startTime: 0, creationTime: (BigInt(exact) + 1n).toString() }, false)).toBe("ended"); // Not the same process.
       expect(await ops.probe(child.pid!)).toBe(start);
-      expect(await ops.endIdentity({ pid: child.pid!, startTime: start as number }, false)).toBe("ended");
+      await expect(ops.endIdentity({ pid: child.pid!, startTime: 0 }, false)).rejects.toThrow(); // An old millisecond record: never ended.
+      expect(await ops.probe(child.pid!)).toBe(start);
+      expect(await ops.endIdentity({ pid: child.pid!, startTime: 0, creationTime: exact }, false)).toBe("ended");
       await exited;
       expect(await ops.probe(child.pid!)).toBe("absent");
     } finally { child.kill(); }

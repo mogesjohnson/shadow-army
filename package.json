@@ -19,7 +19,7 @@
     "plugins/typescript7-lsp/README.md"
   ],
   "scripts": {
-    "build": "node scripts/build-native.mjs && tsc",
+    "build": "node scripts/build-native.mjs && tsc && node scripts/build-windows-launcher.mjs",
     "build:ts": "tsc",
     "dev": "tsx src/cli.ts",
     "test": "vitest run",
@@ -39,7 +39,7 @@
     "picomatch": "^4.0.7",
     "react": "^19.3.0",
     "yaml": "^2.9.1",
-    "zod": "^4.6.5"
+    "zod": "^4.6.7"
   },
   "devDependencies": {
     "@types/node": "^26.6.3",
