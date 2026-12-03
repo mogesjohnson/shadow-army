@@ -9,6 +9,12 @@
   },
   "files": [
     "dist",
+    "plugin",
+    ".claude-plugin/marketplace.json",
+    "native/linux-x64/sa-contain",
+    "native/linux-arm64/sa-contain",
+    "native/windows/sa-contain.ps1",
+    "native/windows/SaContain.dll",
     "shadow.config.json",
     "orchestratorDelegate.md",
     "rules.md",
@@ -25,29 +31,28 @@
     "test": "vitest run",
     "test:coverage": "vitest run --coverage",
     "test:lsp": "node scripts/check-typescript7-lsp.mjs",
-    "prepare": "node scripts/setup-hooks.mjs"
+    "prepare": "node scripts/setup-hooks.mjs",
+    "bundle": "node scripts/bundle.mjs"
   },
   "license": "MIT",
   "private": true,
   "engines": {
     "node": ">=20"
   },
-  "dependencies": {
-    "commander": "^15.0.0",
-    "execa": "^10.0.1",
-    "ink": "^7.1.1",
-    "picomatch": "^4.0.7",
-    "react": "^19.3.0",
-    "yaml": "^2.9.1",
-    "zod": "^4.6.7"
-  },
   "devDependencies": {
     "@types/node": "^26.6.3",
     "@types/picomatch": "^4.0.3",
     "@types/react": "^19.3.0",
     "@vitest/coverage-v8": "^5.0.3",
+    "commander": "^15.0.0",
+    "execa": "^10.0.1",
+    "ink": "^7.1.1",
+    "picomatch": "^4.0.7",
+    "react": "^19.3.0",
     "tsx": "^4.23.15",
     "typescript": "^7.0.2",
-    "vitest": "^5.0.3"
+    "vitest": "^5.0.3",
+    "yaml": "^2.9.1",
+    "zod": "^4.6.7"
   }
 }
