@@ -18,7 +18,7 @@ Merged by orch-87: #175 (`98f7881`, Ink T5, review 207), #177 (`533da03`, Ink T6
 ## Running (at 14:25Z the owner gave 20 minutes; both told to finish within 15)
 
 - `r374-review180`, Opus medium: Claude review 212 of #180 (build notes 208-210, head `ce18e41`, +129 -25, 7 files, V6 override in body). On "no P0/P1 (merge)": merge #180, then launch T1.
-- `w375-live-trust` (`c3752d20`), Sonnet high: re-plan T4, `sa live` trust question in `src/v2/cli.ts` (replaces #140, fixes review 15 C8). Brief `w375-live-trust.md`. May push partial work with `## Left` in its brief. On report: review 213.
+- `w375-live-trust` finished part 1 of T4: draft **#181** (`28a4dc2`, +328 -4, `src/v2/cli.ts` + `cli.trust.test.ts`, 21 tests, C8 test fails on #140's code). Its tab may still be open (close it). Next: review 213 of #181. Part 2 (requestWithTrust tests, end-to-end through `sa live`, stdin-closed and Ctrl+C step simulations, spec-reviewer self-review) is under `## Left` in `.shadow/v2-tools/tasks/w375-live-trust.md`: brief a new worker for it, stacked on #181.
 
 ## Queue (plan: `.shadow/v2-tools/tasks/w371-replan-report.md`)
 
