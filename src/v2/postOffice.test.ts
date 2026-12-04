@@ -1370,6 +1370,14 @@ describe("M1b-26 PO-1 recovery of earlier offices' trees, turns and snapshots (f
     expect([existsSync(left.gitDir), existsSync(left.record)]).toEqual([false, false]);
   }, 60_000);
 
+  it("removes a snapshot killed after `worktree add` but before its git folder was recorded, entry included (review 198 C1)", async () => {
+    const repo = makeRepo(); repos.push(repo);
+    const left = await leftSnapshot(repo, "s-unrecorded");
+    await writeFile(left.record, JSON.stringify({ path: left.path, root: snapshots }));
+    await start(repo.dir, fakeOps(new Map()));
+    expect([existsSync(left.path), existsSync(left.gitDir), existsSync(left.record)]).toEqual([false, false, false]);
+  }, 60_000);
+
   it("keeps a dead office's turn and snapshot while harness git is held, and recovers both once a hold check passes (WSP-10)", async () => {
     const repo = makeRepo(); repos.push(repo);
     // A hook added while the first office runs holds it, and an office that ended held stays held at the next start.

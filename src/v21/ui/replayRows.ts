@@ -10,7 +10,6 @@ export interface Replay { at: string; step: number; steps: number; from: string;
 
 const seg = (text: string, tone?: Tone, bold?: boolean): Seg => ({ text, tone, bold });
 const UNKNOWN = "— not in the records";
-/** The dash differs by profile (em dash, or `-` in ASCII), so the board is found by the words after it. */
 
 /** The records hold no context meter, window share or cost, so none is drawn, whatever the caller passes. */
 function recorded(view: ArmyView, scene: TableScene): [ArmyView, TableScene] {
@@ -25,6 +24,7 @@ function recorded(view: ArmyView, scene: TableScene): [ArmyView, TableScene] {
 /** The board shows the dash note on each card; the folded tree says `no record` instead, and the hint names what is on screen. */
 export function replayRows(view: ArmyView, scene: TableScene, replay: Replay, height: number): Row[] {
   const board = build(view, scene, replay, height, "a dash is something the records do not hold");
+  // The dash differs by profile (em dash, or `-` in ASCII), so the board is found by the words after it.
   const dashed = board.some((r) => r.some((g) => g.text.includes(UNKNOWN.slice(2))));
   return dashed ? board : build(view, scene, replay, height, "no record: the records do not hold it");
 }
