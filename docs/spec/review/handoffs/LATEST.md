@@ -36,6 +36,7 @@ Both report to orch-83: SendMessage each your name first.
 
 ## Queue after that
 
+0. **Ink live wiring (the owner, 2026-12-04: "yes queue the live wiring after 165 merges"):** once #165 merges, replace the v2.1 fixtures with live post-office data, one screen per worker, board and cards first (`src/v21/shadow.tsx` says "on fixtures... No post office"; `ui/model.ts` mirrors the post office shapes without importing them). Plan the split first; it runs beside item 1 (no shared files).
 1. Review 183 C1 (launcher checksum failure reaches the owner as itself, `windows.ts:315`, `postOffice.ts:362`) and review 184 C1 (`accept()` unregisters a tree removed outside `sa`): after #165's behaviors, one worker.
 2. Review 189 P2 notes for the PO-5 caller (C2, C3).
 3. M1b-20b Windows half (row 13), M1b-33b CI matrix without macOS (row 15), M1b-34b release (row 16).
