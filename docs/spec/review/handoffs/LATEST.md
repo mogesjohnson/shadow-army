@@ -15,9 +15,9 @@ This file is self-contained: do not read older handoffs.
 
 Merged by orch-87: #175 (`98f7881`, Ink T5, review 207), #177 (`533da03`, Ink T6 replay, review 209), #176 (`99686f7`, build notes, review 208), #178 (`a95b4e6`, review 189 C2-C3, review 210), #179 (`409cd27`, re-plan T2+T3, review 211). Ink live wiring is done.
 
-## Running (at 14:25Z the owner gave 20 minutes; both told to finish within 15)
+## Open work (nothing running at 15:00Z)
 
-- `r374-review180`, Opus medium: Claude review 212 of #180 (build notes 208-210, head `ce18e41`, +129 -25, 7 files, V6 override in body). On "no P0/P1 (merge)": merge #180, then launch T1.
+- **#180** (build notes 208-210, head `ce18e41`): Claude review 212 says no P0/P1 (merge), no findings, **but not merged**: the reviewer's only `src/v2/postOffice.test.ts` run ended 89/91 under load after 2090 s, with the two failing names cut off, and no CI ran on the branch. First job: run that file alone with nothing else running (`npx vitest run src/v2/postOffice.test.ts 2>&1 | grep -E "FAIL|✗|×|Tests"`), name the failures, and merge only if they are load timeouts that pass on rerun. Then launch T1.
 - `w375-live-trust` finished part 1 of T4: draft **#181** (`28a4dc2`, +328 -4, `src/v2/cli.ts` + `cli.trust.test.ts`, 21 tests, C8 test fails on #140's code). Its tab may still be open (close it). Next: review 213 of #181. Part 2 (requestWithTrust tests, end-to-end through `sa live`, stdin-closed and Ctrl+C step simulations, spec-reviewer self-review) is under `## Left` in `.shadow/v2-tools/tasks/w375-live-trust.md`: brief a new worker for it, stacked on #181.
 
 ## Queue (plan: `.shadow/v2-tools/tasks/w371-replan-report.md`)
