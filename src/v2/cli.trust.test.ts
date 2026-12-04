@@ -1,6 +1,7 @@
+import { once } from "node:events";
 import { PassThrough, Writable } from "node:stream";
 import { describe, expect, it, vi } from "vitest";
-import { askTrust, escaped, readTrustAnswer, renderTrustRows, type TrustAnswer } from "./cli.js";
+import { askTrust, escaped, readTrustAnswer, renderTrustRows, requestWithTrust, type TrustAnswer } from "./cli.js";
 
 // Limits of this file (V9): the question is driven with fake streams and a fake post-office client.
 // The post office answers no trust card on main yet (T5), and no test uses a real TTY or macOS.
@@ -169,5 +170,82 @@ describe("the trust question", () => {
     t.client.request.mockRejectedValue(new Error("the trust record can't be written: EACCES"));
     await expect(askTrust(card(), { ...t, onWait: (on) => waits.push(on) })).rejects.toThrow("EACCES");
     expect(waits).toEqual([true, false]);
+  });
+});
+
+describe("a command that gets the trust answer", () => {
+  it("asks, sends the trust request, and then repeats the command", async () => {
+    const t = terminal("Trust these files\n");
+    t.client.request.mockResolvedValueOnce(card()).mockResolvedValueOnce({}).mockResolvedValueOnce({ opened: true });
+    await expect(requestWithTrust({ action: "open", soldier: "scout" }, t)).resolves.toEqual({ done: true, result: { opened: true } });
+    expect(t.client.request.mock.calls.map(([command]) => command)).toEqual([
+      { action: "open", soldier: "scout" },
+      { action: "trust", hashes: [HASH_A, HASH_B] },
+      { action: "open", soldier: "scout" },
+    ]);
+  });
+
+  it("starts nothing when the answer is anything else", async () => {
+    const t = terminal("Not now\n");
+    t.client.request.mockResolvedValueOnce(card());
+    const outcome = await requestWithTrust({ action: "send", soldier: "scout", text: "go" }, t);
+    expect(outcome.done).toBe(false);
+    expect(t.client.request).toHaveBeenCalledTimes(1);
+  });
+
+  it("shows the card again with the new hash when a file changed after it was shown", async () => {
+    const t = terminal("Trust these files\nTrust these files\n");
+    const newer = "9".repeat(64);
+    t.client.request.mockResolvedValueOnce(card()).mockResolvedValueOnce({}).mockResolvedValueOnce(card(newer)).mockResolvedValueOnce({}).mockResolvedValueOnce({ ok: 1 });
+    await expect(requestWithTrust({ action: "open", soldier: "scout" }, t)).resolves.toEqual({ done: true, result: { ok: 1 } });
+    expect(t.printed()).toContain("999999999999");
+    expect(t.client.request).toHaveBeenCalledWith({ action: "trust", hashes: [newer, HASH_B] });
+  });
+
+  it("gives up after five cards that each go stale, but repeats the command after the fifth accepted card (C5)", async () => {
+    const t = terminal("Trust these files\n".repeat(6));
+    t.client.request.mockImplementation(async (command) => command.action === "trust" ? {} : card());
+    const outcome = await requestWithTrust({ action: "open", soldier: "scout" }, t);
+    expect(outcome.done).toBe(false);
+    expect(t.client.request.mock.calls.filter(([command]) => command.action === "trust")).toHaveLength(5);
+    expect(t.client.request.mock.calls.filter(([command]) => command.action === "open")).toHaveLength(6);
+    expect(t.client.request.mock.calls.at(-1)![0]).toEqual({ action: "open", soldier: "scout" });
+    expect(t.printed().split("Trust this folder's Shadow Army files?").length - 1).toBe(5);
+  });
+
+  it("completes the command when the repeat after the fifth accepted card is clean (C5)", async () => {
+    const t = terminal("Trust these files\n".repeat(5));
+    let opens = 0;
+    t.client.request.mockImplementation(async (command) => command.action === "trust" ? {} : ++opens <= 5 ? card() : { opened: true });
+    await expect(requestWithTrust({ action: "open", soldier: "scout" }, t)).resolves.toEqual({ done: true, result: { opened: true } });
+  });
+
+  it("does not repeat the command once interrupted after an accepted answer (C2)", async () => {
+    const t = terminal("Trust these files\n");
+    const abort = new AbortController();
+    t.client.request.mockImplementation(async (command) => { if (command.action === "trust") abort.abort(); return command.action === "trust" ? {} : card(); });
+    const outcome = await requestWithTrust({ action: "open", soldier: "scout" }, { ...t, signal: abort.signal });
+    expect(outcome.done).toBe(false);
+    expect(t.client.request.mock.calls.map(([command]) => command.action)).toEqual(["open", "trust"]);
+  });
+
+  it("accepts nothing, instead of waiting, when the input had already ended before the card (C2)", async () => {
+    const t = terminal();
+    t.input.end(); t.input.resume();
+    await once(t.input, "end");
+    await new Promise((resolve) => setImmediate(resolve));
+    t.client.request.mockResolvedValueOnce(card());
+    const outcome = await requestWithTrust({ action: "open", soldier: "scout" }, t);
+    expect(outcome.done).toBe(false);
+    expect(t.client.request).toHaveBeenCalledTimes(1);
+  });
+
+  it("accepts nothing on a second card when the input ended after the first answer (C2)", async () => {
+    const t = terminal("Trust these files\n");
+    t.input.end();
+    t.client.request.mockImplementation(async (command) => command.action === "trust" ? { } : card());
+    const outcome = await requestWithTrust({ action: "open", soldier: "scout" }, t);
+    expect(outcome.done).toBe(false);
+    expect(t.client.request.mock.calls.filter(([command]) => command.action === "trust")).toHaveLength(1);
   });
 });
