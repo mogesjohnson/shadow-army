@@ -23,6 +23,8 @@ export interface TableScene {
   /** What is travelling on a soldier's connector, in place of the line. */
   packets?: Record<string, Seg>;
   pinned?: PinnedCard;
+  /** The tree's note in place of every started soldier's gauge, when the measurement is not recorded. */
+  unknown?: string;
 }
 
 // The design's threshold: below it the board folds to a tree. The board also holds only two rows of three.
@@ -242,8 +244,13 @@ function tree(view: ArmyView, scene: TableScene): Row[] {
     return [
       seg(i === view.soldiers.length - 1 ? " └─ " : " ├─ ", "fa"), seg(safeText(s.tag), s.colour, true), seg(" "),
       seg(`${look.glyph} ${look.word.padEnd(15)}`, look.tone, look.bold), seg(" "),
-      seg("▓".repeat(filled), k >= 180 ? "dn" : k >= 100 ? "wn" : "ok"), seg("░".repeat(10 - filled), "fa"),
-      seg(k ? ` ${`${k}k`.padStart(4)}` : "", "dm"), seg(c?.short ? `  ${safeText(c.short)}` : "", "dm"),
+      ...(scene.unknown !== undefined
+        // A missing measurement is no gauge: a started soldier says so, an unstarted one says nothing.
+        ? [seg(s.state === "off" ? "" : scene.unknown, "dm")]
+        : [
+          seg("▓".repeat(filled), k >= 180 ? "dn" : k >= 100 ? "wn" : "ok"), seg("░".repeat(10 - filled), "fa"),
+          seg(k ? ` ${`${k}k`.padStart(4)}` : "", "dm"), seg(c?.short ? `  ${safeText(c.short)}` : "", "dm"),
+        ]),
     ];
   });
   // The panel is asked for under the box threshold, so a short wide screen gets the one line too.

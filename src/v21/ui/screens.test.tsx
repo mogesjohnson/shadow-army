@@ -192,7 +192,7 @@ it("replays no meter, window or cost, whatever the view and the scene carry", ()
   for (const [w, h] of [[110, 31], [80, 24]]) {
     const all = text(replayRows(finishedTable(w), priced, REPLAY, h)).join("\n");
     expect(all).not.toMatch(/\d+k\b|% window|\$\d|▓/);
-    expect(all).toContain("not in the records");
+    expect(all).toMatch(/not in the records|no record/);
   }
 });
 
@@ -203,12 +203,15 @@ it("keeps the selected record in the message drawer whatever room is left", () =
   }
 });
 
-it("reads a missing measurement in the folded tree as missing, with no gauge", () => {
-  const rows = text(replayRows(replayTable(44), REPLAY_SCENE, REPLAY, 24));
-  const tree = rows.filter((r) => /^ [├└]─ /.test(r));
+it.each([false, true])("reads a missing measurement in the folded tree as missing, with no gauge (ascii %s)", (ascii) => {
+  const rows = text(replayRows({ ...replayTable(44), ascii }, REPLAY_SCENE, REPLAY, 24));
+  const tree = rows.filter((r) => /^ [+├└]-? ?[─-]? /.test(r) || /^ [├└]─ /.test(r));
   expect(tree).toHaveLength(6);
-  expect(tree.join("|")).not.toMatch(/[░▓]/);
-  for (const r of tree.filter((r) => !r.includes("not started"))) expect(r).toContain("—");
+  expect(tree.join("|")).not.toMatch(/[░▓]|[#.]{4}/);
+  const started = tree.filter((r) => !r.includes("not started")), unstarted = tree.filter((r) => r.includes("not started"));
+  expect(unstarted.length).toBeGreaterThan(0);
+  for (const r of started) expect(r).toContain("no record");
+  for (const r of unstarted) expect(r).not.toMatch(/no record|—|\s-\s/);
 });
 
 it("keeps the way back to live on a narrow focus line", () => {

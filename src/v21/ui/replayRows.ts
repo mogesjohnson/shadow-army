@@ -44,7 +44,7 @@ export function replayRows(view: ArmyView, scene: TableScene, replay: Replay, he
     top: [title, focus],
     talk,
     meter: [seg("░".repeat(10), "fa"), seg(` ${UNKNOWN}`, "dm")],
-    unknown: `  ${UNKNOWN}`,
+    unknown: "no record",
     panel: (box, edged) => [
       edged(lr([seg("briefs", "dm"), seg(`  ${counts}`)], [seg(at, "dm")], w - 4)),
       edged(lr([seg("from the records", "dm")], [seg("history only", "dm")], w - 4)),
