@@ -164,6 +164,30 @@ describe("War Table screen", () => {
       expect(lines).toHaveLength(h);
     }
   });
+  it("keeps the question and every long numbered answer at 44x24 (C1)", () => {
+    const long = (n: string) => `${n} ${Array.from({ length: 30 }, (_, i) => `choice${i}`).join(" ")}`;
+    const scene = { ...NEEDS_SCENE, pinned: { ...NEEDS_SCENE.pinned!, options: [long("Allow"), long("Allow always"), long("Reject")] } };
+    for (const [w, h] of [[44, 24], [44, 20], [50, 24]]) {
+      const lines = screen(needs(w), scene, h);
+      const text = lines.join(" ").replace(/┃/g, " ").replace(/\s+/g, " ");
+      expect(text, `${w}x${h} question`).toContain("Run this command?");
+      ["1 Allow choice0", "2 Allow always choice0", "3 Reject choice0"].forEach((o) => expect(text, `${w}x${h} ${o}`).toContain(o));
+      expect(lines).toHaveLength(h);
+    }
+  });
+  it("converts the question to ASCII before fitting, so the border is not clipped (C2)", () => {
+    const question = `Deploy ${Array.from({ length: 12 }, () => "\u{1F468}‍\u{1F469}‍\u{1F467}").join(" ")} now?`;
+    const scene = { ...NEEDS_SCENE, pinned: { ...NEEDS_SCENE.pinned!, question } };
+    const rows = tableRows(needs(44, true), scene, 24);
+    expect(rows).toHaveLength(24);
+    for (const r of rows) {
+      expect(rowWidth(r)).toBe(44);
+      expect(plain(r)).toMatch(/^[\x20-\x7e]*$/);
+    }
+    const drawer = rows.map(plain).filter((l) => l.startsWith("|") || l.startsWith("+"));
+    expect(drawer.length).toBeGreaterThan(3);
+    expect(drawer.every((l) => /[|+]$/.test(l))).toBe(true);
+  });
   it("is exactly the asked size at every width and height, and pure ASCII on request", () => {
     const bad: string[] = [];
     for (let w = 44; w <= 160; w++) for (let h = 16; h <= 50; h++) for (const ascii of [false, true]) {

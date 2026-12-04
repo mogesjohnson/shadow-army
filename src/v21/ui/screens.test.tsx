@@ -135,6 +135,52 @@ describe("a narrow screen reflows instead of clipping", () => {
   });
 });
 
+describe("the review 61 fixes", () => {
+  const view = (w: number, ascii = false) => finishedTable(w, ascii);
+  it("renders a blank changes value as a dash instead of throwing", () => {
+    for (const changes of ["", "   "]) {
+      const rows = text(summaryRows(view(44), FINISHED_SCENE, { ...SUMMARY, changes }, 24));
+      expect(drawerText(from(rows, "╭─ ✓ summary"))).toContain("changes —");
+    }
+  });
+  it("wraps the same value alike in the ASCII and Unicode profiles at 44x24", () => {
+    const changes = "build​verification​test​result kept";
+    for (const ascii of [false, true]) {
+      const rows = summaryRows(view(44, ascii), FINISHED_SCENE, { ...SUMMARY, changes }, 24);
+      expect(rows.every((r) => rowWidth(r) === 44)).toBe(true);
+      const drawer = from(text(rows), ascii ? "+- v summary" : "╭─ ✓ summary").filter((r) => /^[│|]/.test(r));
+      expect(drawer.every((r) => /[│|]$/.test(r))).toBe(true);
+      expect(drawer.join(" ")).toContain("kept");
+    }
+  });
+  it("keeps the ledger reachable when 14 soldiers fold the tree, and keeps the switch hint", () => {
+    const base = view(44);
+    const many = { ...base, soldiers: Array.from({ length: 14 }, (_, i) => ({ ...base.soldiers[i % base.soldiers.length], id: `s${i}`, tag: `s${i}` })) };
+    const rows = text(ledgerRows(many, LEDGER_SCENE, LEDGER, 24));
+    expect(rows).toHaveLength(24);
+    expect(rows.join("\n")).toMatch(/\+\d+ more soldiers/);
+    const drawer = drawerText(from(rows, "╭─ ✓ war ledger"));
+    for (const l of LEDGER) expect(drawer).toContain(l.outcome.text);
+    expect(rows.find((r) => r.startsWith("╭─ ✓ war ledger"))).toContain("t summary");
+  });
+  it("counts the rows a short drawer cannot show", () => {
+    expect(text(ledgerRows(view(44), LEDGER_SCENE, LEDGER, 16)).join("\n")).toMatch(/… \d+ more rows/);
+  });
+  it("puts a long soldier name on its own line and keeps its time and cost", () => {
+    const base = view(44), name = "A".repeat(36);
+    const long = { ...base, soldiers: base.soldiers.map((s, i) => (i ? s : { ...s, name })) };
+    const first = { ...LEDGER[0], soldier: long.soldiers[0].id };
+    const drawer = drawerText(from(text(ledgerRows(long, LEDGER_SCENE, [first], 31)), "╭─ ✓ war ledger"));
+    expect(drawer).toContain(name);
+    expect(drawer).toContain(first.time);
+    expect(drawer).toContain(`$${first.costUsd!.toFixed(2)}`);
+  });
+  it("keeps 't ledger' behind a long report path", () => {
+    const rows = text(summaryRows(view(44), FINISHED_SCENE, { ...SUMMARY, report: "r".repeat(80) }, 24));
+    expect(rows.find((r) => r.startsWith("╭─ ✓ summary"))).toContain("t ledger");
+  });
+});
+
 it("shows a dash for a cost no CLI reported", () => {
   const unpriced = LEDGER.map(({ costUsd: _, ...line }) => line);
   const rows = text(ledgerRows(finishedTable(110), LEDGER_SCENE, unpriced, 31));
@@ -146,7 +192,7 @@ it("replays no meter, window or cost, whatever the view and the scene carry", ()
   for (const [w, h] of [[110, 31], [80, 24]]) {
     const all = text(replayRows(finishedTable(w), priced, REPLAY, h)).join("\n");
     expect(all).not.toMatch(/\d+k\b|% window|\$\d|▓/);
-    expect(all).toContain("not in the records");
+    expect(all).toMatch(/not in the records|no record/);
   }
 });
 
@@ -157,12 +203,15 @@ it("keeps the selected record in the message drawer whatever room is left", () =
   }
 });
 
-it("reads a missing measurement in the folded tree as missing, with no gauge", () => {
-  const rows = text(replayRows(replayTable(44), REPLAY_SCENE, REPLAY, 24));
-  const tree = rows.filter((r) => /^ [├└]─ /.test(r));
+it.each([false, true])("reads a missing measurement in the folded tree as missing, with no gauge (ascii %s)", (ascii) => {
+  const rows = text(replayRows({ ...replayTable(44), ascii }, REPLAY_SCENE, REPLAY, 24));
+  const tree = rows.filter((r) => /^ [+├└]-? ?[─-]? /.test(r) || /^ [├└]─ /.test(r));
   expect(tree).toHaveLength(6);
-  expect(tree.join("|")).not.toMatch(/[░▓]/);
-  for (const r of tree.filter((r) => !r.includes("not started"))) expect(r).toContain("—");
+  expect(tree.join("|")).not.toMatch(/[░▓]|[#.]{4}/);
+  const started = tree.filter((r) => !r.includes("not started")), unstarted = tree.filter((r) => r.includes("not started"));
+  expect(unstarted.length).toBeGreaterThan(0);
+  for (const r of started) expect(r).toContain("no record");
+  for (const r of unstarted) expect(r).not.toMatch(/no record|—|\s-\s/);
 });
 
 it("keeps the way back to live on a narrow focus line", () => {
