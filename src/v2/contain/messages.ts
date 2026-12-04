@@ -38,7 +38,15 @@ export interface Where {
 
 const sacOn = (failure: Failure): boolean => "smartAppControl" in failure && failure.smartAppControl === 1;
 
+/** Evaluation blocks nothing now, but can turn itself on later (PO-19); the owner is told, with the cause's own message first. */
+const sacEvaluating = (failure: Failure): boolean => "smartAppControl" in failure && failure.smartAppControl === 2;
+const EVALUATION = " Smart App Control is also in evaluation on this PC: it blocks nothing yet, but it can turn itself on later and then refuse soldiers, so turn it off in Windows Security too.";
+
 function body(failure: Failure, w: Where): string {
+  return sacEvaluating(failure) ? cause(failure, w) + EVALUATION : cause(failure, w);
+}
+
+function cause(failure: Failure, w: Where): string {
   if (sacOn(failure)) {
     const undone = w.smartAppControlCanBeUndone === false
       ? " On this Windows build, turning it off can't be undone without resetting Windows."
