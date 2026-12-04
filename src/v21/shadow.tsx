@@ -13,7 +13,7 @@ import { Replay } from "./ui/Replay.js";
 import { Summary } from "./ui/Summary.js";
 import type { Summary as SummaryData } from "./ui/summaryRows.js";
 import { WarTable } from "./ui/WarTable.js";
-import { replayProps } from "./live/replay.js";
+import { officeRoot, replayProps } from "./live/replay.js";
 import { liveSource } from "./live/source.js";
 import { openLive, useLive, type LiveModel } from "./live/useLive.js";
 
@@ -38,14 +38,14 @@ function Fixtures() {
 }
 
 /** The work, needs, summary and ledger screens from the office; replay reads the run's session logs on disk (T6). */
-export function Live({ model, size }: { model: LiveModel; size?: { columns: number; rows: number } }) {
+export function Live({ model, size, root }: { model: LiveModel; size?: { columns: number; rows: number }; /** The office's root, where it writes its logs; the folder `sa` started in when not given. */ root?: string }) {
   const window = useWindowSize();
   const { columns, rows } = size ?? window;
   const { exit } = useApp();
   const [state, setState] = useState(INITIAL);
   const { view, scene } = useLive(model, columns);
   // Read from disk once on entering the replay screen, not on every live tick.
-  const replayed = useMemo(() => (state.screen === "replay" ? replayProps(process.cwd(), view.soldiers, columns, view.ascii) : undefined), [state.screen, columns]); // eslint-disable-line
+  const replayed = useMemo(() => (state.screen === "replay" ? replayProps(root ?? process.cwd(), view.soldiers, columns, view.ascii) : undefined), [state.screen, columns]); // eslint-disable-line
   const fin = model.finish(), done = { ...view, decisions: [], handoffs: [] };
   useInput((input, key) => {
     model.dismiss(); // a notice lasts until the next key, then the key hint is back
@@ -79,7 +79,7 @@ export async function main(argv: string[], cwd: string): Promise<number> {
     console.error(error instanceof Error ? error.message : String(error));
     return 1;
   }
-  try { await render(<Live model={model} />, opts).waitUntilExit(); } finally { console.error("closing the post office…"); await model.close(); }
+  try { await render(<Live model={model} root={officeRoot(cwd)} />, opts).waitUntilExit(); } finally { console.error("closing the post office…"); await model.close(); }
   return 0;
 }
 

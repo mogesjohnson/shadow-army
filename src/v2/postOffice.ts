@@ -643,7 +643,9 @@ export class PostOffice {
           // leaves a registered worktree, so git removes it first (its entry with it); a folder git doesn't know is deleted (198 C1).
           if (lstatSync(snapshot.path, { throwIfNoEntry: false })?.isDirectory() && within(realish(root), realish(snapshot.path)) && realish(snapshot.path) !== realish(root)) {
             await this.unheld();
-            await this.officeGit.run(["worktree", "remove", "--force", "--force", snapshot.path], "snapshot");
+            const gone = await this.officeGit.run(["worktree", "remove", "--force", "--force", snapshot.path], "snapshot");
+            // The entry stays when git refuses; the record says so (208 C1).
+            if (gone.code !== 0) this.record({ type: "snapshot", data: { session: id, worktreeRemove: { code: gone.code, stderr: gone.stderr.trim().slice(0, 200) } } });
           }
           removeInside(root, snapshot.path);
           this.record({ type: "snapshot", data: { session: id, removed: true, made: false } });

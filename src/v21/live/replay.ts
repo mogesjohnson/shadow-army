@@ -3,10 +3,9 @@
 // A log may be cut off mid-line (the stream died), so a line that does not parse is skipped, and a cut last line is noted.
 // A turn counts once: an opening that a `turn_refused` row names never went in, a native retry is a note, a repeated line is one.
 // A cost the CLI reported is summed; an estimate (`costSource: native_cli_estimate`) is labeled "estimate" and never added to it.
-import { readdirSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { readdir, readFile } from "node:fs/promises";
-import { join } from "node:path";
-import { confirmedOpenings } from "../../v2/logs.js";
+import { dirname, join, resolve } from "node:path";
 import { safeText, type ArmyView, type Message, type Soldier, type SoldierState } from "../ui/model.js";
 import type { Replay } from "../ui/replayRows.js";
 import type { TableCard, TableScene } from "../ui/tableRows.js";
@@ -31,11 +30,13 @@ export interface ParsedLog { records: LogRecord[]; /** Lines that were not a JSO
 export function parseLog(_file: string, text: string): ParsedLog {
   const lines = text.split("\n");
   const last = lines.pop() ?? "";
-  const cut = last.trim().length > 0 && !last.endsWith("\n");
+  // A last line with no end that is still a whole row counts (as the log reader's recovery counts it); one that is not is a cut.
+  let cut = false;
+  if (last.trim()) { try { if (typeof obj(JSON.parse(last))?.type === "string") lines.push(last); else cut = true; } catch { cut = true; } }
   const records: LogRecord[] = [];
   let skipped = 0;
-  const confirmed = confirmedOpenings(text);
-  const refusedAfter = new Set<string>();
+  // Each line is parsed once. A send is confirmed by a later `turn_confirmed` row naming its opening, unless a `turn_refused` row names it after (src/v2/logs.ts, C25).
+  const sent = new Set<string>(), confirmed = new Set<string>(), refusedAfter = new Set<string>();
   for (const line of lines) {
     if (!line.trim()) continue;
     let v: unknown;
@@ -43,7 +44,10 @@ export function parseLog(_file: string, text: string): ParsedLog {
     const o = obj(v);
     if (!o || typeof o.type !== "string") { skipped++; continue; }
     const openings = Array.isArray(o.openings) ? o.openings.filter((x): x is string => typeof x === "string") : undefined;
-    for (const id of openings ?? []) refusedAfter.add(id);
+    if (o.type === "turn_refused") for (const id of openings ?? []) refusedAfter.add(id);
+    if (typeof o.opening === "string" && o.type === "turn_started") sent.add(o.opening);
+    if (typeof o.opening === "string" && o.type === "turn_confirmed" && sent.has(o.opening)) confirmed.add(o.opening);
+    if (o.type === "turn_refused" && Array.isArray(o.openings)) for (const id of o.openings) confirmed.delete(id);
     records.push({
       ...(str(o.soldier) ? { soldier: str(o.soldier) } : {}), type: o.type, data: o.data, time: str(o.time) ?? "",
       ...(str(o.opening) ? { opening: str(o.opening) } : {}), ...(openings ? { openings } : {}), raw: line,
@@ -60,10 +64,13 @@ export interface ReplayModel { records: LogRecord[]; steps: Step[]; army: Soldie
 
 const GLYPH: Record<StepKind, string> = { sent: "■", answered: "◆", interrupted: "□", failed: "!", down: "!" };
 
+/** The time of the latest `started` row: the run is what the post office wrote since. */
+const latestStart = (all: LogRecord[]) => all.filter((r) => r.type === "started" && r.time).map((r) => r.time).sort().at(-1);
+
 /** The steps of a run: each send, each delivery and each soldier going down, in time order, a repeated line only once. */
 export function replayModel(all: LogRecord[], army: Soldier[]): ReplayModel {
   // Logs are appended across runs: the run is what the post office wrote since its latest `started` row.
-  const began = all.filter((r) => r.type === "started" && r.time).map((r) => r.time).sort().at(-1);
+  const began = latestStart(all);
   const records = began ? all.filter((r) => r.time >= began) : all;
   const seen = new Set<string>();
   const ordered = records
@@ -166,13 +173,39 @@ export async function loadReplay(dir: string, army: Soldier[]): Promise<ReplayMo
   return modelOf(files, army);
 }
 
-/** What the replay screen takes for the run under `root`, at its last step: the one line the app calls. */
-export function replayProps(root: string, army: Soldier[], width = 80, ascii = false): Pick<Moment, "view" | "scene" | "replay"> {
-  const dir = LOGS(root);
+/** The office's root: the folder holding `.git`, found from where `sa` started, as the office finds it (its logs sit under it). */
+export function officeRoot(cwd: string): string {
+  for (let dir = resolve(cwd), past = ""; dir !== past; past = dir, dir = dirname(dir)) if (existsSync(join(dir, ".git"))) return dir;
+  return resolve(cwd);
+}
+
+const OFFICE_LOG = "post-office.jsonl";
+const SLACK_MS = 2000;
+
+/** Every log of the latest run, each read and parsed once. A file last written before the run's `started` row has nothing of it, so it is not read; one written at that very time is kept. */
+function readRun(dir: string): ParsedLog[] & { unread: number } {
   let names: string[] = [];
-  try { names = (readdirSync(dir)).filter((n) => n.endsWith(".jsonl")).sort(); } catch { /* no logs yet */ }
-  const files = names.map((name) => { try { return { name, text: readFileSync(join(dir, name), "utf8") }; } catch { return { name, text: "" }; } });
-  const m = modelOf(files, army);
+  let unread = 0;
+  try { names = readdirSync(dir).filter((n) => n.endsWith(".jsonl")).sort(); } catch { /* no logs yet */ }
+  const read = (name: string) => { try { return readFileSync(join(dir, name), "utf8"); } catch { unread++; return ""; } };
+  const office = names.includes(OFFICE_LOG) ? parseLog(OFFICE_LOG, read(OFFICE_LOG)) : undefined;
+  const began = Date.parse(latestStart(office?.records ?? []) ?? "");
+  const written = (name: string) => { try { return statSync(join(dir, name)).mtimeMs; } catch { return Infinity; } };
+  const out: ParsedLog[] = [];
+  for (const name of names) {
+    if (name === OFFICE_LOG) { if (office) out.push(office); continue; }
+    if (Number.isFinite(began) && written(name) + SLACK_MS < began) continue; // mtime is only a pre-filter: coarse or skewed clocks keep the file
+    out.push(parseLog(name, read(name)));
+  }
+  return Object.assign(out, { unread });
+}
+
+/** What the replay screen takes for the run under `root`, at its last step: the one line the app calls. A cut log or skipped lines are said on the screen. */
+export function replayProps(root: string, army: Soldier[], width = 80, ascii = false): Pick<Moment, "view" | "scene" | "replay"> {
+  const logs = readRun(LOGS(root));
+  const m = replayModel(logs.flatMap((l) => l.records), army);
   const { view, scene, replay } = replayAt(m, m.steps.length, width, ascii);
-  return { view, scene, replay };
+  const skipped = logs.reduce((n, l) => n + l.skipped, 0);
+  const notes = [logs.some((l) => l.cut) ? "log cut off" : "", skipped ? `${skipped} bad line${skipped === 1 ? "" : "s"} skipped` : "", logs.unread ? `${logs.unread} log${logs.unread === 1 ? "" : "s"} unread` : ""].filter(Boolean);
+  return { view, scene: notes.length ? { ...scene, hint: `${scene.hint} · ${notes.join(" · ")}` } : scene, replay };
 }
