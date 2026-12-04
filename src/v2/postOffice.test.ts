@@ -1378,6 +1378,20 @@ describe("M1b-26 PO-1 recovery of earlier offices' trees, turns and snapshots (f
     expect([existsSync(left.path), existsSync(left.gitDir), existsSync(left.record)]).toEqual([false, false, false]);
   }, 60_000);
 
+  it("records git's refusal to remove an unrecorded snapshot's worktree entry (build note 208 C1)", async () => {
+    const repo = makeRepo(); repos.push(repo);
+    const left = await leftSnapshot(repo, "s-refused");
+    await writeFile(left.record, JSON.stringify({ path: left.path, root: snapshots }));
+    const events: OfficeEvent[] = [];
+    const gitFactory: GitFactory = (found) => {
+      const harness = new HarnessGit({ repo: found, hooksDir: join(repo.dir, ".shadow", "v2", "hooks") });
+      return { run: async (args, kind, cwd) => (args[0] === "worktree" && args[1] === "remove" ? { code: 128, stdout: "", stderr: "fatal: cannot remove: locked" } : harness.run(args, kind, cwd)) };
+    };
+    const made = await PostOffice.create({ cwd: repo.dir, credential, roster, processOps: fakeOps(new Map()), gitFactory, onEvent: (event) => events.push(event), channelFactory: idle }); offices.push(made);
+    expect(events.find((event) => event.type === "snapshot" && (event.data as { worktreeRemove?: unknown }).worktreeRemove)?.data).toMatchObject({ session: "s-refused", worktreeRemove: { code: 128, stderr: expect.stringMatching(/locked/) } });
+    expect(existsSync(left.record)).toBe(false); // the record is cleared as before; the entry stays
+  }, 60_000);
+
   it("keeps a dead office's turn and snapshot while harness git is held, and recovers both once a hold check passes (WSP-10)", async () => {
     const repo = makeRepo(); repos.push(repo);
     // A hook added while the first office runs holds it, and an office that ended held stays held at the next start.
