@@ -70,6 +70,45 @@ describe("T3 source over an office", () => {
     await sent;
   });
 
+  it("review: a second send during a streaming turn is refused before any event can note it", async () => {
+    let wire!: Wire;
+    const source = createSource((w) => { wire = w; return { request: (c) => (c.action === "army" ? Promise.resolve(armyWith("idle") as never) : new Promise<never>(() => {})), close: async () => {} }; });
+    sources.push(source);
+    await source.start();
+    void source.send("iron", "first");
+    wire.event({ soldier: "iron", type: "text", data: "a" });
+    await expect(source.send("iron", "second")).rejects.toThrow(/waiting/);
+    wire.event({ soldier: "iron", type: "text", data: "b" });
+    expect(source.state().sent).toBe(1);
+  });
+
+  it("review: a question asked after army() was sent survives its slower answer", async () => {
+    let answer!: (v: unknown) => void;
+    let calls = 0;
+    let wire!: Wire;
+    const source = createSource((w) => {
+      wire = w;
+      return { request: (c) => (c.action !== "army" ? Promise.resolve({} as never) : ++calls === 1 ? Promise.resolve(armyWith("working") as never) : new Promise<never>((done) => { answer = done as (v: unknown) => void; })), close: async () => {} };
+    });
+    sources.push(source);
+    await source.start();
+    wire.event(opened("iron"));
+    wire.event(approval("iron", "r2"));
+    answer(armyWith("idle"));
+    await tick(10);
+    expect(source.state().decisions.map((d) => d.requestId)).toEqual(["r2"]);
+  });
+
+  it("review: never allows an unknown request; a request claude cancelled leaves the screen", async () => {
+    const m = memory(() => armyWith("working"), (c) => (c.action === "approval" ? "Claude approval request is no longer open" : undefined));
+    await m.source.start();
+    await expect(m.source.answer("iron", "nope", 1)).rejects.toThrow(/no open request/);
+    expect(m.calls.some((c) => c.action === "approval")).toBe(false);
+    m.wire().event(approval("iron", "r3"));
+    await expect(m.source.answer("iron", "r3", 1)).rejects.toThrow(/no longer open/);
+    expect(m.source.state().decisions).toHaveLength(0);
+  });
+
   it("ignores events and exits after close, and close ends the office once", async () => {
     const m = memory();
     await m.source.start();

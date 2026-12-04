@@ -62,6 +62,11 @@ export function createSource(connect: (wire: Wire) => Office, options: SourceOpt
   const requests = new Map<string, unknown>();
   /** Soldiers whose send the office has not yet shown it accepted, with the brief to note once it has. */
   const pending = new Map<string, string>();
+  /** Soldiers with a send whose reply has not come: a second send is refused here, so a refused one never reaches noteSend. */
+  const inflight = new Set<string>();
+  /** Folded events so far; each open question remembers the count it arrived at, so a slower army() answer keeps it. */
+  let seq = 0;
+  const askedAt = new Map<string, number>();
   let state = emptyFold();
   let office: Office | undefined;
   let closed = false;
@@ -71,7 +76,10 @@ export function createSource(connect: (wire: Wire) => Office, options: SourceOpt
   let again = false;
   let closing: Promise<void> | undefined;
 
-  const flush = () => { timer = undefined; if (!closed) for (const l of listeners) l(state); };
+  const flush = () => {
+    timer = undefined;
+    if (!closed) for (const l of listeners) { try { l(state); } catch { /* one listener's failure never stops the others */ } }
+  };
   const redraw = () => { if (!closed && !timer) timer = setTimeout(flush, redrawMs); };
   const accept = (soldier: string) => {
     const brief = pending.get(soldier);
@@ -84,9 +92,16 @@ export function createSource(connect: (wire: Wire) => Office, options: SourceOpt
     refreshing = (async () => {
       do {
         again = false;
+        const asked = seq;
         const army = await office!.request({ action: "army" }).catch(() => undefined);
         if (closed || ended || army === undefined) return;
-        state = withArmy(state, army); redraw();
+        // A question that arrived after army() was asked is newer than its answer: keep it while its soldier is up.
+        const fresh = state.decisions.filter((d) => (askedAt.get(d.requestId) ?? 0) > asked);
+        state = withArmy(state, army);
+        const up = new Set(state.soldiers.filter((x) => x.life === "work" || x.life === "idle").map((x) => x.id));
+        const kept = fresh.filter((d) => up.has(d.soldier) && !state.decisions.some((o) => o.requestId === d.requestId));
+        if (kept.length) state = { ...state, decisions: [...state.decisions, ...kept] };
+        redraw();
       } while (again);
     })().finally(() => { refreshing = undefined; });
     return refreshing;
@@ -95,14 +110,16 @@ export function createSource(connect: (wire: Wire) => Office, options: SourceOpt
     event(e) {
       if (closed || ended) return;
       if (e.soldier && !REFRESH.has(e.type)) accept(e.soldier);
-      if (e.type === "approval") { const d = obj(e.data); if (typeof d?.request_id === "string") requests.set(d.request_id, d.request); }
+      seq++;
+      if (e.type === "approval") { const d = obj(e.data); if (typeof d?.request_id === "string") { requests.set(d.request_id, d.request); askedAt.set(d.request_id, seq); } }
       state = fold(state, e, now());
+      for (const id of requests.keys()) if (!state.decisions.some((d) => d.requestId === id)) { requests.delete(id); askedAt.delete(id); }
       redraw();
       if (REFRESH.has(e.type)) void refresh();
     },
     exit(line) {
       if (closed || ended) return;
-      ended = true; pending.clear(); requests.clear();
+      ended = true; pending.clear(); requests.clear(); askedAt.clear();
       state = { ...state, decisions: [], handoffs: [], soldiers: state.soldiers.map((x) => ({ ...x, life: "down" as const, reason: line })) };
       if (timer) clearTimeout(timer);
       flush();
@@ -112,11 +129,11 @@ export function createSource(connect: (wire: Wire) => Office, options: SourceOpt
     if (closed || ended || !office) throw new Error("the post office is closed");
     return office;
   };
-  const onSigint = () => { void source.close().finally(() => (options.exit ?? process.exit)(130)); };
+  const onSigint = () => { void source.close().catch(() => {}).finally(() => (options.exit ?? process.exit)(130)); };
 
   const source: Source = {
     async start() {
-      if (office) throw new Error("the source has already started");
+      if (office || closed) throw new Error("the source has already started");
       office = connect(wire);
       if (options.sigint) process.once("SIGINT", onSigint);
       try {
@@ -132,15 +149,24 @@ export function createSource(connect: (wire: Wire) => Office, options: SourceOpt
     subscribe(listener) { listeners.add(listener); return () => { listeners.delete(listener); }; },
     async send(soldier, text) {
       const o = live();
-      if (pending.has(soldier)) throw new Error(`${soldier} already has a send waiting`);
-      pending.set(soldier, text);
+      if (inflight.has(soldier)) throw new Error(`${soldier} already has a send waiting`);
+      inflight.add(soldier); pending.set(soldier, text);
       try {
         // An accepted send shows itself by its turn's first event (wire.event); a refusal rejects before any.
         return await o.request({ action: "send", soldier, text });
-      } finally { pending.delete(soldier); }
+      } finally { pending.delete(soldier); inflight.delete(soldier); }
     },
     async answer(soldier, requestId, n) {
-      await live().request({ action: "approval", soldier, requestId, response: nativeAnswer(requests.get(requestId), n) });
+      const request = requests.get(requestId);
+      // Never allow with an input the card did not show.
+      if (request === undefined && n !== 3) throw new Error(`no open request ${requestId}`);
+      try {
+        await live().request({ action: "approval", soldier, requestId, response: nativeAnswer(request, n) });
+      } catch (error) {
+        // Claude cancelled it on its side (control_cancel_request emits no event): the card goes.
+        if (/no longer open/.test(String(error)) && !closed && !ended) { state = dropDecision(state, soldier, requestId); redraw(); }
+        throw error;
+      }
       requests.delete(requestId);
       if (!closed && !ended) { state = dropDecision(state, soldier, requestId); redraw(); }
     },
@@ -171,7 +197,7 @@ export function liveSource(cwd: string, options: SourceOptions & { command?: { f
 /** The fixture source: `army` answers the given army, the events replay once at start, and commands change nothing. */
 export function fixtureSource(army: unknown, events: OfficeEvent[], options: SourceOptions = {}): Source {
   return createSource((wire) => {
-    setTimeout(() => events.forEach((e) => wire.event(e)), 0);
-    return { request: async (c) => (c.action === "army" ? army : { ok: true }) as never, close: async () => {} };
+    const replay = setTimeout(() => events.forEach((e) => wire.event(e)), 0);
+    return { request: async (c) => (c.action === "army" ? army : { ok: true }) as never, close: async () => { clearTimeout(replay); } };
   }, options);
 }
