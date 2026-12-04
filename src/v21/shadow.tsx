@@ -11,9 +11,12 @@ import { INITIAL, press } from "./ui/keys.js";
 import { Ledger } from "./ui/Ledger.js";
 import { Replay } from "./ui/Replay.js";
 import { Summary } from "./ui/Summary.js";
+import type { Summary as SummaryData } from "./ui/summaryRows.js";
 import { WarTable } from "./ui/WarTable.js";
 import { liveSource } from "./live/source.js";
 import { openLive, useLive, type LiveModel } from "./live/useLive.js";
+
+const NONE: SummaryData = { from: "-", report: "no usage reported", answered: "no answer has come back yet", changes: "none", tests: "not reported", applied: "nothing to apply", worktrees: [] };
 
 function Fixtures() {
   const { columns, rows } = useWindowSize();
@@ -33,25 +36,30 @@ function Fixtures() {
   }
 }
 
-/** The work and needs screens from the office; summary, ledger and replay stay on fixtures until their own tasks (T5, T6). */
+/** The work, needs, summary and ledger screens from the office; replay stays on fixtures until its own task (T6). */
 export function Live({ model, size }: { model: LiveModel; size?: { columns: number; rows: number } }) {
   const window = useWindowSize();
   const { columns, rows } = size ?? window;
   const { exit } = useApp();
   const [state, setState] = useState(INITIAL);
   const { view, scene } = useLive(model, columns);
+  const fin = model.finish(), done = { ...view, decisions: [], handoffs: [] };
   useInput((input, key) => {
+    model.dismiss(); // a notice lasts until the next key, then the key hint is back
     // Only where the pinned card is drawn: the fixture screens never answer or stop the real office.
     const live = (state.screen === "work" || state.screen === "needs") && state.focus === "pane" && !state.prefix && !key.ctrl;
     if (live && (input === "1" || input === "2" || input === "3")) { void model.answer(Number(input) as 1 | 2 | 3); return; }
     if (live && input === "s") { void model.stop(); return; }
+    // The finished screens are reached from the work screen by t, and esc leaves them (the fixture flow reached them by answering).
+    if (state.focus === "pane" && !state.prefix && !key.ctrl && input === "t" && state.screen === "work") { setState({ ...state, screen: "summary" }); return; }
+    if (key.escape && state.screen === "summary") { setState({ ...state, screen: "work" }); return; }
     const next = press(state, input, { ctrl: key.ctrl, escape: key.escape, tab: key.tab });
     if (next.quit) exit();
     else setState(next);
   });
   switch (state.screen) {
-    case "summary": return <Summary view={finishedTable(columns)} scene={FINISHED_SCENE} summary={SUMMARY} height={rows} />;
-    case "ledger": return <Ledger view={finishedTable(columns)} scene={LEDGER_SCENE} ledger={LEDGER} height={rows} />;
+    case "summary": return <Summary view={done} scene={{ ...scene, pinned: undefined, hint: "t shows the ledger" }} summary={fin.summary ?? NONE} height={rows} />;
+    case "ledger": return <Ledger view={done} scene={{ ...scene, pinned: undefined, hint: "the ledger counts briefs, answers, peak context, time and cost per soldier" }} ledger={fin.ledger} height={rows} />;
     case "replay": return <Replay view={replayTable(columns)} scene={REPLAY_SCENE} replay={REPLAY} height={rows} />;
     default: return <WarTable view={view} scene={scene} height={rows} />;
   }
