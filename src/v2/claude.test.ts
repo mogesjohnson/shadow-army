@@ -246,6 +246,17 @@ describe("native persistent Claude channel (synthetic protocol; no provider call
     expect(usage?.costUsd).toBeUndefined();
   });
 
+  it("passes the vendor's contextWindow from modelUsage on the turn usage event (review 203 C1)", async () => {
+    const { channel, events, emit, send } = await s6Protocol();
+    const sent = await send("window");
+    emit({ type: "assistant", parent_tool_use_id: null, message: { id: "w1", model: "synthetic-s6", usage: { input_tokens: 700000, output_tokens: 5 } } });
+    emit({ type: "result", subtype: "success", user_message_uuid: sent.id, result: "ok", usage: { input_tokens: 700000, output_tokens: 5 }, total_cost_usd: 0.4, modelUsage: { "synthetic-s6[1m]": { inputTokens: 700000, outputTokens: 5, costUSD: 0.4, contextWindow: 1000000 }, "haiku-sub": { inputTokens: 10, outputTokens: 1, costUSD: 0, contextWindow: 200000 } } });
+    await sent.pending;
+    const turn = events.filter((event) => event.type === "usage").map((event) => event.data as { scope: string; contextWindow?: number }).find((data) => data.scope === "turn");
+    expect(turn?.contextWindow).toBe(1000000);
+    await channel.close();
+  });
+
   it("reports no output for a stopped turn whose stream closes before its result (CH-2)", async () => {
     const { channel, emit, send } = await s6Protocol();
     const stopped = await send("stopped");

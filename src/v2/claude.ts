@@ -180,6 +180,13 @@ function modelCounters(modelUsage: Frame | undefined): Record<string, Record<str
   }
   return models;
 }
+/** Review 203 C1: the window the CLI reports for the turn's model, as reported. The entry named for the model in use (a `[1m]` style suffix aside), else the only entry; never computed, absent when it is unclear which one is the main loop's. */
+function reportedWindow(modelUsage: Frame | undefined, model: string | undefined): number | undefined {
+  const entries = Object.entries(modelUsage ?? {}).flatMap(([name, value]) => { const entry = object(value); const window = entry && number(entry.contextWindow); return window && window > 0 ? [[name, window] as const] : []; });
+  const bare = (name: string) => name.replace(/\[[^\]]*\]$/, "");
+  const named = model === undefined ? undefined : entries.find(([name]) => name === model) ?? entries.find(([name]) => bare(name) === bare(model));
+  return named?.[1] ?? (entries.length === 1 && Object.keys(modelUsage ?? {}).length === 1 ? entries[0]![1] : undefined);
+}
 /** #111 C6: only a map with entries, each one carrying counters, can be the next result's per-model baseline. */
 function usableBaseline(modelUsage: Frame | undefined, counters: Record<string, Record<string, number>> | undefined): boolean {
   const names = Object.keys(modelUsage ?? {});
@@ -612,7 +619,8 @@ export class ClaudeChannel implements NativeChannel {
     // CH-2, OBS-3: the turn's own figures by model, subagents included. Absent where CH-2 gives only main-loop figures.
     if (usage && models) usage = { ...usage, models: turnModels(models), raw: { ...usage.raw, models } };
     if (usage && turn.model) usage = { ...usage, raw: { ...usage.raw, model: turn.model } };
-    if (usage) this.emit("usage", { scope: "turn", ...usage });
+    const contextWindow = reportedWindow(modelUsage, turn.model);
+    if (usage) this.emit("usage", { scope: "turn", ...usage, ...(contextWindow === undefined ? {} : { contextWindow }) });
     const error = failure && !interrupted ? terminalError ?? claudeNativeError(frame, errors.length ? errors.join("\n") : text) : undefined;
     // Some error results expose only the generic terminal code; keep an earlier typed API error.
     const nativeError = error?.kind === "other" && turn.error ? { ...turn.error, message: turn.error.kind === "other" ? error.message || turn.error.message : turn.error.message } : error;

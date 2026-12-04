@@ -190,3 +190,21 @@ describe("review 202 C1 and C3", () => {
     expect(stateOfId(s, "iron").state).toBe("idle");
   });
 });
+
+describe("review 203 C1 and C2", () => {
+  // The result line of a 1M claude soldier, as claude.ts now emits it on the turn's usage.
+  const turnUsage: OfficeEvent = { soldier: "iron", type: "usage", data: { scope: "turn", inputTokens: 700000, outputTokens: 5, contextWindow: 1_000_000, raw: { modelUsage: { "claude-opus-5-5[1m]": { contextWindow: 1_000_000 } } } } };
+  it("C1: a turn usage event's contextWindow sets the soldier's window, so 750k of 1M is near and 150k is not", () => {
+    const use = (tokens: number): OfficeEvent => ({ soldier: "iron", type: "usage", data: { scope: "main", contextTokens: tokens } });
+    expect(stateOfId(run([opened("iron"), use(NEAR_TOKENS), turnUsage]), "iron").state).toBe("idle");
+    expect(stateOfId(run([opened("iron"), turnUsage, use(750_000)]), "iron").state).toBe("near");
+    expect(stateOfId(run([opened("iron"), use(NEAR_TOKENS), { ...turnUsage, data: { scope: "turn", inputTokens: 1 } }]), "iron").state).toBe("near");
+  });
+  it("C2: an open question wins over a mid-turn error, and answering it clears the error", () => {
+    const err: OfficeEvent = { soldier: "iron", type: "error", data: { kind: "transport", message: "unparseable line" } };
+    let s = run([opened("iron"), approval("iron"), err]);
+    expect(stateOfId(s, "iron").state).toBe("wait");
+    s = dropDecision(s, "iron", "r1");
+    expect(stateOfId(s, "iron").state).not.toBe("err");
+  });
+});
