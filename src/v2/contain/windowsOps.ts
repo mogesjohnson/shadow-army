@@ -154,7 +154,7 @@ export interface FolderResult {
  *
  * List a folder's parents before it. The script handles the folders one after another: a folder made in this batch
  * can be the parent of the next one, but a folder asked with `create` whose parent is also missing (and not listed
- * earlier with `create`) fails with "cannot find the path", and the rest of the batch is skipped (review 189 C3).
+ * earlier with `create`) fails with "cannot find the path", and the batch is then closed: later folders are still read, but none is made or narrowed (review 189 C3, 210 C1).
  */
 export async function checkFolders(options: WindowsOpsOptions, folders: FolderRequest[]): Promise<FolderResult[]> {
   if (folders.length === 0) return [];
