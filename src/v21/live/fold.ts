@@ -84,7 +84,9 @@ export function dropDecision(s: FoldState, soldier: string, requestId: string): 
   if (!gone) return s;
   const left = s.decisions.filter((d) => !(d.soldier === soldier && d.requestId === requestId));
   const closed = left.every((d) => d.soldier !== soldier);
-  return { ...s, decisions: left, messages: closed ? s.messages.map((m) => (m.from === soldier && m.kind === "ask" && m.status === "waiting" ? { ...m, status: "answered" as const } : m)) : s.messages };
+  const next = { ...s, decisions: left, messages: closed ? s.messages.map((m) => (m.from === soldier && m.kind === "ask" && m.status === "waiting" ? { ...m, status: "answered" as const } : m)) : s.messages };
+  // Review 203 C2: the last open question answered clears a mid-turn error's display; the next turn's events set a new one.
+  return closed && find(s, soldier)?.fault?.kind === "err" ? patch(next, soldier, { fault: undefined }) : next;
 }
 
 /** An `army()` answer: it wins over what was folded. Soldiers it no longer lists go; each listed one takes its life from it. */
@@ -154,6 +156,8 @@ export function fold(s: FoldState, ev: OfficeEvent, at = "--:--:--"): FoldState 
     case "usage": {
       const d = obj(data); const t = num(d?.contextTokens);
       const w = num(d?.contextWindow);
+      // Review 203 C1: claude reports the window on its turn's usage (from the result's modelUsage), not on the main-loop one.
+      if (d?.scope === "turn") return w ? patch(s, id, { window: w }) : s;
       return d?.scope === "main" && t !== undefined ? patch(s, id, { tokens: t, ...(w ? { window: w } : {}) }) : s;
     }
     case "approval": {
@@ -198,9 +202,9 @@ export function stateOf(x: FoldSoldier, waiting: boolean): SoldierState {
   if (x.life === "closed") return "off";
   if (x.life === "down") return "down";
   if (x.fault?.kind === "auth") return "auth";
+  if (waiting) return "wait"; // review 203 C2: an open question wins over a mid-turn error; answering it clears the fault (dropDecision)
   if (x.fault?.kind === "err") return "err";
   if (x.fault?.kind === "handoff") return "ready";
-  if (waiting) return "wait";
   if (x.tokens >= nearOf(x.window)) return "near";
   return x.life === "work" ? "work" : "idle";
 }

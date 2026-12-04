@@ -116,6 +116,8 @@ export function foldCards(s: CardsState, ev: OfficeEvent, now: number, at = "--:
     case "usage": {
       const d = obj(data); const t = num(d?.contextTokens);
       const w = num(d?.contextWindow);
+      // Review 203 C1: claude reports the window on its turn's usage (from the result's modelUsage), not on the main-loop one.
+      if (d?.scope === "turn") return w ? patch(s, id, { window: w }) : s;
       return d?.scope === "main" && t !== undefined ? patch(s, id, { tokens: t, ...(w ? { window: w } : {}) }) : s;
     }
     case "notice": {

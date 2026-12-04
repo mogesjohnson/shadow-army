@@ -177,6 +177,11 @@ describe("review 202 C1-C3", () => {
     expect(s.soldiers.map((x) => x.id)).toEqual(["igris"]);
     expect(s.approvals.map((a) => a.soldier)).toEqual(["igris"]);
   });
+  it("review 203 C1: a turn usage event's contextWindow (claude's result) sets the gauge", () => {
+    const main: OfficeEvent = { soldier: "iron", type: "usage", data: { scope: "main", contextTokens: 200_000 } };
+    const turn: OfficeEvent = { soldier: "iron", type: "usage", data: { scope: "turn", outputTokens: 5, contextWindow: 1_000_000, raw: { modelUsage: { "claude-opus-5-5[1m]": { contextWindow: 1_000_000 } } } } };
+    expect(scene(run([opened("iron"), main, turn])).cards.iron!.windowPct).toBe(20);
+  });
   it("C3: a usage event's contextWindow sets that soldier's gauge; without one the 200k default stands", () => {
     const use = (w?: number): OfficeEvent => ({ soldier: "iron", type: "usage", data: { scope: "main", contextTokens: 200_000, ...(w ? { contextWindow: w } : {}) } });
     expect(scene(run([opened("iron"), use()])).cards.iron!.windowPct).toBe(100);
