@@ -1,4 +1,4 @@
-// The v2.1 view model: what the War Table screens draw, built from fixtures until the post office feeds it.
+// The v2.1 view model: what the War Table screens draw, built from fixtures or fed by live/fold.ts from the post office's events.
 // No Ink and no mod import here, so the mod (M5) can share it.
 
 /** A soldier's colour (the design's s1..s8 palette, or the accent). */
