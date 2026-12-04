@@ -670,6 +670,9 @@ export class PostOffice {
         this.record({ type: "snapshot", data: { session: id, pending: true, reason: String(error) } });
         continue;
       }
+      // An earlier office's snapshot the hold restored from its record: its removal is marked as this office's own are,
+      // so the folder going isn't held (WSP-10). One the hold never knew is left as it is.
+      this.registered.set(slashKey(snapshot.gitDir), { gitDir: snapshot.gitDir, workTree: snapshot.path, commonDir: snapshot.commonDir });
       if (!await this.dropSnapshot(snapshot, undefined, root)) pending ??= new Error(`the snapshot ${snapshot.path} could not be removed`);
     }
     await this.logPending;
