@@ -3,12 +3,15 @@
 import { useEffect, useState } from "react";
 import type { OfficeEvent } from "../../v2/postOffice.js";
 import type { ArmyView } from "../ui/model.js";
+import type { LedgerLine } from "../ui/ledgerRows.js";
+import type { Summary } from "../ui/summaryRows.js";
 import type { TableScene } from "../ui/tableRows.js";
 import { dropApproval, emptyCards, foldCards, toScene } from "./cards.js";
+import { emptyFinish, foldFinish, toFinish } from "./finish.js";
 import { toView } from "./fold.js";
 import type { Answer, Source } from "./source.js";
 
-export const HINT = "n needs you · 1-3 answer · s stop the working soldier (pinned one first) · q quit";
+export const HINT = "n needs you · 1-3 answer · s stop the working soldier (pinned one first) · t summary · q quit";
 const TICK_MS = 1000;
 const clockText = () => new Date().toTimeString().slice(0, 8);
 
@@ -17,6 +20,10 @@ export interface LiveModel {
   /** Starts the office; rejects with the lock-held message when another owner has it. */
   start(): Promise<void>;
   scene(width: number): LiveScene;
+  /** The summary of the last answer and the ledger, from the office's deliveries; no summary before the first. */
+  finish(): { summary?: Summary; ledger: LedgerLine[] };
+  /** Clears a notice (a refusal, "stopped iron"), so the key hint comes back; the app calls it on the next key. */
+  dismiss(): void;
   subscribe(listener: () => void): () => void;
   /** 1-3 on the pinned decision; returns what went wrong, if anything. */
   answer(n: Answer): Promise<string | undefined>;
@@ -28,10 +35,11 @@ export interface LiveModel {
 /** `make` builds the source with the model's tap, so cards fold from the same events as the board. */
 export function openLive(make: (tap: (e: OfficeEvent) => void) => Source, clock: () => number = Date.now): LiveModel {
   let cards = emptyCards();
+  let finish = emptyFinish();
   let notice: string | undefined;
   const listeners = new Set<() => void>();
   const notify = () => { for (const l of listeners) { try { l(); } catch { /* one listener never stops the others */ } } };
-  const source = make((e) => { cards = foldCards(cards, e, clock(), clockText()); });
+  const source = make((e) => { cards = foldCards(cards, e, clock(), clockText()); finish = foldFinish(finish, e, clock()); });
   source.subscribe(notify);
   /** The pinned decisions the office still holds: a cancelled or exited one is gone from the fold, so it leaves the pin too. */
   const open = () => {
@@ -53,6 +61,8 @@ export function openLive(make: (tap: (e: OfficeEvent) => void) => Source, clock:
       }
       return { view: live.view, scene };
     },
+    finish: () => toFinish(finish, source.state().soldiers),
+    dismiss() { if (notice !== undefined) say(undefined); },
     subscribe(l) { listeners.add(l); return () => { listeners.delete(l); }; },
     async answer(n) {
       const a = open()[0];
