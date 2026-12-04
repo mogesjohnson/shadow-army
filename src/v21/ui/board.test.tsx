@@ -7,6 +7,7 @@ import { messageRows, monarchRows } from "./boardRows.js";
 import { Monarch } from "./Monarch.js";
 import { Messages } from "./Messages.js";
 import { plain, rowWidth, type Row } from "./layout.js";
+import type { Message } from "./model.js";
 
 // The "work 144" frame of the design's out/d1.txt, without the canvas's right padding.
 const MONARCH_144 = [
@@ -154,6 +155,28 @@ describe("ASCII fallback and Ink", () => {
     expect(asc[1]).toContain("> delivered |");
     expect(asc[3]).toContain("+ answered |");
     expect(asc.join("")).not.toMatch(/v (delivered|answered)/);
+  });
+
+  it("fits an emoji message in the ASCII profile before it reserves the status and border (C1)", () => {
+    const family = "\u{1F468}\u200D\u{1F469}\u200D\u{1F467}";
+    const waiting: Message = { time: "14:32:30", from: "beru", kind: "ask", to: "you", text: `asks ${family.repeat(12)} Run this command?`, status: "waiting" };
+    for (const width of [44, 80, 110]) {
+      const rows = messageRows(six(width, true), [waiting], 3);
+      expect(rows.map(rowWidth)).toEqual(Array(3).fill(width));
+      expect(plain(rows[1])).toMatch(/waiting on you \|$/);
+      expect(rows.map(plain).join("")).not.toMatch(/[^\x20-\x7e]/);
+    }
+  });
+
+  it("keeps every waiting name when four soldiers ask beside a cost at 110 columns (C2)", () => {
+    const view = six(110);
+    view.soldiers = view.soldiers.map((s, i) => (i < 4 ? { ...s, name: `Soldier-${s.name}-Long`, state: "wait" } : s));
+    const names = view.soldiers.slice(0, 4).map((s) => s.name);
+    const out = text(monarchRows(view, { ...BRIEFS, costUsd: 0.58 }, MESSAGES));
+    const joined = out.join("\n");
+    for (const n of names) expect(joined).toContain(n);
+    expect(joined).toContain("$0.58 where the CLIs report a cost");
+    expect(out.every((l) => l.length === 110)).toBe(true);
   });
 
   it("renders both parts through Ink as the plain rows", () => {
