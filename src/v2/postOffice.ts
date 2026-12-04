@@ -19,6 +19,7 @@ import { ClaudeChannel } from "./claude.js";
 import { buildStandingInstructions, InstructionsTooLargeError, MAX_INSTRUCTION_TOKENS } from "./instructions.js";
 import { redact, REDACTED, SessionLogs } from "./logs.js";
 import { compareStart, containmentFailedMessage, DownSoldiers, holdGuardOpen, parseTreeLine, readTrees, stillRunning, TreeRecord, treesDir, windowsIdentity, type Identity, type Leftover, type ProcessOps } from "./contain/trees.js";
+import { launcherChanged } from "./contain/windows.js";
 import { readVerifiedTrees, sweepTrees, systemOps, type SweepOps, type VerifiedTree } from "./contain/sweep.js";
 import type { LeaseRecord } from "./lease.js";
 import { loadV2Roster, resolveShadowNames } from "./roster.js";
@@ -153,6 +154,8 @@ interface Session {
   restartPending: boolean;
   stopRequested?: boolean;
   containmentFailed?: boolean;
+  /** Review 183 C1: the containment failure was the launcher refused before spawn (its message), so no process started. */
+  launcherChanged?: string;
   /** PO-15: stops a guard held open for a failed containment's processes, when the session closes. */
   guardHold?: AbortController;
   /** WSP-11's throwaway snapshot of HEAD, outside the folder; a read-only session's working directory. */
@@ -760,7 +763,7 @@ export class PostOffice {
     this.check();
     let existing = this.sessions.get(key);
     if (existing?.down) {
-      if (existing.containmentFailed) {
+      if (existing.containmentFailed && !await this.nothingStarted(existing)) {
         // PO-15: a reconnect starts the CLI only once no process the failure named still runs; unnamed ones keep it down.
         const ops = this.ops, left = await this.leftovers(existing);
         if (left !== "unknown" && !this.downSoldiers.isDown(key)) this.downSoldiers.fail(key, left);
@@ -973,6 +976,16 @@ export class PostOffice {
   }
 
   /**
+   * Review 183 C1: the failure was the launcher refused before spawn, and no process the tree record names still runs,
+   * so the owner's reconnect or close is not held on descendants. Still down, and never restarted by itself.
+   */
+  private async nothingStarted(session: Session): Promise<boolean> {
+    if (session.launcherChanged === undefined || !this.ops) return false;
+    const left = await this.leftovers(session);
+    return left === "unknown" || left.length === 0;
+  }
+
+  /**
    * PO-11: the guardian, as the channel names it once started, appended to the tree's record once per channel. A write
    * that fails takes the soldier down with one owner line (PO-15), and its turn sends nothing.
    */
@@ -1041,7 +1054,9 @@ export class PostOffice {
           if ((event.data as { containmentStopped?: boolean })?.containmentStopped === false) {
             session.containmentFailed = true;
             session.down = true;
-            this.record({ soldier: session.spec.key, type: "down", data: { reason: "native descendants could not be confirmed stopped; inspect before reconnecting" } }, session);
+            const said = (event.data as { reason?: { message?: string } }).reason?.message;
+            if (launcherChanged(said)) session.launcherChanged = said;
+            this.record({ soldier: session.spec.key, type: "down", data: { reason: session.launcherChanged ?? "native descendants could not be confirmed stopped; inspect before reconnecting" } }, session);
             return;
           }
           if (this.closed || session.down) return;
@@ -1209,14 +1224,15 @@ export class PostOffice {
     await this.listTree(session).catch((error: unknown) => this.record({ soldier: session.spec.key, type: "tree_record", data: { listed: false, reason: message(error) } }, session));
     // PO-15 (C5): while a process the failed containment named still runs, the guard stays open; with none named it is cut
     // short, and the turn says what it can't cover. Either way the turn is interrupted (PO-8) and nothing it did is applied.
+    // Review 183 C1: a launcher refused before spawn started nothing, so nothing is held and the turn names the restart.
     let containment: string | undefined;
     if (session.containmentFailed) {
-      const ops = this.ops, left = ops ? await this.leftovers(session) : "unknown";
+      const ops = this.ops, unstarted = await this.nothingStarted(session), left = !unstarted && ops ? await this.leftovers(session) : "unknown";
       session.guardHold = new AbortController();
-      const held = left !== "unknown" && left.length === 0 ? "ended"
+      const held = unstarted || (left !== "unknown" && left.length === 0) ? "ended"
         : ops ? await holdGuardOpen(left, this.processOps(ops, left === "unknown" ? [] : left), { wait: (ms) => ops.wait(ms), signal: session.guardHold.signal }) : "cut-short";
       session.guardHold = undefined;
-      containment = held === "ended"
+      containment = unstarted ? `${session.launcherChanged}; nothing is applied` : held === "ended"
         ? "containment failed during the turn; the processes it named have stopped; nothing is applied"
         : "containment failed during the turn; processes the CLI started may still be running, and what they change won't be on the turn's attribution card; nothing is applied";
       result = { ...result, status: "interrupted", error: { kind: result.error?.kind ?? "transport", message: result.error ? `${result.error.message}\n${containment}` : containment } };
@@ -1393,7 +1409,7 @@ export class PostOffice {
     }
     await session.active?.catch(() => {});
     await session.restart;
-    if (session.containmentFailed) {
+    if (session.containmentFailed && (failure !== undefined || !await this.nothingStarted(session))) {
       // PO-15: the tree record stays for the next start's sweep (PO-16), and the soldier stays down.
       const leftovers = await this.leftovers(session);
       this.downSoldiers.fail(key, leftovers === "unknown" ? [] : leftovers);

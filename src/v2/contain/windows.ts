@@ -301,6 +301,14 @@ let pinnedSourceSum: string | undefined;
 /** The sum this process holds for the launcher: the built literal, or in a source run the first launch's record. */
 const heldLauncherSum = (recorded: string) => LAUNCHER_SUM ?? (RUNS_FROM_SOURCE ? (pinnedSourceSum ??= recorded) : undefined);
 
+const LAUNCHER_CHANGED = "changed since this post office loaded its checksum";
+/**
+ * Review 183 C1: whether a containment failure's message is `checkLauncherSum`'s pre-spawn refusal. A channel that
+ * rewraps the error keeps only its message, so the post office reads it there: no process started, so the owner
+ * is told to restart, not that descendants were left unconfirmed.
+ */
+export const launcherChanged = (message: string | undefined): boolean => message?.includes(LAUNCHER_CHANGED) ?? false;
+
 /**
  * PO-13 and PO-14 step 2 before each guardian spawn (review 181 C1): the launcher against the sum this process
  * loaded, the `sa-launcher:` literal the build wrote into checksums.js, never a fresh import. A launcher rebuilt
@@ -312,7 +320,7 @@ export async function checkLauncherSum(held: string | undefined = LAUNCHER_SUM, 
   const failure = await verify({ sums: held ? { [LAUNCHER]: held } : {} });
   if (!failure) return;
   if (failure.cause === "changed") {
-    throw Object.assign(new Error(`the Windows launcher ${LAUNCHER} changed since this post office loaded its checksum; restart Shadow Army to use the new build`), { containmentFailed: true });
+    throw Object.assign(new Error(`the Windows launcher ${LAUNCHER} ${LAUNCHER_CHANGED}, so no process started; restart Shadow Army to use the new build`), { containmentFailed: true, launcherChanged: true });
   }
   throw refuse(new Error(`No containment on Windows: ${"detail" in failure && failure.detail ? failure.detail : `${LAUNCHER} failed its checksum check`}`));
 }

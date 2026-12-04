@@ -7,7 +7,7 @@ import { basename, dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { createConnection, type AddressInfo, type Socket } from "node:net";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import { checkLauncherSum, controlListener, guardianEnvironment, type ControlEvent } from "./windows.js";
+import { checkLauncherSum, controlListener, guardianEnvironment, launcherChanged, type ControlEvent } from "./windows.js";
 import { DEFAULT_EXIT_GRACE_MS, endWindowsProcess, exitGraceFor, listingFrom, openSweepSession, ownedByCurrentUser, packagedSupervisor, probeWindowsProcess, spawnManagedProcess, supervisorBinary, GUARDIAN_SOURCE, systemDirectoryOf, systemPowerShell, windowsLeft, type ManagedProcess, type TreeListing } from "./windows.js";
 
 // These drive the Windows supervisor itself; the shared windowsOnly also runs on Linux since M1b-15.
@@ -619,7 +619,10 @@ describe("the guardian's environment and the launcher's loaded sum (review 181 C
     const sum = "c".repeat(64);
     let asked: unknown;
     const changed = checkLauncherSum(sum, async (options) => { asked = options?.sums; return { cause: "changed", file: "x" }; });
-    await expect(changed).rejects.toMatchObject({ containmentFailed: true });
+    await expect(changed).rejects.toMatchObject({ containmentFailed: true, launcherChanged: true });
+    // Review 183 C1: the reason survives a caller that rewraps only the message, and no other failure matches it.
+    expect(launcherChanged(`Claude process containment failed to start: ${(await changed.catch((error: Error) => error)).message}`)).toBe(true);
+    expect(launcherChanged("Windows supervisor stopped without confirming the tree ended")).toBe(false);
     expect(Object.values(asked as Record<string, string>)).toEqual([sum]);
     await expect(checkLauncherSum(sum, async () => ({ cause: "cannot-run", detail: "no recorded checksum" }))).rejects.toMatchObject({ launchRefused: true });
     await expect(checkLauncherSum(sum, async () => null)).resolves.toBeUndefined();

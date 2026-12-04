@@ -1,4 +1,4 @@
-import type { TreeListing } from "./contain/windows.js";
+import { checkLauncherSum, type TreeListing } from "./contain/windows.js";
 import type { Identity } from "./contain/trees.js";
 import * as fsPromises from "node:fs/promises";
 import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
@@ -324,6 +324,33 @@ describe("M1 office integration with synthetic native processes", () => {
       await expect(office.close()).rejects.toBeInstanceOf(AggregateError);
       expect(channels).toHaveLength(1);
     } finally { await office.close().catch(() => {}); }
+  }, 30_000);
+
+  it("reports a launcher refused before spawn as its own reason, never as unconfirmed descendants (review 183 C1)", async () => {
+    const repo = makeRepo(); repos.push(repo);
+    const refusal = await checkLauncherSum("c".repeat(64), async () => ({ cause: "changed", file: "x" })).catch((error: Error) => error);
+    // The words the Claude channel carries on its closed event when the driver refuses before any process starts.
+    const reason = { kind: "transport", message: `Claude process containment failed to start: ${(refusal as Error).message}` };
+    const channels: ChannelOptions[] = [], events: OfficeEvent[] = [];
+    const office = await PostOffice.create({ cwd: repo.dir, credential, roster, onEvent: (event) => events.push(event), channelFactory: (options): NativeChannel => {
+      channels.push(options);
+      return { async send(text) { options.onEvent({ type: "closed", data: { containmentStopped: false, reason } }); return { status: "completed", text, refusal: false }; },
+        async interrupt() {}, async respondApproval() {}, async close() {} };
+    } }); offices.push(office);
+    const result = await office.send("scout", "hello");
+    expect(result.status).toBe("interrupted");
+    expect(result.error?.message).toMatch(/restart Shadow Army/);
+    expect(result.error?.message).not.toMatch(/may still be running/);
+    const down = events.find((event) => event.type === "down")?.data as { reason: string };
+    expect(down.reason).toMatch(/no process started.*restart Shadow Army/);
+    // Still a containment failure: down, never restarted by itself, and a send needs the owner's reconnect.
+    expect(office.army()).toEqual([expect.objectContaining({ state: "down", restarts: 0 })]);
+    await expect(office.send("scout", "again")).rejects.toThrow("reconnect explicitly");
+    expect(channels).toHaveLength(1);
+    // Nothing started, so the owner's reconnect and close are not held on descendants.
+    await office.open("scout");
+    expect(channels).toHaveLength(2);
+    await expect(office.closeSession("scout")).resolves.toBeUndefined();
   }, 30_000);
 
   it.each(["explicit session close", "office shutdown", "guard failure"])("preserves uncertain containment during %s and never duplicates the native session", async (boundary) => {
