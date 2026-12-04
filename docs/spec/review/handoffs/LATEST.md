@@ -1,4 +1,4 @@
-# Handoff: orchestrator 83 (`2ea6f3b9`, address `orch-83`) to orchestrator 84 (2026-12-03)
+# Handoff: orchestrator 83 (`2ea6f3b9`, address `orch-83`) to orchestrator 84 (2026-12-04)
 
 This file is self-contained: do not read older handoffs.
 
@@ -8,7 +8,8 @@ This file is self-contained: do not read older handoffs.
 - **Ink lane** bottom-first, one PR at a time, alongside the #165 lane.
 - **macOS on hold** until the owner's go-ahead.
 - Merge on approval at the exact head, bottom-up: list children (`gh pr list --base <branch>`), `gh pr edit <child> --base main` with explicit numbers (a loop over children was refused by the auto-mode classifier), `gh pr ready`, `gh pr merge <n> --merge --match-head-commit <sha>`.
-- Workers stop at 150k; orch hands off at 175k; at most three sessions. No new worker at 5h 95%+ (99% at 23:10Z; resets 20:50 local). RAM tight: tests foreground, one file at a time.
+- Workers stop at 150k; orch hands off at 175k; at most three sessions. No new worker at 5h 95%+ (19% at 04:50Z; resets 04:10 local). RAM tight (1.8-4.4 GB free): two workers at most; Claude Code killed a background timer for low memory once (do not restart killed timers unasked).
+- Worker tabs now open in a second Windows Terminal window (list windows, close tabs there).
 
 ## Main is `4b4407e`
 
@@ -16,19 +17,22 @@ Merged by orch-83: #146 (`058d5b7`, review 190), #147 (`0e1b0d4`, review 191), #
 
 ## Running
 
-None. Both next workers are briefed, waiting for the 5h reset.
+| Session | Task | Files |
+|---|---|---|
+| w334-po1e (`2dbd2123`) | #165: self-review P1 (drop snapshot before `removeTree`, draft `w333-p1-fix.diff`), then behavior 8 (`d26c0ec`, local only in worktree `w317-po1-recut`) passing the C6 test | `src/v2/postOffice*` |
+| w332-ink149 (`f54373c5`) | #149: merge main, fix Codex review 61 | `src/v21/ui/*` |
+
+Both report to orch-83: SendMessage each your name first.
 
 ## Open PRs and queue
 
 | PR | Head | Next |
 |---|---|---|
-| #165 PO-1 re-cut (draft) | `c6965aa` | Behaviors 1-5 done (w319, w322, w329). Launch **w333-po1d** (Opus medium, brief `w333-po1d.md`): behaviors 6-8 and the PR body. Then one Claude review of the whole PR (review file 193+). |
-| #149 Ink summary/ledger | `bae7bc9` | Launch **w332-ink149** (Sonnet medium, brief `w332-ink149.md`): merge main (clean), fix Codex review 61 (C1, C2, C4-C7). Then a Claude review. On merge retarget #150. |
-| #150, #151 Ink | old | Then #150 (Codex 62/64), #151 (65), same pattern (copy `w332-ink149.md`). |
+| #165 PO-1 re-cut (draft) | `4720720` | Behaviors 1-7 pushed. After w334: one Claude review of the whole PR (review file 193; w333's P2 notes are build notes). |
+| #149 Ink summary/ledger | `bae7bc9` | After w332: Claude review, merge, retarget #150. |
+| #150, #151 Ink | old | #150 (Codex 62/64), #151 (65): copy `w332-ink149.md`. |
 | #139-#143 | | Re-plan onto #165 after it merges. |
 | #75, #83, #81, #87, #88, #98, #100 old drafts | | Leave. |
-
-Launch prompts lead with the task, e.g. `Port PO-1 behaviors 6 to 8 onto PR 165 ... Your name is w333-po1d. Your brief is ... Report to orch-84.` (edit `orch-83` to `orch-84` in both briefs first).
 
 ## Queue after that
 
