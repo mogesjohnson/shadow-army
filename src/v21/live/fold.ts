@@ -55,9 +55,23 @@ const without = (s: FoldState, id: string, status: Message["status"] = "answered
     ? s.messages.map((m) => (m.from === id && m.kind === "ask" && m.status === "waiting" ? { ...m, status } : m)) : s.messages,
 });
 
+/** A turn begins: the soldier works, an earlier turn's fault and handoff card are done with. */
+function beginTurn(s: FoldState, id: string, task: string): FoldState {
+  return { ...patch(s, id, { life: "work", fault: undefined, task }), handoffs: s.handoffs.filter((h) => h.soldier !== id) };
+}
+/** A closed reason is a string (the office) or a NativeError (claude's `closed`): both go through the safe-text path. */
+function reasonText(data: unknown): string {
+  const d = obj(data); const r = d?.reason ?? d?.message;
+  const o = obj(r);
+  return text(o ? (str(o.message) ?? str(o.kind)) : r, 60);
+}
+
 /** A Monarch send the office does not echo as an event (the source calls this when it sends). */
 export function noteSend(s: FoldState, soldier: string, brief: string, at = "--:--:--"): FoldState {
-  return push({ ...s, sent: s.sent + 1 }, { time: at, from: "monarch", to: soldier, kind: "brief", text: `brief "${text(brief, 40)}"`, status: "delivered" });
+  const me = find(s, soldier);
+  // The office logs `turn_started` but never emits it, so the send is the client's own sign a turn began.
+  const next = me && (me.life === "idle" || me.life === "work") ? beginTurn(s, soldier, text(brief, 40)) : s;
+  return push({ ...next, sent: next.sent + 1 }, { time: at, from: "monarch", to: soldier, kind: "brief", text: `brief "${text(brief, 40)}"`, status: "delivered" });
 }
 /** The owner answered a decision: it leaves the list. */
 export function dropDecision(s: FoldState, soldier: string, requestId: string): FoldState {
@@ -122,14 +136,14 @@ export function fold(s: FoldState, ev: OfficeEvent, at = "--:--:--"): FoldState 
   }
   if (!me || me.life === "closed") return s; // late for a closed or unknown session
   switch (ev.type) {
-    case "turn_started":
-    case "text": {
-      let n = patch(s, id, { life: "work" });
-      if (ev.type === "turn_started") { n = { ...n, sent: n.sent + 1 }; n = patch(n, id, { fault: undefined, task: text(obj(data)?.text, 40) }); }
-      else if (me.fault?.kind === "err") n = patch(n, id, { fault: undefined });
+    case "text": case "thinking": case "tool_call": {
+      // The first stream event of a turn that no send marked (a turn the Monarch did not start from here) begins it.
+      if (me.life === "down") return s; // a late event does not revive a soldier that went down
+      let n = me.life === "idle" ? beginTurn(s, id, "") : s;
+      if (ev.type === "tool_call") n = patch(n, id, { task: text(obj(data)?.name, 40) });
+      else if (me.life === "work" && me.fault?.kind === "err") n = patch(n, id, { fault: undefined });
       return n;
     }
-    case "tool_call": return patch(s, id, { life: "work", task: text(obj(data)?.name, 40) });
     case "tool_result": return patch(s, id, { task: "" });
     case "usage": {
       const d = obj(data); const t = num(d?.contextTokens);
@@ -150,7 +164,7 @@ export function fold(s: FoldState, ev: OfficeEvent, at = "--:--:--"): FoldState 
     }
     case "turn_end": {
       const r = obj(data); const t = num(r?.contextTokens);
-      return without(patch(s, id, { life: "idle", task: "", ...(t !== undefined ? { tokens: t } : {}) }), id);
+      return without(patch(s, id, { ...(me.life === "down" ? {} : { life: "idle" as Life }), task: "", ...(t !== undefined ? { tokens: t } : {}) }), id);
     }
     case "delivery": {
       // One delivery per turn: cost is summed here only (turn_end carries the same result).
@@ -158,12 +172,12 @@ export function fold(s: FoldState, ev: OfficeEvent, at = "--:--:--"): FoldState 
       const reported = cost !== undefined && u?.costSource !== "native_cli_estimate";
       const answered = obj(data)?.state === "answered";
       const sum = text(r?.summary ?? r?.text, 60);
-      const n = patch(without({ ...s, answered: s.answered + 1, ...(reported ? { costUsd: (s.costUsd ?? 0) + cost } : {}) }, id), id, { life: "idle", task: "" });
+      const n = patch(without({ ...s, answered: s.answered + 1, ...(reported ? { costUsd: (s.costUsd ?? 0) + cost } : {}) }, id), id, { ...(me.life === "down" ? {} : { life: "idle" as Life }), task: "" });
       return push(n, { time: at, from: id, to: "monarch", kind: "summary", text: answered ? `summary · ${sum}` : `interrupted · ${sum}`, status: answered ? "answered" : "delivered" });
     }
     case "closed": case "down":
       // The stream died or the soldier went down; a turn without turn_end ends here, and its open questions with it.
-      return without(patch(s, id, { life: "down", task: "", reason: text(obj(data)?.reason ?? obj(data)?.message ?? UNKNOWN, 60) }), id, "delivered");
+      return without(patch(s, id, { life: "down", task: "", reason: reasonText(data) }), id, "delivered");
     case "restarted": return patch(s, id, { life: "idle", reason: undefined });
     case "session_closed": case "shutdown": return without(patch(s, id, { life: "closed", task: "", fault: undefined, reason: undefined }), id, "delivered");
     case "containment_failed": return without(patch(s, id, { life: "down", reason: text(obj(data)?.message, 60) }), id, "delivered");

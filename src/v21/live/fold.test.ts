@@ -65,8 +65,28 @@ describe("simulations", () => {
   it("rate_limit shows the reset time as err; the next turn clears it", () => {
     let s = run([opened("iron"), { soldier: "iron", type: "error", data: { kind: "rate_limit", message: "slow down", resetAt: "15:00" } }]);
     expect(stateOfId(s, "iron")).toMatchObject({ state: "err", task: "rate limited, resets 15:00" });
-    s = run([{ soldier: "iron", type: "turn_started", data: { text: "again" } }], s);
+    s = noteSend(s, "iron", "again"); // the office logs turn_started but never emits it: the send begins the turn
     expect(stateOfId(s, "iron").state).toBe("work");
+  });
+  it("the first stream event of an unsent turn clears a handoff fault and its card", () => {
+    let s = run([opened("iron"), { soldier: "iron", type: "error", data: { kind: "context_overflow", message: "context full" } }, delivery("iron")]);
+    expect(stateOfId(s, "iron").state).toBe("ready");
+    s = run([{ soldier: "iron", type: "thinking", data: "hm" }], s);
+    expect(stateOfId(s, "iron").state).toBe("work");
+    expect(s.handoffs).toEqual([]);
+  });
+  it("down then a late interrupted delivery or turn_end keeps down and its reason (real order)", () => {
+    const down = run([opened("iron"), { soldier: "iron", type: "tool_call", data: { name: "Edit" } }, { soldier: "iron", type: "down", data: { reason: "3 crashes within 10 minutes" } }]);
+    for (const late of [delivery("iron", undefined, "interrupted"), { soldier: "iron", type: "turn_end", data: { status: "interrupted" } }]) {
+      expect(stateOfId(run([late], down), "iron")).toMatchObject({ state: "down", task: "3 crashes within 10 minutes" });
+    }
+    const closed = run([opened("iron"), { soldier: "iron", type: "closed", data: { reason: { kind: "transport", message: "stdout ended" } } }, delivery("iron", undefined, "interrupted")]);
+    expect(stateOfId(closed, "iron")).toMatchObject({ state: "down", task: "stdout ended" });
+    expect(closed.answered).toBe(1);
+  });
+  it("a closed reason that is a NativeError object shows its message, not unknown", () => {
+    const s = run([opened("iron"), { soldier: "iron", type: "closed", data: { reason: { kind: "other" } } }]);
+    expect(stateOfId(s, "iron").task).toBe("other");
   });
   it("login_needed -> auth; transport and other -> err; context_overflow -> handoff ready with a card", () => {
     const err = (kind: string) => stateOfId(run([opened("iron"), { soldier: "iron", type: "error", data: { kind, message: "m" } }]), "iron").state;
@@ -127,7 +147,7 @@ describe("simulations", () => {
 
 describe("briefs and messages", () => {
   it("sums only the costs the CLI reported", () => {
-    const s = run(TURN);
+    const s = run(TURN, noteSend(run([]), "iron", "add the dark-mode toggle"));
     expect(toView(s, 100).briefs).toEqual({ sent: 1, answered: 1, queued: 0, costUsd: 0.41 });
     expect(toView(s, 100).messages.at(-1)).toMatchObject({ from: "iron", to: "monarch", kind: "summary", status: "answered", text: "summary · toggle added" });
     const two = run([delivery("iron", { costUsd: 0.1 }), delivery("iron", { costUsd: 0.25 })], s);

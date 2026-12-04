@@ -17,7 +17,6 @@ export const delivery = (soldier: string, usage?: unknown, state = "answered"): 
 /** A turn that edits a file, then ends with a reported cost. */
 export const TURN: OfficeEvent[] = [
   opened("iron"),
-  { soldier: "iron", type: "turn_started", data: { text: "add the dark-mode toggle" } },
   { soldier: "iron", type: "text", data: "Looking at the settings page" },
   { soldier: "iron", type: "tool_call", data: { id: "t1", name: "Edit", input: {} } },
   { soldier: "iron", type: "usage", data: { scope: "main", contextTokens: 112_000, raw: {} } },
