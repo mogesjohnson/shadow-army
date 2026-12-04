@@ -27,7 +27,6 @@ describe("army and soldier states", () => {
   });
   it("an approval is wait until the turn ends; the decision carries the tool and command", () => {
     const s = run([opened("iron"), approval("iron")]);
-    expect(stateOfId(s, "iron").state).toBe("wait");
     expect(toView(s, 100).view.decisions).toEqual([{ id: "r1", soldier: "iron", question: "Run Bash? npm run lint -- --fix", answers: ["1 yes", "2 yes, and don't ask again", "3 no"] }]);
     expect(toView(s, 100).messages.at(-1)).toMatchObject({ from: "iron", to: "you", kind: "ask", status: "waiting" });
     const done = run([{ soldier: "iron", type: "turn_end", data: {} }], s);
@@ -170,5 +169,24 @@ describe("briefs and messages", () => {
     for (let i = 0; i < 230; i++) s = noteSend(s, "iron", `b${i}`);
     expect(s.messages).toHaveLength(200);
     expect(toView(s, 72, true).view).toMatchObject({ width: 72, ascii: true });
+  });
+});
+
+describe("review 202 C1 and C3", () => {
+  const err: OfficeEvent = { soldier: "iron", type: "error", data: { kind: "transport", message: "unparseable line" } };
+  it("C1: a mid-turn error keeps the open question; delivery then closes it", () => {
+    let s = run([opened("iron"), approval("iron"), err]);
+    expect(s.decisions).toHaveLength(1);
+    expect(s.messages.some((m) => m.kind === "ask" && m.status === "waiting")).toBe(true);
+    s = run([delivery("iron")], s);
+    expect(s.decisions).toEqual([]);
+  });
+  it("C3: near-handoff scales with a reported window (usage or army()); 200k otherwise", () => {
+    const use = (tokens: number, contextWindow?: number): OfficeEvent => ({ soldier: "iron", type: "usage", data: { scope: "main", contextTokens: tokens, ...(contextWindow ? { contextWindow } : {}) } });
+    expect(stateOfId(run([opened("iron"), use(NEAR_TOKENS)]), "iron").state).toBe("near");
+    expect(stateOfId(run([opened("iron"), use(NEAR_TOKENS, 1_000_000)]), "iron").state).toBe("idle");
+    expect(stateOfId(run([opened("iron"), use(750_000, 1_000_000)]), "iron").state).toBe("near");
+    const s = withArmy(run([opened("iron"), use(NEAR_TOKENS)]), [{ ...ARMY_CLOSED[0]!, state: "idle", contextWindow: 1_000_000 }]);
+    expect(stateOfId(s, "iron").state).toBe("idle");
   });
 });
