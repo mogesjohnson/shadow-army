@@ -185,8 +185,15 @@ interface Session {
   /** PO-8: the turn is held for its background tasks; `settle` wakes the hold. */
   holding?: boolean;
   settle?: () => void;
-  /** PO-8: the tasks a held turn still had open when the CLI's process ended or the session closed. */
-  lostTasks?: string[];
+  /**
+   * PO-8 (review 215 C2): a task reported its end, so claude takes one more turn by itself with the outcome; it belongs to
+   * the same message, and the hold lasts until that turn's `result`. A stopped task gets none (s6 probe).
+   */
+  followUp?: boolean;
+  /** PO-8: the current turn's end event has come; only a task reporting after it gets a follow-up turn. */
+  pastEnd?: boolean;
+  /** PO-8: the work a turn still had open when the CLI's process ended or the session closed, named for its line. */
+  lostWork?: string;
 }
 
 /** The owner's one-line notice for a CLI backing off before an API retry. */
@@ -1060,19 +1067,21 @@ export class PostOffice {
    * stops the turn; only the last returns a line, and its tasks stay open, so the soldier's next turn waits for them.
    */
   private async holdForTasks(session: Session, atEnd: readonly Identity[]): Promise<string | undefined> {
-    const tasks = session.tasks;
-    if (!tasks?.size) return undefined;
+    const tasks = session.tasks ??= new Set();
+    const working = (): boolean => tasks.size > 0 || session.followUp === true, open = (): boolean => working() && !session.stopRequested;
+    // Review 215 C1: the CLI's process may end, clearing the work, before this hold begins; its turn is still not completed.
+    if (!working()) return this.lostLine(session);
     const known = new Set(atEnd.map(identityKey)), joined: Identity[] = [], poll = this.options.backgroundPollMs ?? BACKGROUND_POLL_MS;
     const key = session.spec.key;
     this.record({ soldier: key, type: "background_work", data: { tasks: [...tasks], processes: [] } }, session);
     session.holding = true;
     try {
-      while (tasks.size > 0 && !session.stopRequested) {
+      while (open()) {
         let timer: ReturnType<typeof setTimeout> | undefined;
         await new Promise<void>((done) => { session.settle = done; timer = setTimeout(done, poll); });
         clearTimeout(timer);
         session.settle = undefined;
-        if (tasks.size === 0 || session.stopRequested) break;
+        if (!open()) break;
         const fresh = ((await this.listTree(session).catch(() => undefined)) ?? []).filter((one) => !known.has(identityKey(one)));
         if (!fresh.length) continue;
         for (const one of fresh) { known.add(identityKey(one)); joined.push(one); }
@@ -1083,18 +1092,33 @@ export class PostOffice {
       session.settle = undefined;
     }
     this.record({ soldier: key, type: "background_work", data: { ended: true, joined } }, session);
-    const lost = session.lostTasks, open = lost ?? [...tasks], named = `background task${open.length === 1 ? "" : "s"} ${open.join(", ")}`;
-    session.lostTasks = undefined;
-    if (lost) return `the CLI's process ended before ${named} reported; nothing is applied`;
-    if (!tasks.size) return undefined;
-    return `${named} ${open.length === 1 ? "was" : "were"} still running when the turn was stopped; `
-      + "stopping a claude task (stop_task) isn't wired yet, so it may still change files, and the soldier's next turn waits for it; nothing is applied";
+    const lost = this.lostLine(session);
+    if (lost) return lost;
+    // The adapter's interrupt reaches no follow-up turn (it has no turn of its own then), so that turn runs on and the next
+    // turn waits for its result, as for an open task.
+    if (tasks.size) {
+      const open = [...tasks], named = `background task${open.length === 1 ? "" : "s"} ${open.join(", ")}`;
+      return `${named} ${open.length === 1 ? "was" : "were"} still running when the turn was stopped; `
+        + "stopping a claude task (stop_task) isn't wired yet, so it may still change files, and the soldier's next turn waits for it; nothing is applied";
+    }
+    return session.followUp ? "the turn was stopped during the turn claude took after its background work; that turn can't be stopped yet, "
+      + "so it may still change files, and the soldier's next turn waits for it; nothing is applied" : undefined;
+  }
+
+  /** PO-8: the line for work the CLI's process took with it, once; `undefined` when none was lost. */
+  private lostLine(session: Session): string | undefined {
+    const lost = session.lostWork;
+    session.lostWork = undefined;
+    return lost && `the CLI's process ended before ${lost}; nothing is applied`;
   }
 
   /** PO-8: the CLI's process ended or the session closed, so no reported task is left running; a waiting hold ends, its turn interrupted. */
   private endTasks(session: Session): void {
     // From the turn's end event on, before its hold begins too (self-review P2).
-    if (session.active && session.tasks?.size) session.lostTasks = [...session.tasks];
+    const open = [...session.tasks ?? []];
+    if (session.active && open.length) session.lostWork = `background task${open.length === 1 ? "" : "s"} ${open.join(", ")} reported`;
+    else if (session.active && session.followUp) session.lostWork = "the turn claude took after its background work ended";
+    session.followUp = false;
     session.tasks?.clear();
     // A new process may reuse a task id.
     session.reportedTasks?.clear();
@@ -1139,8 +1163,17 @@ export class PostOffice {
           // A duplicate notification changes nothing; one before its start (out of order) keeps that start from opening the task.
           const tasks = session.tasks ??= new Set(), reported = session.reportedTasks ??= new Set();
           if (task.subtype === "task_started" && !reported.has(task.id)) tasks.add(task.id);
-          if (task.subtype === "task_notification") { reported.add(task.id); tasks.delete(task.id); session.settle?.(); }
+          if (task.subtype === "task_notification" && !reported.has(task.id)) {
+            // Review 215 C2: an open task that ended by itself past its turn's end event gets claude's follow-up turn, which the
+            // hold waits for. One that ends within the turn reports inside it, and a stopped one gets none (s6 probe).
+            const status = String((frameOf(event) as { status?: unknown }).status);
+            if (tasks.has(task.id) && (session.pastEnd || !session.active) && !["stopped", "killed"].includes(status)) session.followUp = true;
+            reported.add(task.id); tasks.delete(task.id); session.settle?.();
+          }
         }
+        // That follow-up turn's end event: claude's `result` whose origin is the task notification (the adapter ends no turn on it).
+        const frame = frameOf(event) as { type?: unknown; origin?: { kind?: unknown } } | undefined;
+        if (frame?.type === "result" && frame.origin?.kind === "task-notification") { session.followUp = false; session.settle?.(); }
         if (event.type === "closed") this.endTasks(session);
         if (event.type === "error" && (event.data as { kind?: string } | undefined)?.kind === "login_needed") session.loginNeeded = true;
         if (event.type === "retry") this.record({ soldier: session.spec.key, type: "notice", data: { kind: "retry", message: retryMessage(session.spec.key, session.spec.cli, event.data as RetryNotice) } }, session);
@@ -1226,6 +1259,9 @@ export class PostOffice {
     // #90 C7: the turn is reserved before the first await, so a parallel send sees it and is refused,
     // and an interrupt during the lease renewal is kept for run().
     session.stopRequested = false;
+    // PO-8: work an earlier process took with it was that turn's, never this one's (review 215 self-review).
+    session.lostWork = undefined;
+    session.pastEnd = false;
     session.used = true;
     const next = (async () => {
       // WSP-2: fail closed before the brief goes out when the claims may have changed hands.
@@ -1311,6 +1347,7 @@ export class PostOffice {
     } catch (error) {
       result = { status: "failed", text: "", refusal: false, error: { kind: "transport", message: String(error) } };
     }
+    session.pastEnd = true;
     // A stream that ended without closing its block still has its fragments, and unfinished tool input, logged whole.
     this.flushBlocks(session, true);
     if (result.status === "completed") session.loginNeeded = false;

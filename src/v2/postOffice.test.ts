@@ -1640,18 +1640,30 @@ describe("M1b-26 PO-1 recovery of earlier offices' trees, turns and snapshots (f
     expect([channels.length, made.downSoldiers.isDown("scout")]).toEqual([2, false]);
   });
 
-  /** PO-8: a claude channel whose turn `run <ids>` starts those background tasks; `task` sends a later task frame. */
-  async function background() {
+  /**
+   * PO-8: a claude channel whose turn `run <ids>` starts those background tasks (`crash` among them ends the CLI's process
+   * after its end event, and `<id>!` reports within the turn); `task` sends a later task frame, `followUp` the end of the turn claude takes by itself after one,
+   * and `close` waits for `gate` when given.
+   */
+  async function background(gate?: Promise<void>) {
     const repo = makeRepo(); repos.push(repo);
     const events: OfficeEvent[] = [], channels: ChannelOptions[] = [];
     const listing: { now: TreeListing } = { now: { status: "listed", processes: [{ pid: 700, startTime: 1 }] } };
     const made = await PostOffice.create({ cwd: repo.dir, credential, roster, processOps: fakeOps(new Map()), backgroundPollMs: 5, restartDelaysMs: [0, 0, 0], onEvent: (event) => events.push(event),
-      channelFactory: (options) => { channels.push(options); return { ...idle(options), guardian: { pid: 600, startTime: 6 }, list: async () => listing.now,
+      channelFactory: (options) => { channels.push(options); let crash = false; return { ...idle(options), guardian: { pid: 600, startTime: 6 },
+        // The process ends after the turn's end event, before its hold begins: the listing finds it gone.
+        list: async () => { if (!crash) return listing.now; crash = false; options.onEvent({ type: "closed", data: {} }); return { status: "ended" as const }; },
+        async close() { await gate; },
         async send(text) {
-          for (const id of text.split(" ").slice(1)) options.onEvent({ type: "raw", data: { type: "system", subtype: "task_started", task_id: id } });
+          const words = text.split(" ").slice(1);
+          for (const id of words.filter((word) => word !== "crash")) options.onEvent({ type: "raw", data: { type: "system", subtype: "task_started", task_id: id } });
+          // `<id>!` ends within the turn, before its end event: claude reports it inside that turn.
+          for (const id of words.filter((word) => word.endsWith("!"))) options.onEvent({ type: "raw", data: { type: "system", subtype: "task_notification", task_id: id, status: "completed" } });
+          crash = words.includes("crash");
           return { status: "completed", text, refusal: false };
         } }; } }); offices.push(made);
-    const task = (subtype: string, id: string) => channels.at(-1)!.onEvent({ type: "raw", data: { type: "system", subtype, task_id: id } });
+    const task = (subtype: string, id: string, status = "completed") => channels.at(-1)!.onEvent({ type: "raw", data: { type: "system", subtype, task_id: id, status } });
+    const followUp = () => channels.at(-1)!.onEvent({ type: "raw", data: { type: "result", subtype: "success", origin: { kind: "task-notification" } } });
     const held = (type: string) => events.filter((event) => event.type === type).map((event) => event.data);
     // A turn whose hold has begun: its first background_work line is out.
     const turn = async (text: string) => {
@@ -1660,11 +1672,11 @@ describe("M1b-26 PO-1 recovery of earlier offices' trees, turns and snapshots (f
       await until(() => held("background_work").length > before);
       return { result, state };
     };
-    return { repo, made, channels, listing, task, turn, held, settle: () => new Promise((done) => setTimeout(done, 60)) };
+    return { repo, made, channels, listing, task, followUp, turn, held, settle: () => new Promise((done) => setTimeout(done, 60)) };
   }
 
   it("holds the turn and its guard until the last of two overlapping tasks reports, once each (PO-8)", async () => {
-    const { repo, task, turn, held, settle } = await background();
+    const { repo, task, followUp, turn, held, settle } = await background();
     const run = await turn("run t1 t2");
     await settle();
     expect(run.state.done).toBe(false);
@@ -1675,13 +1687,14 @@ describe("M1b-26 PO-1 recovery of earlier offices' trees, turns and snapshots (f
     // What the open work changes belongs to the turn: its guard is still open.
     repo.write("late.txt", "written by the background task\n");
     task("task_notification", "t2");
+    followUp();
     const result = await run.result;
     expect(result.status).toBe("failed");
     expect(result.error?.message).toMatch(/late\.txt/);
   });
 
   it("re-lists the tree while held and records joined processes by identity, a reused pid as a new process (PO-8, PO-11)", async () => {
-    const { made, listing, task, turn, held, settle } = await background();
+    const { made, listing, task, followUp, turn, held, settle } = await background();
     const opened = await made.open("scout");
     const run = await turn("run t1");
     listing.now = { status: "listed", processes: [{ pid: 700, startTime: 1 }, { pid: 701, startTime: 2 }] };
@@ -1691,6 +1704,7 @@ describe("M1b-26 PO-1 recovery of earlier offices' trees, turns and snapshots (f
     await until(() => held("background_work").length === 3);
     await settle();
     task("task_notification", "t1");
+    followUp();
     await run.result;
     expect(held("background_work").slice(1, 3)).toEqual([{ tasks: ["t1"], processes: [{ pid: 701, startTime: 2 }] }, { tasks: ["t1"], processes: [{ pid: 700, startTime: 9 }] }]);
     expect(await treeLines(made.root, opened.session)).toEqual(expect.arrayContaining([{ kind: "process", pid: 701, startTime: 2 }, { kind: "process", pid: 700, startTime: 9 }]));
@@ -1718,6 +1732,91 @@ describe("M1b-26 PO-1 recovery of earlier offices' trees, turns and snapshots (f
     expect(never.state.done).toBe(false);
     await made.closeSession("scout");
     expect(never.state.done).toBe(true);
+  });
+  it("reports a crash that cleared the tasks before the hold began, and only on that turn (PO-8, review 215 C1)", async () => {
+    const { made, channels, task, followUp, turn, held } = await background();
+    const crashed = await made.send("scout", "run t1 crash");
+    expect(crashed.status).toBe("interrupted");
+    expect(crashed.error?.message).toMatch(/process ended before background task t1 reported; nothing is applied/);
+    await until(() => held("restarted").length === 1);
+    expect(channels).toHaveLength(2);
+    // A later turn whose own task reported is never interrupted for the dead process's task.
+    const later = await turn("run t2");
+    task("task_notification", "t2"); followUp();
+    const result = await later.result;
+    expect([result.status, result.error]).toEqual(["completed", undefined]);
+  });
+
+  it("keeps the guard open through the turn claude takes by itself after a task reports; a stopped task gets none (PO-8, review 215 C2)", async () => {
+    const { repo, task, followUp, turn, settle } = await background();
+    const run = await turn("run t1");
+    task("task_notification", "t1");
+    await settle();
+    expect(run.state.done).toBe(false);
+    // claude's follow-up turn edits a file: that change belongs to the same message.
+    repo.write("follow.txt", "written by claude's follow-up turn\n");
+    followUp();
+    const result = await run.result;
+    expect(result.status).toBe("failed");
+    expect(result.error?.message).toMatch(/follow\.txt/);
+    // A fresh office, as a failed guard leaves its change for the owner.
+    const next = await background();
+    const stopped = await next.turn("run t2");
+    next.task("task_notification", "t2", "stopped");
+    expect((await stopped.result).status).toBe("completed");
+    // A task that reports within its turn gets no follow-up turn, so nothing is held (self-review).
+    expect((await next.made.send("scout", "run q!")).status).toBe("completed");
+    // The owner stops the message during the follow-up turn: it is interrupted, and the next turn waits for that result.
+    const cut = await next.turn("run t4");
+    next.task("task_notification", "t4");
+    await next.made.interrupt("scout");
+    expect((await cut.result).error?.message).toMatch(/claude took after its background work; that turn can't be stopped yet/);
+    const waits = await next.turn("run");
+    await settle();
+    expect(waits.state.done).toBe(false);
+    next.followUp();
+    expect((await waits.result).status).toBe("completed");
+    // The CLI's process ends during the follow-up turn: the turn is not completed.
+    const dies = await next.turn("run t3");
+    next.task("task_notification", "t3");
+    await settle();
+    expect(dies.state.done).toBe(false);
+    next.channels.at(-1)!.onEvent({ type: "closed", data: {} });
+    expect((await dies.result).error?.message).toMatch(/process ended before the turn claude took after its background work ended; nothing is applied/);
+  });
+
+  it("knows a process by its creation time too, and holds a closing turn until teardown ends (PO-8, PO-16)", async () => {
+    let open!: () => void;
+    const gate = new Promise<void>((done) => { open = done; });
+    const { made, listing, turn, held, settle } = await background(gate);
+    const run = await turn("run t1");
+    listing.now = { status: "listed", processes: [{ pid: 700, startTime: 1 }, { pid: 701, startTime: 2, creationTime: "10" }] };
+    await until(() => held("background_work").length === 2);
+    // Same pid and start time, another creation time: another process.
+    listing.now = { status: "listed", processes: [{ pid: 700, startTime: 1 }, { pid: 701, startTime: 2, creationTime: "11" }] };
+    await until(() => held("background_work").length === 3);
+    expect(held("background_work")[2]).toEqual({ tasks: ["t1"], processes: [{ pid: 701, startTime: 2, creationTime: "11" }] });
+    const closing = made.closeSession("scout");
+    await settle();
+    // The guard stays open until the tree's teardown has its outcome.
+    expect(run.state.done).toBe(false);
+    open();
+    await closing;
+    expect(run.state.done).toBe(true);
+  });
+
+  it("ends a hold when the CLI's process ends with its tree not confirmed stopped, and leaves the soldier down (PO-8, PO-15)", async () => {
+    const { made, channels, turn, held } = await background();
+    const run = await turn("run t1");
+    channels[0]!.onEvent({ type: "closed", data: { containmentStopped: false } });
+    const result = await run.result;
+    expect(result.status).toBe("interrupted");
+    expect(result.error?.message).toMatch(/process ended before background task t1 reported/);
+    expect(result.error?.message).toMatch(/containment failed/);
+    expect(held("down")).toHaveLength(1);
+    expect(channels).toHaveLength(1);
+    // The office keeps the soldier down: closing it names what it could not confirm stopped.
+    await expect(offices.splice(offices.indexOf(made), 1)[0]!.close()).rejects.toThrow(/could not be closed/);
   });
 });
 
