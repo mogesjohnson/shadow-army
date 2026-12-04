@@ -214,6 +214,13 @@ it.each([false, true])("reads a missing measurement in the folded tree as missin
   for (const r of unstarted) expect(r).not.toMatch(/no record|—|\s-\s/);
 });
 
+it("names no record, not a dash, in the focus hint when the tree is folded", () => {
+  const folded = text(replayRows(replayTable(110), REPLAY_SCENE, REPLAY, 24))[1];
+  expect(folded).toContain("no record: the records do not hold it");
+  expect(folded).not.toContain("a dash");
+  expect(text(replayRows(replayTable(110), REPLAY_SCENE, REPLAY, 31))[1]).toContain("a dash is something");
+});
+
 it("keeps the way back to live on a narrow focus line", () => {
   expect(text(replayRows(replayTable(80), REPLAY_SCENE, REPLAY, 24))[1]).toContain("esc back to live");
 });

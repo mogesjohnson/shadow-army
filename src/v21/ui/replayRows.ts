@@ -21,7 +21,14 @@ function recorded(view: ArmyView, scene: TableScene): [ArmyView, TableScene] {
   return [{ ...view, soldiers: view.soldiers.map((s) => ({ ...s, tokensK: 0 })) }, { ...scene, cards, briefs, pinned: undefined }];
 }
 
+/** The board shows the dash note on each card; the folded tree says `no record` instead, and the hint names what is on screen. */
 export function replayRows(view: ArmyView, scene: TableScene, replay: Replay, height: number): Row[] {
+  const board = build(view, scene, replay, height, "a dash is something the records do not hold");
+  const dashed = board.some((r) => r.some((g) => g.text.includes(UNKNOWN)));
+  return dashed ? board : build(view, scene, replay, height, "no record: the records do not hold it");
+}
+
+function build(view: ArmyView, scene: TableScene, replay: Replay, height: number, note: string): Row[] {
   const w = view.width, at = safeText(replay.at);
   const [then, past] = recorded(view, scene);
 
@@ -33,7 +40,7 @@ export function replayRows(view: ArmyView, scene: TableScene, replay: Replay, he
   // The way back to live is the last thing a narrow screen gives up.
   const lead: Row = [seg(" focus: pane ", "ac", true), seg(" "), seg(`the table as it was at ${at}`, "in", true)];
   const back = seg(`   ${safeText(scene.hint)}`, "dm");
-  const long: Row = [...lead, seg("   a dash is something the records do not hold ·", "dm"), seg(` ${safeText(scene.hint)}`, "dm")];
+  const long: Row = [...lead, seg(`   ${note} ·`, "dm"), seg(` ${safeText(scene.hint)}`, "dm")];
   const focus = rowWidth(long) <= w ? long : [...fit(lead, Math.min(rowWidth(lead), w - rowWidth([back]))), back];
 
   const { sent, answered, queued } = past.briefs;
