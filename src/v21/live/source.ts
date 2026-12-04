@@ -153,7 +153,10 @@ export function createSource(connect: (wire: Wire) => Office, options: SourceOpt
       inflight.add(soldier); pending.set(soldier, text);
       try {
         // An accepted send shows itself by its turn's first event (wire.event); a refusal rejects before any.
-        return await o.request({ action: "send", soldier, text });
+        const reply = await o.request({ action: "send", soldier, text });
+        // The events come over stdout and the reply over HTTP: a reply that wins the race is still an accepted send.
+        if (!closed && !ended) { accept(soldier); redraw(); }
+        return reply;
       } finally { pending.delete(soldier); inflight.delete(soldier); }
     },
     async answer(soldier, requestId, n) {
