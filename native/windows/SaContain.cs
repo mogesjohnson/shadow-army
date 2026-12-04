@@ -206,6 +206,8 @@ public static class SaContain {
       if(above!=null) { result["reparsePoint"]=true; result["reason"]=above; result["exists"]=false; return result; }
     }
     if(handle==IntPtr.Zero && create) {
+      // CreateDirectory makes one level: a missing folder whose parent is also missing fails with "cannot find the path" (error 3), and the
+      // batch stops there, closed (review 189 C3). The caller lists a folder's parents before it, so each parent is made or checked first.
       var made=new System.Security.AccessControl.RawSecurityDescriptor("O:"+user+FolderRights(user));
       var bytes=new byte[made.BinaryLength]; made.GetBinaryForm(bytes,0); var pin=GCHandle.Alloc(bytes,GCHandleType.Pinned);
       try {
