@@ -639,7 +639,12 @@ export class PostOffice {
       const snapshot: Snapshot = { path: recorded.path, subfolder: dirname(recorded.path), gitDir: recorded.gitDir ?? "", commonDir: this.repo.commonDir };
       try {
         if (!recorded.gitDir) {
-          // A snapshot started but not made: removed as one that timed out (WSP-10).
+          // A snapshot started but not recorded as made: removed as one that timed out (WSP-10). A kill after `worktree add`
+          // leaves a registered worktree, so git removes it first (its entry with it); a folder git doesn't know is deleted (198 C1).
+          if (lstatSync(snapshot.path, { throwIfNoEntry: false })?.isDirectory() && within(realish(root), realish(snapshot.path)) && realish(snapshot.path) !== realish(root)) {
+            await this.unheld();
+            await this.officeGit.run(["worktree", "remove", "--force", "--force", snapshot.path], "snapshot");
+          }
           removeInside(root, snapshot.path);
           this.record({ type: "snapshot", data: { session: id, removed: true, made: false } });
           await this.durable();
