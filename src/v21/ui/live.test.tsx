@@ -7,7 +7,7 @@ import type { OfficeEvent } from "../../v2/postOffice.js";
 import { Live } from "../shadow.js";
 import { approval, armyWith, delivery, opened } from "../live/events.fixture.js";
 import { LOCK_HELD, createSource, type Office, type Wire } from "../live/source.js";
-import { openLive, type LiveModel } from "../live/useLive.js";
+import { HINT, openLive, type LiveModel } from "../live/useLive.js";
 
 const tick = (ms = 80) => new Promise((done) => setTimeout(done, ms));
 const models: LiveModel[] = [];
@@ -47,8 +47,12 @@ describe("T4 live app model", () => {
     const m = memory((c) => (c.action === "approval" ? "request r1 is no longer open" : undefined));
     await m.model.start();
     m.send(opened("iron")); m.send(approval("iron", "r1"));
-    await m.model.answer(3);
-    expect(m.model.scene(110).scene.pinned).toBeUndefined();
+    // Not a failure: no "could not answer" notice, the key hint stays, and the board no longer lists the question.
+    expect(await m.model.answer(3)).toBeUndefined();
+    const { view, scene } = m.model.scene(110);
+    expect(scene.pinned).toBeUndefined();
+    expect(scene.hint).toBe(HINT);
+    expect(view.decisions).toHaveLength(0);
   });
 
   it("another refusal keeps the pin and says why in the hint", async () => {
@@ -151,11 +155,79 @@ describe("T4 live app screen", () => {
     // The fixture replay screen never answers or stops the real office.
     m.send(approval("iron", "r2"));
     stdin.write("r"); await tick();
-    stdin.write("1"); stdin.write("s"); await tick();
+    stdin.write("1"); await tick(300);
+    stdin.write("s"); await tick(300);
     expect(cmd(m.calls, "approval")).toHaveLength(1);
     expect(cmd(m.calls, "interrupt")).toHaveLength(1);
     stdin.write("q");
     await app.waitUntilExit();
     expect(stdin.setRawMode).toHaveBeenLastCalledWith(false);
+  });
+});
+
+describe("review 206 C3: a notice lasts until the next key", () => {
+  it("dismiss brings the key hint back; with no notice it changes nothing", async () => {
+    const m = memory(undefined, () => armyWith("idle"));
+    await m.model.start();
+    m.model.dismiss();
+    expect(m.model.scene(110).scene.hint).toBe(HINT);
+    await m.model.stop();
+    expect(m.model.scene(110).scene.hint).toMatch(/no soldier is working/);
+    m.model.dismiss();
+    expect(m.model.scene(110).scene.hint).toBe(HINT);
+  });
+  it("any key in the app dismisses it", async () => {
+    const m = memory();
+    await m.model.start();
+    const dismiss = vi.spyOn(m.model, "dismiss");
+    const { stdin, stdout, app } = mount(m.model);
+    await tick();
+    stdin.write("x"); await tick(300);
+    expect(dismiss).toHaveBeenCalled();
+    stdin.write("q");
+    await app.waitUntilExit();
+    void stdout;
+  });
+});
+
+function mount(model: LiveModel) {
+  const stdin = Object.assign(new PassThrough(), { isTTY: true, setRawMode: vi.fn(), ref: vi.fn(), unref: vi.fn() });
+  const stdout = Object.assign(new PassThrough(), { isTTY: true, columns: 110, rows: 30 });
+  const out = { text: "" };
+  stdout.on("data", (b: Buffer) => { out.text += b.toString(); });
+  const app = render(<Live model={model} />, { stdin: stdin as never, stdout: stdout as never, exitOnCtrlC: false, patchConsole: false });
+  return { stdin, stdout, app, out };
+}
+
+describe("T5 summary and ledger screens", () => {
+  it("t shows the last delivery's summary and write, t again the ledger, esc leaves; keys 1 and s do nothing there", async () => {
+    const m = memory();
+    await m.model.start();
+    m.send(opened("iron"));
+    m.send({ soldier: "iron", type: "text", data: "working" });
+    m.send(delivery("iron", { inputTokens: 1200, outputTokens: 340, costUsd: 0.41, raw: {} }));
+    const { stdin, app, out } = mount(m.model);
+    await tick();
+    stdin.write("t"); await tick(300);
+    const summary = stripVTControlCharacters(out.text);
+    expect(summary).toContain("toggle added");
+    expect(summary).not.toContain("Kaisel");
+    stdin.write("t"); await tick(300);
+    expect(stripVTControlCharacters(out.text)).toContain("$0.41");
+    stdin.write("1"); stdin.write("s"); await tick(300);
+    expect(cmd(m.calls, "approval")).toHaveLength(0);
+    expect(cmd(m.calls, "interrupt")).toHaveLength(0);
+    stdin.write("q");
+    await app.waitUntilExit();
+  });
+  it("before any delivery the summary says none has come back", async () => {
+    const m = memory();
+    await m.model.start();
+    const { stdin, app, out } = mount(m.model);
+    await tick();
+    stdin.write("t"); await tick(300);
+    expect(stripVTControlCharacters(out.text)).toContain("no answer has come back yet");
+    stdin.write("q");
+    await app.waitUntilExit();
   });
 });
