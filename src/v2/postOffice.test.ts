@@ -9,6 +9,7 @@ import { PassThrough } from "node:stream";
 import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
 import { armyMark, type GitFactory } from "./snapshot.js";
 import { HarnessGit } from "./git/harness.js";
+import { HarnessHold } from "./git/hold.js";
 import { git } from "../workspace/git.js";
 import { Locks } from "../workspace/locks.js";
 import { makeRepo } from "../workspace/testRepo.testutil.js";
@@ -1170,6 +1171,30 @@ describe("M1b-26 harness git and outside snapshots", () => {
     expect(existsSync(state)).toBe(true);
     expect(starts).toBe(1);
   }, 30_000);
+
+  it("unregisters at its recovery a worktree the owner removed outside sa, so its hold doesn't outlive it (review 184 C1)", async () => {
+    const repo = makeRepo(); repos.push(repo);
+    const state = join(repo.dir, ".shadow", "v2", "git-hold.json"), gitDir = join(repo.dir, ".git");
+    const hooksDir = mkdtempSync(join(tmpdir(), "sa-hooks-")), tree = join(mkdtempSync(join(tmpdir(), "sa-gone-")), "snap");
+    // An earlier post office registered a worktree, and the owner then deleted its folder.
+    const earlier = new HarnessHold({ repo: { gitDir, workTree: repo.dir, commonDir: gitDir }, gitFor: (where) => new HarnessGit({ repo: where, hooksDir }), statePath: state, log: () => {} });
+    await earlier.start();
+    await git(repo.dir, ["worktree", "add", "-q", "--detach", tree]);
+    await earlier.register({ gitDir: join(gitDir, "worktrees", "snap"), workTree: tree, commonDir: gitDir });
+    rmSync(tree, { recursive: true, force: true });
+    const events: OfficeEvent[] = [];
+    const office = await PostOffice.prepare({ cwd: repo.dir, credential, roster, onEvent: (event) => events.push(event), channelFactory: factory }); offices.push(office);
+    await office.recover();
+    const hold = events.filter((event) => event.type === "git_hold").map((event) => event.data as { event?: string; held?: boolean; reason?: string });
+    const forgot = hold.findIndex((event) => event.event === "trusted" && /snap removed outside Shadow Army/.test(event.reason ?? ""));
+    expect(forgot).toBeGreaterThan(-1);
+    // The start held on the gone folder; after the recovery unregistered it, the recheck released the hold.
+    expect(hold.slice(0, forgot)).toContainEqual(expect.objectContaining({ event: "held" }));
+    expect(hold.slice(forgot)).toContainEqual(expect.objectContaining({ event: "released" }));
+    expect(hold.slice(forgot).some((event) => event.event === "held" || event.held)).toBe(false);
+    expect((JSON.parse(readFileSync(state, "utf8")) as { repos: unknown[] }).repos).toHaveLength(1);
+    await office.open("scout");
+  }, 60_000);
 
   it("opens a read-only session in a snapshot outside the folder, under the army's mark, and removes it at close", async () => {
     const { repo, office, events } = await setup();

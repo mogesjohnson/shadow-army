@@ -540,6 +540,10 @@ export class PostOffice {
           this.holdStarted = true;
           if (held.held) this.record({ type: "git_hold", data: { held: true, line: held.line } });
         }
+        // Review 184 C1: a registered snapshot or worktree the owner removed outside sa is unregistered (its own audit
+        // row), and what is left checked again; a failed write fails the recovery, so the next open tries again.
+        const after = this.hold!.held ? await this.hold!.forgetMissing() : undefined;
+        if (after?.held) this.record({ type: "git_hold", data: { held: true, line: after.line } });
         await this.finishLast();
         this.recovered = true;
       } catch (error) {

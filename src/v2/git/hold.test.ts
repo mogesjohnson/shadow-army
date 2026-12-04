@@ -321,6 +321,29 @@ describe("a new registration's pointers, overlap and record (C15, C16, C17)", ()
     expect(held).toMatchObject({ held: true, files: expect.arrayContaining([expect.stringMatching(/snap$/), expect.stringMatching(/other$/)]) });
   }, 60_000);
 
+  it("unregisters at recovery only the registered trees removed outside sa, then checks what is left (review 184 C1)", async () => {
+    const { base, repo, open, events } = setup(), hold = open();
+    await hold.start();
+    const snap = worktree(base, repo), other = worktree(base, repo, "other");
+    await hold.register(snap);
+    await hold.register(other);
+    rmSync(snap.workTree, { recursive: true, force: true }); // the owner removed it outside sa: no removal recorded
+    const undo = plantChange(repo, "config");
+    const again = open();
+    expect(await again.start()).toMatchObject({ held: true, files: expect.arrayContaining([".git/config", expect.stringMatching(/snap$/)]) });
+    // Only the missing tree goes; the change to what is left still holds, and the present tree stays registered.
+    expect(await again.forgetMissing()).toMatchObject({ held: true, files: [".git/config"] });
+    expect(events.some((event) => event.event === "trusted" && /snap removed outside Shadow Army/.test(event.reason ?? ""))).toBe(true);
+    undo();
+    expect(await again.check()).toEqual({ held: false });
+    expect(await again.forgetMissing()).toBeUndefined(); // nothing else is gone: nothing to do
+    rmSync(other.workTree, { recursive: true, force: true });
+    expect(await again.check()).toMatchObject({ held: true, files: [expect.stringMatching(/other$/)] }); // still registered until recovery
+    // And after a restart, the record no longer names the forgotten tree.
+    expect(await again.forgetMissing()).toEqual({ held: false });
+    expect(await open().start()).toEqual({ held: false });
+  }, 60_000);
+
   it("keeps the saved baseline when a clean start finds a bad pointer, so restoring it alone releases nothing (C22)", async () => {
     const { base, repo, open } = setup(), hold = open();
     await hold.start();
