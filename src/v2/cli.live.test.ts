@@ -1,0 +1,219 @@
+import { PassThrough } from "node:stream";
+import { Command } from "commander";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { registerLiveCommand, TRUST_ANSWER, TRUST_QUESTION } from "./cli.js";
+
+// Limits of this file (V9): `sa live` runs against a fake stdin and a fake OfficeClient. No real post office
+// (T5 gives it the trust card), no real TTY, no macOS. Ctrl+C is `process.emit("SIGINT")`.
+const fake = vi.hoisted(() => ({ request: vi.fn<(command: Record<string, unknown>) => Promise<unknown>>(), close: vi.fn(async () => {}) }));
+vi.mock("./client.js", () => ({ OfficeClient: class { request = fake.request; close = fake.close; } }));
+
+const H = (digit: string) => digit.repeat(64);
+const card = (...hashes: string[]) => ({ trust: { rows: [
+  ...hashes.map((hash, i) => ({ kind: "file", name: `file${i}.md`, state: "new", hash })),
+  { kind: "soldier", name: "scout", cli: "claude", model: "opus", autonomy: "full" },
+] } });
+const DONE = { status: "completed", text: "all done", refusal: false };
+
+let stdin: PassThrough;
+let stdout: string;
+let stderr: string;
+let logs: string[];
+let errors: string[];
+const realStdin = Object.getOwnPropertyDescriptor(process, "stdin")!;
+const originalExitCode = process.exitCode;
+beforeEach(() => {
+  stdin = new PassThrough(); stdout = ""; stderr = ""; logs = []; errors = [];
+  Object.defineProperty(process, "stdin", { value: stdin, configurable: true });
+  vi.spyOn(process.stdout, "write").mockImplementation((chunk: unknown) => { stdout += String(chunk); return true; });
+  vi.spyOn(process.stderr, "write").mockImplementation((chunk: unknown) => { stderr += String(chunk); return true; });
+  vi.spyOn(console, "log").mockImplementation((...args: unknown[]) => { logs.push(args.join(" ")); });
+  vi.spyOn(console, "error").mockImplementation((...args: unknown[]) => { errors.push(args.join(" ")); });
+});
+afterEach(() => {
+  Object.defineProperty(process, "stdin", realStdin);
+  process.exitCode = originalExitCode;
+  vi.restoreAllMocks(); fake.request.mockReset(); fake.close.mockClear();
+});
+
+/** `vi.waitFor` with a longer budget: the owner's machine is slow under load. */
+const until = (check: () => void) => vi.waitFor(check, { timeout: 10_000 });
+const commands = () => fake.request.mock.calls.map(([command]) => command);
+const actions = () => commands().map((command) => command.action);
+/** An office that answers `open` and `send` with the queued cards first, then cleanly; `trust` goes to `trust`. */
+function office(queued: { open?: unknown[]; send?: unknown[] } = {}, trust: () => Promise<unknown> = async () => ({})) {
+  const left = { open: [...(queued.open ?? [])], send: [...(queued.send ?? [])] };
+  fake.request.mockImplementation(async (command) => {
+    if (command.action === "trust") return trust();
+    const next = command.action === "open" || command.action === "send" ? left[command.action].shift() : undefined;
+    return next ?? (command.action === "send" ? DONE : {});
+  });
+}
+const run = (...args: string[]) => { const program = new Command(); registerLiveCommand(program); return program.parseAsync(["node", "sa", "live", ...args]); };
+const cards = (shown: () => string = () => stdout) => shown().split(TRUST_QUESTION).length - 1;
+/** Waits until the nth card is on screen, then types `line`. */
+const answerCard = async (n: number, line: string, shown?: () => string) => { await until(() => expect(cards(shown)).toBe(n)); stdin.write(`${line}\n`); };
+const ctrlC = () => process.emit("SIGINT");
+
+describe("sa live asks the trust question", () => {
+  it("before the soldier opens: records the typed answer, then opens and sends the single task", async () => {
+    office({ open: [card(H("a"), H("b"))] });
+    const running = run("scout", "do", "it");
+    await answerCard(1, TRUST_ANSWER);
+    await running;
+    expect(commands()).toEqual([{ action: "open", soldier: "scout" }, { action: "trust", hashes: [H("a"), H("b")] }, { action: "open", soldier: "scout" }, { action: "send", soldier: "scout", text: "do it" }]);
+    expect(logs).toEqual(["all done"]);
+    expect(process.exitCode).toBe(originalExitCode);
+  });
+
+  it("with --json keeps the card and its question on stderr, so stdout holds only the result", async () => {
+    office({ send: [card(H("a"))] });
+    const running = run("scout", "task", "--json");
+    await answerCard(1, TRUST_ANSWER, () => stderr);
+    await running;
+    expect(stderr).toContain(TRUST_QUESTION);
+    expect(stdout).not.toContain(TRUST_QUESTION);
+    expect(JSON.parse(logs.join("\n"))).toEqual(DONE);
+  });
+
+  it("in the interactive form: a card at send time takes the next typed line as its answer, then the task goes through", async () => {
+    office({ send: [card(H("a"))] });
+    const running = run("scout");
+    await until(() => expect(actions()).toEqual(["open"]));
+    stdin.write("hello\n");
+    await answerCard(1, TRUST_ANSWER);
+    await until(() => expect(logs).toEqual(["all done"]));
+    stdin.write("/exit\n");
+    await running;
+    expect(actions()).toEqual(["open", "send", "trust", "send"]);
+    expect(commands().filter((command) => command.action === "send")).toEqual([{ action: "send", soldier: "scout", text: "hello" }, { action: "send", soldier: "scout", text: "hello" }]);
+    expect(process.exitCode).toBe(originalExitCode);
+  });
+
+  it("shows a second card with only its own hashes when the roster changed after the first answer", async () => {
+    office({ open: [card(H("a"), H("b")), card(H("c"))] });
+    const running = run("scout", "task");
+    await answerCard(1, TRUST_ANSWER);
+    await answerCard(2, TRUST_ANSWER);
+    await running;
+    expect(commands().filter((command) => command.action === "trust").map((command) => command.hashes)).toEqual([[H("a"), H("b")], [H("c")]]);
+    expect(actions().slice(-2)).toEqual(["open", "send"]);
+  });
+
+  it("with a refused answer starts nothing, and exits 1", async () => {
+    office({ open: [card(H("a"))] });
+    const running = run("scout", "task");
+    await answerCard(1, "Not now");
+    await running;
+    expect(actions()).toEqual(["open"]);
+    expect(errors.join("\n")).toContain("you chose Not now");
+    expect(process.exitCode).toBe(1);
+  });
+
+  it("with a rejected trust request ends with its error, repeats nothing, and exits 1", async () => {
+    office({ open: [card(H("a"))] }, async () => { throw new Error("the trust record can't be written: EACCES"); });
+    const running = run("scout", "task");
+    await answerCard(1, TRUST_ANSWER);
+    await running;
+    expect(actions()).toEqual(["open", "trust"]);
+    expect(errors.join("\n")).toContain("EACCES");
+    expect(process.exitCode).toBe(1);
+  });
+});
+
+describe("sa live when stdin closes mid-question", () => {
+  it("accepts nothing at the card of a single task, and exits 1", async () => {
+    office({ open: [card(H("a"))] });
+    const running = run("scout", "task");
+    await until(() => expect(cards()).toBe(1));
+    stdin.end();
+    await running;
+    expect(actions()).toEqual(["open"]);
+    expect(errors.join("\n")).toContain("input ended before an answer");
+    expect(process.exitCode).toBe(1);
+  });
+
+  it("accepts nothing at a send-time card of the interactive form, and exits 1", async () => {
+    office({ send: [card(H("a"))] });
+    const running = run("scout");
+    await until(() => expect(actions()).toEqual(["open"]));
+    stdin.write("hello\n");
+    await until(() => expect(cards()).toBe(1));
+    stdin.end();
+    await running;
+    expect(actions()).toEqual(["open", "send"]);
+    expect(errors.join("\n")).toContain("input ended before an answer");
+    expect(process.exitCode).toBe(1);
+  });
+});
+
+describe("sa live when Ctrl+C comes", () => {
+  it.each(["open", "send"] as const)("at the %s card: nothing is recorded or started, and it exits 130 (review 213 C1)", async (stage) => {
+    office({ [stage]: [card(H("a"))] });
+    const running = run("scout", "task");
+    await until(() => expect(cards()).toBe(1));
+    ctrlC();
+    await running;
+    expect(actions()).toEqual(stage === "open" ? ["open"] : ["open", "send"]);
+    expect(process.exitCode).toBe(130);
+  });
+
+  it.each(["open", "send"] as const)("while the %s card's trust request is in flight: no interrupt, no replay, exit 130 (C2)", async (stage) => {
+    let settle!: () => void;
+    office({ [stage]: [card(H("a"))] }, () => new Promise((resolve) => { settle = () => resolve({}); }));
+    const running = run("scout", "task");
+    await answerCard(1, TRUST_ANSWER);
+    await until(() => expect(actions()).toContain("trust"));
+    ctrlC();
+    settle();
+    await running;
+    expect(actions()).toEqual(stage === "open" ? ["open", "trust"] : ["open", "send", "trust"]);
+    expect(process.exitCode).toBe(130);
+  });
+
+  it("at a send-time card of the interactive form: the card is not answered, nothing is recorded, the session goes on, and it exits 130", async () => {
+    office({ send: [card(H("a"))] });
+    const running = run("scout");
+    await until(() => expect(actions()).toEqual(["open"]));
+    stdin.write("hello\n");
+    await until(() => expect(cards()).toBe(1));
+    ctrlC();
+    await until(() => expect(errors.join("\n")).toContain("it was interrupted"));
+    stdin.write("/exit\n");
+    await running;
+    expect(actions()).toEqual(["open", "send"]);
+    expect(process.exitCode).toBe(130);
+  });
+
+  it("while the send is in flight, before its card: the interrupt is sent and the card that follows is declined, exit 130", async () => {
+    let reply!: () => void;
+    fake.request.mockImplementation(async (command) => command.action === "send" ? new Promise((resolve) => { reply = () => resolve(card(H("a"))); }) : {});
+    const running = run("scout", "task");
+    await until(() => expect(actions()).toEqual(["open", "send"]));
+    ctrlC();
+    reply();
+    await running;
+    expect(actions()).toEqual(["open", "send", "interrupt"]);
+    expect(errors.join(" ")).toContain("it was interrupted");
+    expect(process.exitCode).toBe(130);
+  });
+
+  it("while the accepted task runs: the interrupt is sent, because the card no longer waits (C2)", async () => {
+    let finish!: () => void;
+    let sends = 0;
+    office({ send: [card(H("a"))] });
+    const answers = fake.request.getMockImplementation()!;
+    fake.request.mockImplementation((command) => command.action === "send" && ++sends === 2
+      ? new Promise((resolve) => { finish = () => resolve({ status: "interrupted", text: "", refusal: false, error: { kind: "other", message: "stopped" } }); })
+      : answers(command));
+    const running = run("scout", "task");
+    await answerCard(1, TRUST_ANSWER);
+    await until(() => expect(actions()).toEqual(["open", "send", "trust", "send"]));
+    ctrlC();
+    await until(() => expect(actions().at(-1)).toBe("interrupt"));
+    finish();
+    await running;
+    expect(commands().at(-1)).toEqual({ action: "interrupt", soldier: "scout" });
+    expect(process.exitCode).toBe(1);
+  });
+});
