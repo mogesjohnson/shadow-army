@@ -1,0 +1,174 @@
+import { describe, expect, it } from "vitest";
+import type { OfficeEvent } from "../../v2/postOffice.js";
+import { ARMY_CLOSED, TURN, approval, armyWith, delivery, opened } from "./events.fixture.js";
+import { NEAR_TOKENS, dropDecision, emptyFold, fold, noteSend, stateOf, toView, withArmy, type FoldState } from "./fold.js";
+
+const run = (events: OfficeEvent[], from: FoldState = withArmy(emptyFold(), ARMY_CLOSED)) => events.reduce((s, e) => fold(s, e), from);
+const stateOfId = (s: FoldState, id: string) => toView(s, 100).view.soldiers.find((x) => x.id === id)!;
+
+describe("army and soldier states", () => {
+  it("lists every soldier from army(), not started", () => {
+    const v = toView(withArmy(emptyFold(), ARMY_CLOSED), 100).view;
+    expect(v.soldiers.map((x) => [x.id, x.state, x.host])).toEqual([["iron", "off", "claude"], ["igris", "off", "codex"]]);
+    expect(v.soldiers[0]!.tag).toBe("Ir");
+  });
+  it("opened -> idle; tool call -> work; turn end -> idle", () => {
+    let s = run([opened("iron")]);
+    expect(stateOfId(s, "iron").state).toBe("idle");
+    s = run([{ soldier: "iron", type: "tool_call", data: { name: "Edit" } }], s);
+    expect(stateOfId(s, "iron")).toMatchObject({ state: "work", task: "Edit" });
+    s = run([{ soldier: "iron", type: "turn_end", data: { status: "completed" } }], s);
+    expect(stateOfId(s, "iron").state).toBe("idle");
+  });
+  it("context at the bar reads as near, from usage events and turn_end", () => {
+    const s = run([opened("iron"), { soldier: "iron", type: "usage", data: { scope: "main", contextTokens: NEAR_TOKENS } }]);
+    expect(stateOfId(s, "iron")).toMatchObject({ state: "near", tokensK: 150 });
+    expect(stateOfId(run([opened("iron"), { soldier: "iron", type: "usage", data: { scope: "auxiliary", contextTokens: 999_999 } }]), "iron").state).toBe("idle");
+  });
+  it("an approval is wait until the turn ends; the decision carries the tool and command", () => {
+    const s = run([opened("iron"), approval("iron")]);
+    expect(stateOfId(s, "iron").state).toBe("wait");
+    expect(toView(s, 100).view.decisions).toEqual([{ id: "r1", soldier: "iron", question: "Run Bash? npm run lint -- --fix", answers: ["1 yes", "2 yes, and don't ask again", "3 no"] }]);
+    expect(toView(s, 100).messages.at(-1)).toMatchObject({ from: "iron", to: "you", kind: "ask", status: "waiting" });
+    const done = run([{ soldier: "iron", type: "turn_end", data: {} }], s);
+    expect(stateOfId(done, "iron").state).toBe("idle");
+    expect(toView(done, 100).view.decisions).toEqual([]);
+    expect(toView(done, 100).messages.at(-1)!.status).toBe("answered");
+  });
+  it("answering a decision drops it; a repeated approval is not listed twice", () => {
+    let s = run([opened("iron"), approval("iron"), approval("iron")]);
+    expect(s.decisions).toHaveLength(1);
+    s = dropDecision(s, "iron", "r1");
+    expect(s.decisions).toEqual([]);
+    expect(stateOfId(s, "iron").state).toBe("idle");
+    expect(dropDecision(s, "iron", "nope")).toBe(s);
+  });
+  it("down, then restarted; session_closed and shutdown -> off", () => {
+    let s = run([opened("iron"), { soldier: "iron", type: "down", data: { reason: "3 crashes within 10 minutes" } }]);
+    expect(stateOfId(s, "iron")).toMatchObject({ state: "down", task: "3 crashes within 10 minutes" });
+    s = run([{ soldier: "iron", type: "restarted", data: { attempt: 1 } }], s);
+    expect(stateOfId(s, "iron").state).toBe("idle");
+    expect(stateOfId(run([{ soldier: "iron", type: "session_closed", data: {} }], s), "iron").state).toBe("off");
+    expect(stateOfId(run([{ type: "shutdown", data: {} }], s), "iron").state).toBe("off");
+  });
+  it("shows prep, cold and start nowhere: stateOf has no event for them", () => {
+    expect(stateOf({ id: "a", name: "A", cli: "c", model: "m", life: "idle", tokens: 0, task: "" }, false)).toBe("idle");
+  });
+});
+
+describe("simulations", () => {
+  it("stream dies: closed without turn_end -> down, and its question goes", () => {
+    const s = run([opened("iron"), approval("iron"), { soldier: "iron", type: "closed", data: { code: 1 } }]);
+    expect(stateOfId(s, "iron").state).toBe("down");
+    expect(s.decisions).toEqual([]);
+  });
+  it("rate_limit shows the reset time as err; the next turn clears it", () => {
+    let s = run([opened("iron"), { soldier: "iron", type: "error", data: { kind: "rate_limit", message: "slow down", resetAt: "15:00" } }]);
+    expect(stateOfId(s, "iron")).toMatchObject({ state: "err", task: "rate limited, resets 15:00" });
+    s = noteSend(s, "iron", "again"); // the office logs turn_started but never emits it: the send begins the turn
+    expect(stateOfId(s, "iron").state).toBe("work");
+  });
+  it("the first stream event of an unsent turn clears a handoff fault and its card", () => {
+    let s = run([opened("iron"), { soldier: "iron", type: "error", data: { kind: "context_overflow", message: "context full" } }, delivery("iron")]);
+    expect(stateOfId(s, "iron").state).toBe("ready");
+    s = run([{ soldier: "iron", type: "thinking", data: "hm" }], s);
+    expect(stateOfId(s, "iron").state).toBe("work");
+    expect(s.handoffs).toEqual([]);
+  });
+  it("down then a late interrupted delivery or turn_end keeps down and its reason (real order)", () => {
+    const down = run([opened("iron"), { soldier: "iron", type: "tool_call", data: { name: "Edit" } }, { soldier: "iron", type: "down", data: { reason: "3 crashes within 10 minutes" } }]);
+    for (const late of [delivery("iron", undefined, "interrupted"), { soldier: "iron", type: "turn_end", data: { status: "interrupted" } }]) {
+      expect(stateOfId(run([late], down), "iron")).toMatchObject({ state: "down", task: "3 crashes within 10 minutes" });
+    }
+    const closed = run([opened("iron"), { soldier: "iron", type: "closed", data: { reason: { kind: "transport", message: "stdout ended" } } }, delivery("iron", undefined, "interrupted")]);
+    expect(stateOfId(closed, "iron")).toMatchObject({ state: "down", task: "stdout ended" });
+    expect(closed.answered).toBe(1);
+  });
+  it("a closed reason that is a NativeError object shows its message, not unknown", () => {
+    const s = run([opened("iron"), { soldier: "iron", type: "closed", data: { reason: { kind: "other" } } }]);
+    expect(stateOfId(s, "iron").task).toBe("other");
+  });
+  it("login_needed -> auth; transport and other -> err; context_overflow -> handoff ready with a card", () => {
+    const err = (kind: string) => stateOfId(run([opened("iron"), { soldier: "iron", type: "error", data: { kind, message: "m" } }]), "iron").state;
+    expect(err("login_needed")).toBe("auth");
+    expect(err("transport")).toBe("err");
+    expect(err("other")).toBe("err");
+    expect(err("brand_new_kind")).toBe("err");
+    const s = run([opened("iron"), { soldier: "iron", type: "usage", data: { scope: "main", contextTokens: 181_000 } }, { soldier: "iron", type: "error", data: { kind: "context_overflow", message: "context full" } }]);
+    expect(stateOfId(s, "iron").state).toBe("ready");
+    expect(toView(s, 100).view.handoffs).toEqual([{ soldier: "iron", tokensK: 181, summary: "context full" }]);
+  });
+  it("a retry notice is not an error", () => {
+    const s = run([opened("iron"), { soldier: "iron", type: "text", data: "x" }, { soldier: "iron", type: "notice", data: { kind: "retry", message: "retrying" } }]);
+    expect(stateOfId(s, "iron").state).toBe("work");
+  });
+  it("late events for a closed or unknown soldier are dropped", () => {
+    const closed = run([opened("iron"), { soldier: "iron", type: "session_closed", data: {} }]);
+    const late = run([approval("iron"), { soldier: "iron", type: "tool_call", data: { name: "Edit" } }, delivery("iron", { costUsd: 5 }), approval("ghost")], closed);
+    expect(late).toEqual(closed);
+    expect(stateOfId(late, "iron").state).toBe("off");
+  });
+  it("army() wins over folded state", () => {
+    const s = run([opened("iron"), approval("iron"), { soldier: "iron", type: "usage", data: { scope: "main", contextTokens: 90_000 } }]);
+    const idle = withArmy(s, armyWith("idle"));
+    expect(idle.decisions).toEqual([]);
+    expect(stateOfId(idle, "iron").state).toBe("idle");
+    expect(stateOfId(idle, "iron").tokensK).toBe(90);
+    expect(stateOfId(withArmy(s, armyWith("closed")), "iron")).toMatchObject({ state: "off", tokensK: 0 });
+    expect(stateOfId(withArmy(s, armyWith("down")), "iron").state).toBe("down");
+    expect(withArmy(s, armyWith("working")).decisions).toHaveLength(1);
+    expect(withArmy(s, "garbage")).toBe(s);
+    expect(withArmy(s, [{ key: "only", cli: "claude", state: "idle" }]).soldiers.map((x) => x.id)).toEqual(["only"]);
+  });
+  it("other CLIs with missing fields show unknown and do not throw", () => {
+    const events: OfficeEvent[] = [
+      opened("igris"),
+      { soldier: "igris", type: "approval", data: {} },
+      { soldier: "igris", type: "approval", data: { request_id: 7, request: "x" } },
+      { soldier: "igris", type: "tool_call", data: null },
+      { soldier: "igris", type: "usage", data: "weird" },
+      { soldier: "igris", type: "error", data: undefined },
+      { soldier: "igris", type: "delivery", data: { state: "answered" } },
+      { soldier: "igris", type: "turn_end", data: 5 },
+      { soldier: "grok", type: "text", data: undefined },
+    ];
+    const s = run(events);
+    expect(s.soldiers.find((x) => x.id === "igris")).toBeDefined();
+    const q = run([opened("igris"), { soldier: "igris", type: "approval", data: {} }]).decisions[0]!.question;
+    expect(q).toBe("Run unknown?");
+    expect(run([opened("igris"), { soldier: "igris", type: "error", data: undefined }]).soldiers.find((x) => x.id === "igris")!.fault!.note).toContain("unknown");
+    expect(withArmy(emptyFold(), [{ key: "z" }]).soldiers[0]).toMatchObject({ cli: "unknown", model: "unknown", name: "z" });
+  });
+  it("text from a soldier is made safe", () => {
+    const s = run([opened("iron"), approval("iron", "r1", "Bash", { command: "rm\u202E -rf\u001b[2J" })]);
+    expect(s.decisions[0]!.question).toBe("Run Bash? rm<U+202E> -rf<U+001B>[2J");
+  });
+});
+
+describe("briefs and messages", () => {
+  it("sums only the costs the CLI reported", () => {
+    const s = run(TURN, noteSend(run([]), "iron", "add the dark-mode toggle"));
+    expect(toView(s, 100).briefs).toEqual({ sent: 1, answered: 1, queued: 0, costUsd: 0.41 });
+    expect(toView(s, 100).messages.at(-1)).toMatchObject({ from: "iron", to: "monarch", kind: "summary", status: "answered", text: "summary · toggle added" });
+    const two = run([delivery("iron", { costUsd: 0.1 }), delivery("iron", { costUsd: 0.25 })], s);
+    expect(toView(two, 100).briefs.costUsd).toBeCloseTo(0.76);
+  });
+  it("leaves cost out when none was reported, and never adds an estimate", () => {
+    const none = run([opened("iron"), delivery("iron")]);
+    expect("costUsd" in toView(none, 100).briefs).toBe(false);
+    const est = run([opened("iron"), delivery("iron", { costUsd: 9, costSource: "native_cli_estimate" })]);
+    expect("costUsd" in toView(est, 100).briefs).toBe(false);
+    expect(toView(est, 100).briefs.answered).toBe(1);
+  });
+  it("an interrupted delivery is delivered, not answered; noteSend records a brief", () => {
+    const s = noteSend(run([opened("iron"), delivery("iron", undefined, "interrupted")]), "iron", "review the toggle", "14:31:02");
+    expect(toView(s, 100).messages.map((m) => [m.kind, m.status])).toEqual([["summary", "delivered"], ["brief", "delivered"]]);
+    expect(toView(s, 100).briefs.sent).toBe(1);
+  });
+  it("keeps the last 200 messages and carries width and ascii", () => {
+    let s = run([opened("iron")]);
+    for (let i = 0; i < 230; i++) s = noteSend(s, "iron", `b${i}`);
+    expect(s.messages).toHaveLength(200);
+    expect(toView(s, 72, true).view).toMatchObject({ width: 72, ascii: true });
+  });
+});
