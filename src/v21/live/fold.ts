@@ -4,8 +4,11 @@ import type { OfficeEvent } from "../../v2/postOffice.js";
 import type { ArmyView, Briefs, Colour, Decision, HandoffCard, Message, Soldier, SoldierState } from "../ui/model.js";
 import { safeText } from "../ui/model.js";
 
-/** Context tokens from which a working or idle soldier reads as "near handoff" (no event carries the window, so a fixed bar). */
+/** The window assumed when no event or army() row reports one (C3: none does today). */
+const DEFAULT_WINDOW = 200_000;
+/** Context tokens from which a working or idle soldier reads as "near handoff" in the default window: 75% of it. A soldier whose window is reported uses 75% of that. */
 export const NEAR_TOKENS = 150_000;
+const nearOf = (window: number | undefined): number => (window === undefined ? NEAR_TOKENS : Math.round(window * (NEAR_TOKENS / DEFAULT_WINDOW)));
 const MAX_MESSAGES = 200;
 const UNKNOWN = "unknown";
 const COLOURS: Colour[] = ["s1", "s2", "s3", "s4", "s5", "s6", "s7", "s8"];
@@ -21,6 +24,8 @@ export interface FoldSoldier {
   /** The session the soldier's `opened` event named; events after `session_closed` are dropped. */
   session?: string;
   tokens: number;
+  /** The model's context window, when a usage event or army() reported it. */
+  window?: number;
   task: string;
   fault?: Fault;
   /** Why the soldier is down, when it is. */
@@ -90,11 +95,12 @@ export function withArmy(s: FoldState, army: unknown): FoldState {
     const a = obj(raw); const id = str(a?.key) ?? str(a?.id);
     if (!a || !id) continue;
     const old = find(s, id);
+    const window = num(a.contextWindow) || undefined;
     const life: Life = a.state === "down" ? "down" : a.state === "working" ? "work" : a.state === "idle" ? "idle" : "closed";
     const keep = old && life !== "closed" ? old : undefined;
     soldiers.push({
       id, name: text(a.name ?? id, 24), cli: text(a.cli, 24), model: text(a.model, 40), life,
-      tokens: keep?.tokens ?? 0, task: keep && life === "work" ? keep.task : "",
+      tokens: keep?.tokens ?? 0, ...(window ?? keep?.window ? { window: window ?? keep!.window } : {}), task: keep && life === "work" ? keep.task : "",
       ...(keep?.session ? { session: keep.session } : {}),
       ...(keep?.fault && life !== "idle" ? { fault: keep.fault } : {}),
       ...(life === "down" ? { reason: keep?.reason ?? UNKNOWN } : {}),
@@ -147,7 +153,8 @@ export function fold(s: FoldState, ev: OfficeEvent, at = "--:--:--"): FoldState 
     case "tool_result": return patch(s, id, { task: "" });
     case "usage": {
       const d = obj(data); const t = num(d?.contextTokens);
-      return d?.scope === "main" && t !== undefined ? patch(s, id, { tokens: t }) : s;
+      const w = num(d?.contextWindow);
+      return d?.scope === "main" && t !== undefined ? patch(s, id, { tokens: t, ...(w ? { window: w } : {}) }) : s;
     }
     case "approval": {
       const rid = str(obj(data)?.request_id);
@@ -158,7 +165,8 @@ export function fold(s: FoldState, ev: OfficeEvent, at = "--:--:--"): FoldState 
     }
     case "error": {
       const f = fault(data);
-      const n = without(patch(s, id, { fault: f }), id, "delivered");
+      // C1: a mid-turn error does not end the turn, so an open question stays; turn_end, delivery or down close it.
+      const n = patch(s, id, { fault: f });
       return f.kind === "handoff"
         ? { ...n, handoffs: [...n.handoffs.filter((h) => h.soldier !== id), { soldier: id, tokensK: Math.round(me.tokens / 1000), summary: f.note }] } : n;
     }
@@ -193,7 +201,7 @@ export function stateOf(x: FoldSoldier, waiting: boolean): SoldierState {
   if (x.fault?.kind === "err") return "err";
   if (x.fault?.kind === "handoff") return "ready";
   if (waiting) return "wait";
-  if (x.tokens >= NEAR_TOKENS) return "near";
+  if (x.tokens >= nearOf(x.window)) return "near";
   return x.life === "work" ? "work" : "idle";
 }
 

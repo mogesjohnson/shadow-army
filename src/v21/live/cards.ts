@@ -6,7 +6,7 @@ import type { Seg } from "../ui/layout.js";
 import { safeText } from "../ui/model.js";
 import type { LiveView } from "./fold.js";
 
-/** No event carries the model's window, so the card's gauge uses one fixed bar, as fold.ts's NEAR_TOKENS does. */
+/** The gauge's bar when no event reports the model's window (C3: no post office event or army() row carries one today, so this is what runs); a `usage` event with a `contextWindow` replaces it for that soldier. */
 export const WINDOW_TOKENS = 200_000;
 const UNKNOWN = "unknown";
 const MAX_TOOLS = 8;
@@ -21,6 +21,8 @@ export interface CardSoldier {
   turnStart?: number;
   tools: Tool[];
   tokens?: number;
+  /** The model's context window in tokens, when a usage event reported it. */
+  window?: number;
   /** A retry, cold-start or down line, in the order of its priority below. */
   retry?: string;
   cold: boolean;
@@ -113,7 +115,8 @@ export function foldCards(s: CardsState, ev: OfficeEvent, now: number, at = "--:
     }
     case "usage": {
       const d = obj(data); const t = num(d?.contextTokens);
-      return d?.scope === "main" && t !== undefined ? patch(s, id, { tokens: t }) : s;
+      const w = num(d?.contextWindow);
+      return d?.scope === "main" && t !== undefined ? patch(s, id, { tokens: t, ...(w ? { window: w } : {}) }) : s;
     }
     case "notice": {
       const d = obj(data);
@@ -130,7 +133,8 @@ export function foldCards(s: CardsState, ev: OfficeEvent, now: number, at = "--:
       const a = { soldier: id, requestId: rid, tool: text(req?.tool_name, 30), command: shown ? safeText(shown).replace(/<U\+000A>/g, " ⏎ ") : UNKNOWN, atMs: now, at };
       return { ...noteTurn(s, id, now), approvals: [...s.approvals, a] };
     }
-    case "error": return endTurn(patch(s, id, { retry: undefined }), id);
+    // C1: a mid-turn error (one unparseable line) is not the turn's end; only turn_end, delivery or down end it, so the pin stays.
+    case "error": return patch(s, id, { retry: undefined });
     case "turn_end": {
       const t = num(obj(data)?.contextTokens);
       return endTurn(t !== undefined ? patch(s, id, { tokens: t }) : s, id);
@@ -157,7 +161,7 @@ function cardOf(x: CardSoldier, role: string, now: number): TableCard {
     ...(x.turnStart !== undefined ? { elapsed: elapsed(x.turnStart, now) } : {}),
     ...(tool ? { tool } : {}),
     ...(note ? { note } : {}),
-    ...(x.tokens !== undefined ? { windowPct: Math.min(100, Math.round((x.tokens / WINDOW_TOKENS) * 100)) } : {}),
+    ...(x.tokens !== undefined ? { windowPct: Math.min(100, Math.round((x.tokens / (x.window ?? WINDOW_TOKENS)) * 100)) } : {}),
   };
 }
 

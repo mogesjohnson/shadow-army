@@ -157,3 +157,30 @@ describe("clock", () => {
     expect(scene(s, T0 + 3_000).cards.iron!.elapsed).toBe("0:03");
   });
 });
+
+describe("review 202 C1-C3", () => {
+  const err: OfficeEvent = { soldier: "iron", type: "error", data: { kind: "transport", message: "unparseable line" } };
+  it("C1: a mid-turn error keeps the turn and the pin; only turn_end, delivery or down end them", () => {
+    const s = run([opened("iron"), call({ id: "t1", name: "Bash" }), approval("iron"), err]);
+    expect(s.approvals).toHaveLength(1);
+    expect(scene(s, T0 + 5000).cards.iron).toMatchObject({ elapsed: "0:05", tool: "Bash" });
+    expect(scene(s).pinned).toBeDefined();
+    expect(run([delivery("iron")], s).approvals).toEqual([]);
+  });
+  it("C2: a late tool_call, approval or usage does not revive a soldier that went down", () => {
+    const down = run([opened("iron"), { soldier: "iron", type: "down", data: { reason: "x" } }]);
+    const late = run([call({ id: "t9", name: "Edit" }), approval("iron", "r9"), { soldier: "iron", type: "usage", data: { scope: "main", contextTokens: 90_000 } }], down);
+    expect(late).toEqual(down);
+  });
+  it("C2: session_closed removes the card and its pinned approval", () => {
+    const s = run([opened("iron"), opened("igris"), approval("iron"), approval("igris", "r2"), { soldier: "iron", type: "session_closed", data: {} }]);
+    expect(s.soldiers.map((x) => x.id)).toEqual(["igris"]);
+    expect(s.approvals.map((a) => a.soldier)).toEqual(["igris"]);
+  });
+  it("C3: a usage event's contextWindow sets that soldier's gauge; without one the 200k default stands", () => {
+    const use = (w?: number): OfficeEvent => ({ soldier: "iron", type: "usage", data: { scope: "main", contextTokens: 200_000, ...(w ? { contextWindow: w } : {}) } });
+    expect(scene(run([opened("iron"), use()])).cards.iron!.windowPct).toBe(100);
+    expect(scene(run([opened("iron"), use(1_000_000)])).cards.iron!.windowPct).toBe(20);
+    expect(scene(run([opened("iron"), use(1_000_000), use()])).cards.iron!.windowPct).toBe(20);
+  });
+});
