@@ -6,7 +6,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { HarnessGit } from "./git/harness.js";
 import {
   armyMark, beginTurn, closeSnapshot, discardWrites, findWrites, FOLDER_FILE, ignoredEntries, openSnapshot, removeInside, removeSnapshot,
-  snapshotSubfolder, sweepOrphans, validateSnapshotRoot, within, type FolderFacts, type GitFactory, type Orphan,
+  parseWorktrees, snapshotSubfolder, sweepOrphans, validateSnapshotRoot, within, type FolderFacts, type GitFactory, type Orphan,
 } from "./snapshot.js";
 
 const folders: string[] = [];
@@ -249,6 +249,25 @@ describe("Codex review 5", () => {
     await expect(sweepOrphans({ roots: [r.root], folder: r.folder, repo: r.repo, git: list, report: () => {} })).rejects.toThrow();
     expect(existsSync(otherSnap.path)).toBe(true);
   }, 60_000);
+  it("HOST-2: lists working trees without `-z`, which git 2.34 lacks, keeping a folder with spaces", async () => {
+    const r = makeRepo();
+    const other = join(temp(), "my other tree");
+    git(r.folder, "worktree", "add", "-q", "--detach", other);
+    const otherSnap = await openSnapshot({ root: r.root, folder: other, sessionId: "o1", repo: { gitDir: git(other, "rev-parse", "--absolute-git-dir"), workTree: other, commonDir: r.repo.commonDir }, git: factory });
+    const old: GitFactory = (repo) => {
+      const real = factory(repo);
+      return { run: async (args, kind, cwd) => args[0] === "worktree" && args[1] === "list" && args.includes("-z")
+        ? { code: 129, stdout: "", stderr: "error: unknown switch `z'" } : real.run(args, kind, cwd) };
+    };
+    const orphans: Orphan[] = [];
+    await sweepOrphans({ roots: [r.root], folder: r.folder, repo: r.repo, git: old, report: (o) => void orphans.push(o) });
+    expect(existsSync(otherSnap.path) && orphans.length === 0).toBe(true);
+  }, 60_000);
+  it("HOST-2: reads `worktree list --porcelain` text, quoted paths included", () => {
+    const text = ["worktree /a/b c", "HEAD 1234", "", String.raw`worktree "/a/tab\there \"q\" \303\251"`, "HEAD 5678", "bare", ""].join("\n");
+    expect(parseWorktrees(text)).toEqual(["/a/b c", "/a/tab\there \"q\" \u00e9"]);
+    expect(parseWorktrees(text.replace(/\n/g, "\r\n"))).toHaveLength(2);
+  });
   it("C5: keeps an untracked ignore file and info/exclude as the turn began", async () => {
     const r = makeRepo();
     const snap = await openSnapshot({ root: r.root, folder: r.folder, sessionId: "s1", repo: r.repo, git: factory });

@@ -149,8 +149,27 @@ async function headOf(run: RunGit) {
   if (!/^[0-9a-f]{40}([0-9a-f]{24})?$/.test(head)) throw new SnapshotError(`git rev-parse gave no commit: ${head}`);
   return head;
 }
+/** Undoes git's C quoting of a path that holds a control character, a quote or (by `core.quotePath`) a non-ASCII byte. */
+function unquote(text: string) {
+  const escapes: Record<string, number> = { a: 7, b: 8, f: 12, n: 10, r: 13, t: 9, v: 11, "\\": 92, '"': 34 };
+  const bytes: number[] = [];
+  for (let i = 1; i < text.length - 1; i++) {
+    const octal = /^[0-3][0-7]{2}/.exec(text.slice(i + 1, i + 4));
+    if (text[i] !== "\\") { const point = String.fromCodePoint(text.codePointAt(i)!); bytes.push(...Buffer.from(point)); i += point.length - 1; }
+    else if (octal) { bytes.push(parseInt(octal[0], 8)); i += 3; }
+    else bytes.push(escapes[text[++i]] ?? text.charCodeAt(i));
+  }
+  return Buffer.from(bytes).toString("utf8");
+}
+/** The working trees in `git worktree list --porcelain` text. Plain output, not `-z`, which git 2.34 lacks (HOST-2). */
+export function parseWorktrees(text: string) {
+  return text.split(/\r?\n/).filter((line) => line.startsWith("worktree ")).map((line) => {
+    const path = line.slice(9);
+    return path.length > 1 && path.startsWith('"') && path.endsWith('"') ? unquote(path) : path;
+  });
+}
 async function listWorktrees(run: RunGit) {
-  return entries(await must(run, ["worktree", "list", "--porcelain", "-z"], "other")).filter((l) => l.startsWith("worktree ")).map((l) => fold(realish(l.slice(9))));
+  return parseWorktrees(await must(run, ["worktree", "list", "--porcelain"], "other")).map((path) => fold(realish(path)));
 }
 const hashOf = (file: string) => {
   const info = lstatSync(file);
