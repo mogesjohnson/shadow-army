@@ -2,7 +2,7 @@ import { createInterface, type Interface } from "node:readline";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { processStartTime, startOfficeServer, type OfficeServer, type ServerOptions } from "./server.js";
-import { eventWriter, watchStarter } from "./watch.js";
+import { eventWriter, outputTransport, watchStarter, type OutputTransport } from "./watch.js";
 import { SHUTDOWN_EXIT, type ShutdownReason } from "./postOffice.js";
 import { redact } from "./logs.js";
 import { memoryProtection, readBootstrap } from "./credential.js";
@@ -22,7 +22,7 @@ export function bootstrapLease(parsed: unknown): { lease?: LeaseOptions; live?: 
 }
 
 /** Bootstrap is written once then closed, as the mod contract specifies. Shutdown is authenticated. */
-export async function runPostOffice(settings: Partial<Omit<ServerOptions, "credential">> = {}, io: { stdin?: NodeJS.ReadableStream & { destroy(): void }; protect?: () => Promise<string>; watch?: typeof watchStarter } = {}): Promise<OfficeServer | undefined> {
+export async function runPostOffice(settings: Partial<Omit<ServerOptions, "credential">> = {}, io: { stdin?: NodeJS.ReadableStream & { destroy(): void }; protect?: () => Promise<string>; watch?: typeof watchStarter; output?: () => OutputTransport } = {}): Promise<OfficeServer | undefined> {
   const stdin = io.stdin ?? process.stdin;
   // PO-3: stdin stays unread until memory protection is taken; the pipe holds a line written and closed meanwhile.
   let input: Interface | undefined;
@@ -49,11 +49,15 @@ export async function runPostOffice(settings: Partial<Omit<ServerOptions, "crede
       watch?.stop();
       input?.close();
       stdin.destroy();
+      // The last events get 2 s; a reader that never takes them cannot keep the post office from exiting.
+      await output.close();
     }
   })();
+  // PO-7: fd 1 is written through a helper process, never process.stdout, whose pipe writes block on Windows.
+  const output = (io.output ?? outputTransport)();
   // PO-7: a write that fails, as with EPIPE once Claude Code was killed, stops the writing only; the watch or the
   // lease starts the shutdown. The loss is logged once (before the office exists there is no log to write it to).
-  const events = eventWriter(process.stdout, {
+  const events = eventWriter(output.stream, {
     onLost: (error) => office?.office.logRecord({ type: "events_lost", reason: (error as NodeJS.ErrnoException).code ?? String(error) }),
     onBacklog: (full) => office?.office.logRecord({ type: "events_backlog", full }),
   });
