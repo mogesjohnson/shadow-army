@@ -98,6 +98,52 @@ describe("a narrow screen reflows instead of clipping", () => {
   });
 });
 
+describe("the review 61 fixes", () => {
+  const view = (w: number, ascii = false) => finishedTable(w, ascii);
+  it("renders a blank changes value as a dash instead of throwing", () => {
+    for (const changes of ["", "   "]) {
+      const rows = text(summaryRows(view(44), FINISHED_SCENE, { ...SUMMARY, changes }, 24));
+      expect(drawerText(from(rows, "╭─ ✓ summary"))).toContain("changes —");
+    }
+  });
+  it("wraps the same value alike in the ASCII and Unicode profiles at 44x24", () => {
+    const changes = "build​verification​test​result kept";
+    for (const ascii of [false, true]) {
+      const rows = summaryRows(view(44, ascii), FINISHED_SCENE, { ...SUMMARY, changes }, 24);
+      expect(rows.every((r) => rowWidth(r) === 44)).toBe(true);
+      const drawer = from(text(rows), ascii ? "+- v summary" : "╭─ ✓ summary").filter((r) => /^[│|]/.test(r));
+      expect(drawer.every((r) => /[│|]$/.test(r))).toBe(true);
+      expect(drawer.join(" ")).toContain("kept");
+    }
+  });
+  it("keeps the ledger reachable when 14 soldiers fold the tree, and keeps the switch hint", () => {
+    const base = view(44);
+    const many = { ...base, soldiers: Array.from({ length: 14 }, (_, i) => ({ ...base.soldiers[i % base.soldiers.length], id: `s${i}`, tag: `s${i}` })) };
+    const rows = text(ledgerRows(many, LEDGER_SCENE, LEDGER, 24));
+    expect(rows).toHaveLength(24);
+    expect(rows.join("\n")).toMatch(/\+\d+ more soldiers/);
+    const drawer = drawerText(from(rows, "╭─ ✓ war ledger"));
+    for (const l of LEDGER) expect(drawer).toContain(l.outcome.text);
+    expect(rows.find((r) => r.startsWith("╭─ ✓ war ledger"))).toContain("t summary");
+  });
+  it("counts the rows a short drawer cannot show", () => {
+    expect(text(ledgerRows(view(44), LEDGER_SCENE, LEDGER, 16)).join("\n")).toMatch(/… \d+ more rows/);
+  });
+  it("puts a long soldier name on its own line and keeps its time and cost", () => {
+    const base = view(44), name = "A".repeat(36);
+    const long = { ...base, soldiers: base.soldiers.map((s, i) => (i ? s : { ...s, name })) };
+    const first = { ...LEDGER[0], soldier: long.soldiers[0].id };
+    const drawer = drawerText(from(text(ledgerRows(long, LEDGER_SCENE, [first], 31)), "╭─ ✓ war ledger"));
+    expect(drawer).toContain(name);
+    expect(drawer).toContain(first.time);
+    expect(drawer).toContain(`$${first.costUsd!.toFixed(2)}`);
+  });
+  it("keeps 't ledger' behind a long report path", () => {
+    const rows = text(summaryRows(view(44), FINISHED_SCENE, { ...SUMMARY, report: "r".repeat(80) }, 24));
+    expect(rows.find((r) => r.startsWith("╭─ ✓ summary"))).toContain("t ledger");
+  });
+});
+
 it("shows a dash for a cost no CLI reported", () => {
   const unpriced = LEDGER.map(({ costUsd: _, ...line }) => line);
   const rows = text(ledgerRows(finishedTable(110), LEDGER_SCENE, unpriced, 31));
