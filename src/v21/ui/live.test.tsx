@@ -214,7 +214,8 @@ describe("T5 summary and ledger screens", () => {
     expect(summary).not.toContain("Kaisel");
     stdin.write("t"); await tick(300);
     expect(stripVTControlCharacters(out.text)).toContain("$0.41");
-    stdin.write("1"); stdin.write("s"); await tick(300);
+    stdin.write("1"); await tick(300);
+    stdin.write("s"); await tick(300);
     expect(cmd(m.calls, "approval")).toHaveLength(0);
     expect(cmd(m.calls, "interrupt")).toHaveLength(0);
     stdin.write("q");
