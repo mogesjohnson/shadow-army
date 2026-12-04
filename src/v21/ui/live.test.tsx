@@ -1,0 +1,143 @@
+import React from "react";
+import { PassThrough } from "node:stream";
+import { stripVTControlCharacters } from "node:util";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { render, renderToString } from "ink";
+import type { OfficeEvent } from "../../v2/postOffice.js";
+import { Live } from "../shadow.js";
+import { approval, armyWith, delivery, opened } from "../live/events.fixture.js";
+import { LOCK_HELD, createSource, type Office, type Wire } from "../live/source.js";
+import { openLive, type LiveModel } from "../live/useLive.js";
+
+const tick = (ms = 80) => new Promise((done) => setTimeout(done, ms));
+const models: LiveModel[] = [];
+afterEach(async () => { await Promise.all(models.splice(0).map((m) => m.close())); });
+
+/** A model over an in-memory office: records commands, answers army from `army`, refuses what `refuse` names. */
+function memory(refuse?: (c: Record<string, unknown>) => string | undefined, army: () => unknown = () => armyWith("working")) {
+  const calls: Record<string, unknown>[] = [];
+  let wire!: Wire;
+  let closed = 0;
+  const model = openLive((tap) => createSource((w) => {
+    wire = w;
+    const office: Office = {
+      request: async (c) => { calls.push(c); const no = refuse?.(c); if (no) throw new Error(no); return (c.action === "army" ? army() : { ok: true }) as never; },
+      close: async () => { closed++; },
+    };
+    return office;
+  }, { now: () => "12:00:00", tap }), () => 1_000_000);
+  models.push(model);
+  return { model, calls, send: (e: OfficeEvent) => wire.event(e), exit: (line: string) => wire.exit(line), closed: () => closed };
+}
+const cmd = (calls: Record<string, unknown>[], action: string) => calls.filter((c) => c.action === action);
+
+describe("T4 live app model", () => {
+  it("pins an approval from the office, and answering 1 sends claude's native answer and drops the pin", async () => {
+    const m = memory();
+    await m.model.start();
+    m.send(opened("iron")); m.send(approval("iron", "r1"));
+    expect(m.model.scene(110).scene.pinned).toMatchObject({ soldier: "iron", command: "npm run lint -- --fix" });
+    expect(await m.model.answer(1)).toBeUndefined();
+    expect(cmd(m.calls, "approval")).toEqual([{ action: "approval", soldier: "iron", requestId: "r1", response: { behavior: "allow", updatedInput: { command: "npm run lint -- --fix" } } }]);
+    expect(m.model.scene(110).scene.pinned).toBeUndefined();
+    expect(m.model.scene(110).view.decisions).toHaveLength(0);
+  });
+
+  it("review 202 C4: a question Claude cancelled (no event) leaves the pin when its answer is refused as no longer open", async () => {
+    const m = memory((c) => (c.action === "approval" ? "request r1 is no longer open" : undefined));
+    await m.model.start();
+    m.send(opened("iron")); m.send(approval("iron", "r1"));
+    await m.model.answer(3);
+    expect(m.model.scene(110).scene.pinned).toBeUndefined();
+  });
+
+  it("another refusal keeps the pin and says why in the hint", async () => {
+    const m = memory((c) => (c.action === "approval" ? "the post office is busy" : undefined));
+    await m.model.start();
+    m.send(opened("iron")); m.send(approval("iron", "r1"));
+    expect(await m.model.answer(1)).toMatch(/busy/);
+    const { scene } = m.model.scene(110);
+    expect(scene.pinned).toBeDefined();
+    expect(scene.hint).toMatch(/could not answer/);
+  });
+
+  it("stop interrupts the working soldier, shows interrupted, and keeps the queue (no other command)", async () => {
+    const m = memory();
+    await m.model.start();
+    m.send(opened("iron")); m.send({ soldier: "iron", type: "text", data: "working" });
+    expect(await m.model.stop()).toBeUndefined();
+    expect(cmd(m.calls, "interrupt")).toEqual([{ action: "interrupt", soldier: "iron" }]);
+    m.send(delivery("iron", undefined, "interrupted"));
+    expect(m.model.scene(110).scene.messages.map((x) => x.text).join("\n")).toMatch(/interrupted/);
+    expect(m.calls.filter((c) => c.action !== "army" && c.action !== "interrupt")).toEqual([]);
+  });
+
+  it("stop with nobody working, or refused, says so and sends nothing more", async () => {
+    const idle = memory(undefined, () => armyWith("idle"));
+    await idle.model.start();
+    expect(await idle.model.stop()).toMatch(/no soldier is working/);
+    expect(cmd(idle.calls, "interrupt")).toHaveLength(0);
+    const refused = memory((c) => (c.action === "interrupt" ? "iron has no running turn" : undefined));
+    await refused.model.start();
+    expect(await refused.model.stop()).toMatch(/no running turn/);
+    expect(refused.model.scene(110).scene.hint).toMatch(/could not stop iron/);
+  });
+
+  it("the office exiting mid-turn marks every soldier down and drops the pin", async () => {
+    const m = memory();
+    await m.model.start();
+    m.send(opened("iron")); m.send(approval("iron", "r1"));
+    m.exit("post office exited (code 1)");
+    const { view, scene } = m.model.scene(110);
+    expect(scene.pinned).toBeUndefined();
+    expect(view.soldiers.every((s) => s.state === "down" || s.state === "off")).toBe(true);
+    expect(view.soldiers[0]!.task).toMatch(/post office exited/);
+  });
+
+  it("a held office rejects start with the lock-held message", async () => {
+    const model = openLive((tap) => createSource(() => ({ request: async () => { throw new Error("the post office is already running here"); }, close: async () => {} }), { tap }));
+    models.push(model);
+    await expect(model.start()).rejects.toThrow(LOCK_HELD);
+  });
+
+  it("close ends the office once and later events change nothing", async () => {
+    const m = memory(undefined, () => armyWith("idle"));
+    await m.model.start();
+    await m.model.close(); await m.model.close();
+    expect(m.closed()).toBe(1);
+    m.send(opened("iron"));
+    expect(m.model.scene(110).view.soldiers.map((s) => s.state)).not.toContain("work");
+  });
+});
+
+describe("T4 live app screen", () => {
+  const frame = (m: LiveModel) => stripVTControlCharacters(renderToString(<Live model={m} size={{ columns: 110, rows: 30 }} />, { columns: 110 }));
+
+  it("draws the office's soldiers and the pinned command, not the fixture roster", async () => {
+    const m = memory();
+    await m.model.start();
+    m.send(opened("iron")); m.send(approval("iron", "r1"));
+    const text = frame(m.model);
+    expect(text).toContain("Iron");
+    expect(text).toContain("npm run lint -- --fix");
+    expect(text).not.toContain("Kaisel");
+  });
+
+  it("keys: 1 answers the pinned decision, s stops, q quits and the terminal is released", async () => {
+    const m = memory();
+    await m.model.start();
+    m.send(opened("iron")); m.send(approval("iron", "r1"));
+    const stdin = Object.assign(new PassThrough(), { isTTY: true, setRawMode: vi.fn(), ref: vi.fn(), unref: vi.fn() });
+    const stdout = Object.assign(new PassThrough(), { isTTY: true, columns: 110, rows: 30 });
+    stdout.resume();
+    const app = render(<Live model={m.model} />, { stdin: stdin as never, stdout: stdout as never, exitOnCtrlC: false, patchConsole: false });
+    await tick();
+    stdin.write("1"); await tick(300);
+    expect(cmd(m.calls, "approval")).toHaveLength(1);
+    stdin.write("s"); await tick();
+    expect(cmd(m.calls, "interrupt")).toEqual([{ action: "interrupt", soldier: "iron" }]);
+    stdin.write("q");
+    await app.waitUntilExit();
+    expect(stdin.setRawMode).toHaveBeenLastCalledWith(false);
+  });
+});
