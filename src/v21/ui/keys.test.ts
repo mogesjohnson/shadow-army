@@ -28,6 +28,11 @@ describe("v2.1 key reducer", () => {
     expect(s.screen).toBe("replay");
     expect(press(s, "", { escape: true }).screen).toBe("work");
   });
+  it("esc from a replay opened on the summary or ledger returns there", () => {
+    const sum = run(INITIAL, ["n"], ["1"]);
+    expect(run(sum, ["r"], ["", { escape: true }]).screen).toBe("summary");
+    expect(run(sum, ["t"], ["r"], ["", { escape: true }]).screen).toBe("ledger");
+  });
   it("esc on the card goes back to live; on live it does nothing", () => {
     expect(run(INITIAL, ["n"], ["", { escape: true }]).screen).toBe("work");
     expect(press(INITIAL, "", { escape: true })).toBe(INITIAL);

@@ -221,6 +221,12 @@ it("names no record, not a dash, in the focus hint when the tree is folded", () 
   expect(text(replayRows(replayTable(110), REPLAY_SCENE, REPLAY, 31))[1]).toContain("a dash is something");
 });
 
+it.each([[110, 31], [110, 40]])("never gives the unfolded ASCII board the folded no-record hint (%i x %i)", (w, h) => {
+  const rows = text(replayRows({ ...replayTable(w), ascii: true }, REPLAY_SCENE, REPLAY, h));
+  expect(rows.join("|")).toContain("- not in the records");
+  expect(rows[1]).not.toContain("no record:");
+});
+
 it("keeps the way back to live on a narrow focus line", () => {
   expect(text(replayRows(replayTable(80), REPLAY_SCENE, REPLAY, 24))[1]).toContain("esc back to live");
 });

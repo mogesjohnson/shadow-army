@@ -12,6 +12,8 @@ export interface KeyState {
   prefix: boolean;
   /** Fixture answers recorded from the needs-you card (1-3). */
   answers: number[];
+  /** The screen the replay was opened from; esc returns there. */
+  back?: Screen;
   quit?: boolean;
 }
 
@@ -31,6 +33,7 @@ export function press(state: KeyState, input: string, key: Keys): KeyState {
   if (input === "q") return { ...state, quit: true };
   if (key.escape) {
     if (state.screen === "ledger") return { ...state, screen: "summary" };
+    if (state.screen === "replay") return { ...state, screen: state.back ?? "work", back: undefined };
     return state.screen === "work" || state.screen === "summary" ? state : { ...state, screen: "work" };
   }
   if (state.screen === "needs" && (input === "1" || input === "2" || input === "3")) {
@@ -39,6 +42,6 @@ export function press(state: KeyState, input: string, key: Keys): KeyState {
   if (input === "n" && state.screen === "work") return { ...state, screen: "needs" };
   if (input === "t" && state.screen === "summary") return { ...state, screen: "ledger" };
   if (input === "t" && state.screen === "ledger") return { ...state, screen: "summary" };
-  if (input === "r" && state.screen !== "needs" && state.screen !== "replay") return { ...state, screen: "replay" };
+  if (input === "r" && state.screen !== "needs" && state.screen !== "replay") return { ...state, screen: "replay", back: state.screen };
   return state;
 }
