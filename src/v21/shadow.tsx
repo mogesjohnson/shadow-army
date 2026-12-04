@@ -1,6 +1,6 @@
 // The War Table app: full screen, redrawn on resize. Live by default (its own post office, as `sa live`); `--fixtures` keeps the recorded demo.
 // Keys are the reducer in ui/keys.ts; live adds 1-3 on a pinned decision and s to stop the working soldier.
-import React, { useState } from "react";
+import React, { useMemo, useState } from "react";
 import { pathToFileURL } from "node:url";
 import { render, useApp, useInput, useWindowSize } from "ink";
 import {
@@ -13,6 +13,7 @@ import { Replay } from "./ui/Replay.js";
 import { Summary } from "./ui/Summary.js";
 import type { Summary as SummaryData } from "./ui/summaryRows.js";
 import { WarTable } from "./ui/WarTable.js";
+import { replayProps } from "./live/replay.js";
 import { liveSource } from "./live/source.js";
 import { openLive, useLive, type LiveModel } from "./live/useLive.js";
 
@@ -36,13 +37,15 @@ function Fixtures() {
   }
 }
 
-/** The work, needs, summary and ledger screens from the office; replay stays on fixtures until its own task (T6). */
+/** The work, needs, summary and ledger screens from the office; replay reads the run's session logs on disk (T6). */
 export function Live({ model, size }: { model: LiveModel; size?: { columns: number; rows: number } }) {
   const window = useWindowSize();
   const { columns, rows } = size ?? window;
   const { exit } = useApp();
   const [state, setState] = useState(INITIAL);
   const { view, scene } = useLive(model, columns);
+  // Read from disk once on entering the replay screen, not on every live tick.
+  const replayed = useMemo(() => (state.screen === "replay" ? replayProps(process.cwd(), view.soldiers, columns, view.ascii) : undefined), [state.screen, columns]); // eslint-disable-line
   const fin = model.finish(), done = { ...view, decisions: [], handoffs: [] };
   useInput((input, key) => {
     model.dismiss(); // a notice lasts until the next key, then the key hint is back
@@ -60,7 +63,7 @@ export function Live({ model, size }: { model: LiveModel; size?: { columns: numb
   switch (state.screen) {
     case "summary": return <Summary view={done} scene={{ ...scene, pinned: undefined, hint: "t shows the ledger" }} summary={fin.summary ?? NONE} height={rows} />;
     case "ledger": return <Ledger view={done} scene={{ ...scene, pinned: undefined, hint: "the ledger counts briefs, answers, peak context, time and cost per soldier" }} ledger={fin.ledger} height={rows} />;
-    case "replay": return <Replay view={replayTable(columns)} scene={REPLAY_SCENE} replay={REPLAY} height={rows} />;
+    case "replay": return <Replay {...replayed!} height={rows} />;
     default: return <WarTable view={view} scene={scene} height={rows} />;
   }
 }
