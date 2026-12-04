@@ -4,6 +4,13 @@ Big changes and architecture questions. Only the orchestrator writes this file (
 
 The owner pre-approved the orchestrator's recommendations on 2026-11-23. Each entry says whether the work went ahead on its recommendation or waits for the owner. Newest first.
 
+## S-10 The Ink app beside a post office the mod already runs (2026-12-04, orch-85)
+
+- **Question:** the post office has one owner (`.shadow/v2/post-office.lock`). The live Ink app (plan `.shadow/v2-tools/tasks/ink-live-plan.md`) runs its own office through `OfficeClient`. When the Claude Code mod already holds the office, should the Ink app watch it?
+- **Options:** A: the Ink app says the office is running and exits (or runs `--fixtures`). B: add a read-only event tap to the office (a new surface: a second reader of the event stream, with no commands).
+- **Recommended:** A now; B only if the owner wants both views at once.
+- **Status:** A is being built (T3, `w354-ink-source`). B waits for the owner.
+
 ## S-9 The v2.1 Ink UI: which design, where Ink runs, and when (2026-11-25, w125 for orch-44)
 
 From the brief `ui-v21-start.md`. v2.0's spec lists "a full-screen Ink shell" as a non-goal (section 1). That binds v2.0, not v2.1, but v2.1 still needs a D-number for each spec change below.
