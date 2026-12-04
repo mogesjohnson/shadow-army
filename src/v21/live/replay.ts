@@ -30,7 +30,9 @@ export interface ParsedLog { records: LogRecord[]; /** Lines that were not a JSO
 export function parseLog(_file: string, text: string): ParsedLog {
   const lines = text.split("\n");
   const last = lines.pop() ?? "";
-  const cut = last.trim().length > 0 && !last.endsWith("\n");
+  // A last line with no end that is still a whole row counts (as the log reader's recovery counts it); one that is not is a cut.
+  let cut = false;
+  if (last.trim()) { try { if (typeof obj(JSON.parse(last))?.type === "string") lines.push(last); else cut = true; } catch { cut = true; } }
   const records: LogRecord[] = [];
   let skipped = 0;
   // Each line is parsed once. A send is confirmed by a later `turn_confirmed` row naming its opening, unless a `turn_refused` row names it after (src/v2/logs.ts, C25).
@@ -42,7 +44,7 @@ export function parseLog(_file: string, text: string): ParsedLog {
     const o = obj(v);
     if (!o || typeof o.type !== "string") { skipped++; continue; }
     const openings = Array.isArray(o.openings) ? o.openings.filter((x): x is string => typeof x === "string") : undefined;
-    for (const id of openings ?? []) refusedAfter.add(id);
+    if (o.type === "turn_refused") for (const id of openings ?? []) refusedAfter.add(id);
     if (typeof o.opening === "string" && o.type === "turn_started") sent.add(o.opening);
     if (typeof o.opening === "string" && o.type === "turn_confirmed" && sent.has(o.opening)) confirmed.add(o.opening);
     if (o.type === "turn_refused" && Array.isArray(o.openings)) for (const id of o.openings) confirmed.delete(id);
@@ -178,22 +180,24 @@ export function officeRoot(cwd: string): string {
 }
 
 const OFFICE_LOG = "post-office.jsonl";
+const SLACK_MS = 2000;
 
 /** Every log of the latest run, each read and parsed once. A file last written before the run's `started` row has nothing of it, so it is not read; one written at that very time is kept. */
-function readRun(dir: string): ParsedLog[] {
+function readRun(dir: string): ParsedLog[] & { unread: number } {
   let names: string[] = [];
+  let unread = 0;
   try { names = readdirSync(dir).filter((n) => n.endsWith(".jsonl")).sort(); } catch { /* no logs yet */ }
-  const read = (name: string) => { try { return readFileSync(join(dir, name), "utf8"); } catch { return ""; } };
+  const read = (name: string) => { try { return readFileSync(join(dir, name), "utf8"); } catch { unread++; return ""; } };
   const office = names.includes(OFFICE_LOG) ? parseLog(OFFICE_LOG, read(OFFICE_LOG)) : undefined;
   const began = Date.parse(latestStart(office?.records ?? []) ?? "");
   const written = (name: string) => { try { return statSync(join(dir, name)).mtimeMs; } catch { return Infinity; } };
   const out: ParsedLog[] = [];
   for (const name of names) {
     if (name === OFFICE_LOG) { if (office) out.push(office); continue; }
-    if (Number.isFinite(began) && written(name) < began) continue;
+    if (Number.isFinite(began) && written(name) + SLACK_MS < began) continue; // mtime is only a pre-filter: coarse or skewed clocks keep the file
     out.push(parseLog(name, read(name)));
   }
-  return out;
+  return Object.assign(out, { unread });
 }
 
 /** What the replay screen takes for the run under `root`, at its last step: the one line the app calls. A cut log or skipped lines are said on the screen. */
@@ -202,6 +206,6 @@ export function replayProps(root: string, army: Soldier[], width = 80, ascii = f
   const m = replayModel(logs.flatMap((l) => l.records), army);
   const { view, scene, replay } = replayAt(m, m.steps.length, width, ascii);
   const skipped = logs.reduce((n, l) => n + l.skipped, 0);
-  const notes = [logs.some((l) => l.cut) ? "a log was cut off" : "", skipped ? `${skipped} unreadable line${skipped === 1 ? "" : "s"} skipped` : ""].filter(Boolean);
+  const notes = [logs.some((l) => l.cut) ? "log cut off" : "", skipped ? `${skipped} bad line${skipped === 1 ? "" : "s"} skipped` : "", logs.unread ? `${logs.unread} log${logs.unread === 1 ? "" : "s"} unread` : ""].filter(Boolean);
   return { view, scene: notes.length ? { ...scene, hint: `${scene.hint} · ${notes.join(" · ")}` } : scene, replay };
 }

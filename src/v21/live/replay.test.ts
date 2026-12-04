@@ -209,9 +209,15 @@ describe("build notes 209", () => {
     const clean = await logsDir({ "iron.jsonl": whole });
     expect(replayProps(clean.root, army).scene.hint).toBe("esc back to live");
     const cut = await logsDir({ "iron.jsonl": whole + '{"soldier":"iron","type":"deliv' });
-    expect(replayProps(cut.root, army).scene.hint).toBe("esc back to live · a log was cut off");
+    expect(replayProps(cut.root, army).scene.hint).toBe("esc back to live · log cut off");
     const bad = await logsDir({ "iron.jsonl": log(opened(1), "not json", "[1]", started(2, "a"), confirmed(2, "a")) });
-    expect(replayProps(bad.root, army).scene.hint).toBe("esc back to live · 2 unreadable lines skipped");
+    expect(replayProps(bad.root, army).scene.hint).toBe("esc back to live · 2 bad lines skipped");
+  });
+
+  it("a whole last row with no newline counts; only a broken one is a cut", () => {
+    const whole = log(opened(1), started(2, "a")) + confirmed(2, "a");
+    const parsed = parseLog("iron.jsonl", whole);
+    expect([parsed.cut, parsed.records.map((r) => r.type)]).toEqual([false, ["opened", "turn_started", "turn_confirmed"]]);
   });
 
   it("C3: a log last written before the run began is not read; one written at that very time is", async () => {
