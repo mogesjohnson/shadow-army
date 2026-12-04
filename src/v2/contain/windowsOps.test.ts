@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
-import { checkFolders, creationTimes, defaultLaunch, setProcessDacl, watchProcess, type WindowsOpsOptions } from "./windowsOps.js";
+import { checkFolders, creationTimes, defaultLaunch, ensureFolders, requireSafeFolders, setProcessDacl, watchProcess, WindowsOpError, type FolderRequest, type FolderResult, type WindowsOpsOptions } from "./windowsOps.js";
 
 const fake = fileURLToPath(new URL("../../../test/fakes/sa-contain-ps.mjs", import.meta.url));
 const via = (mode: string, extra: Record<string, string> = {}, timeoutMs?: number): WindowsOpsOptions =>
@@ -39,6 +39,66 @@ describe("PO-19 Windows ops client", () => {
   it("a missing folder result is a failure, not a pass (PO-5)", async () => {
     reset();
     await expect(checkFolders(via("short"), [{ path: "a", create: false }, { path: "b", create: false }])).rejects.toThrow(/expected 2 line/);
+  });
+
+  describe("PO-5 refusal: a partial batch is never a pass (review 189 C2)", () => {
+    const good = (path: string): FolderResult => ({ path, ownedByUser: true, reparsePoint: false, created: false, narrowed: false });
+    const ask = (...paths: string[]): FolderRequest[] => paths.map((path) => ({ path, create: true }));
+    const refusal = (requested: FolderRequest[], results: FolderResult[]) => {
+      try { requireSafeFolders(requested, results); } catch (error) { return error; }
+      return undefined;
+    };
+
+    it("returns an all-good batch unchanged", () => {
+      const results = [good("a"), good("b")];
+      expect(requireSafeFolders(ask("a", "b"), results)).toBe(results);
+    });
+
+    it.each([
+      ["an error", { error: "access denied" }, /b: could not be read: access denied/],
+      ["exists: false", { exists: false as const }, /b: is missing/],
+      ["a reparse point", { reparsePoint: true }, /b: is a reparse point/],
+      ["a reparse point with its reason", { reparsePoint: true, exists: false as const, reason: "a folder above it is a reparse point: up" }, /b: a folder above it is a reparse point: up/],
+      ["another owner", { ownedByUser: false }, /b: is owned by another user/],
+    ])("refuses the whole batch for %s, naming the path and the reason", (_name, change, text) => {
+      const error = refusal(ask("a", "b", "c"), [good("a"), { ...good("b"), ...change }, good("c")]);
+      expect(error).toBeInstanceOf(WindowsOpError);
+      expect((error as Error).message).toMatch(text);
+      expect((error as Error).message).not.toMatch(/(^|; )(a|c): /);
+    });
+
+    it("names every folder it refuses", () => {
+      const error = refusal(ask("a", "b"), [{ ...good("a"), exists: false }, { ...good("b"), ownedByUser: false }]);
+      expect((error as Error).message).toMatch(/a: is missing.*b: is owned by another user/);
+    });
+
+    it("refuses a batch shorter or longer than the request, and a result for another path", () => {
+      expect((refusal(ask("a", "b"), [good("a")]) as Error).message).toMatch(/1 result\(s\) for 2 folder\(s\)/);
+      expect((refusal(ask("a"), [good("a"), good("b")]) as Error).message).toMatch(/2 result\(s\) for 1 folder\(s\)/);
+      expect((refusal(ask("a"), [good("z")]) as Error).message).toMatch(/result for z, not a/);
+    });
+
+    it("ensureFolders fails when the script dies, sends a bad line or an error after a good folder line", async () => {
+      const dir = mkdtempSync(join(tmpdir(), "sa-ops-")), good = '{"path":"a","ownedByUser":true,"reparsePoint":false,"created":false,"narrowed":false}';
+      try {
+        for (const [name, tail, text] of [
+          ["dies", "process.exit(3);", /exited with code 3/], ["bad", 'process.stdout.write("{nope\\n"); process.exit(0);', /unreadable line/],
+          ["error", 'process.stdout.write(JSON.stringify({ path: "b", ownedByUser: false, reparsePoint: false, created: false, narrowed: false, error: "access denied" }) + "\\n"); process.exit(0);', /b: could not be read: access denied/],
+          ["short", "process.exit(0);", /1 line\(s\)|expected 2/],
+        ] as const) {
+          const script = join(dir, `${name}.mjs`);
+          writeFileSync(script, `process.stdin.once("data", () => { process.stdout.write(${JSON.stringify(good)} + "\\n"); ${tail} });\n`);
+          await expect(ensureFolders({ script, launch: (file) => ({ file: process.execPath, args: [file] }) }, [{ path: "a", create: false }, { path: "b", create: false }])).rejects.toThrow(text);
+        }
+      } finally { rmSync(dir, { recursive: true, force: true }); }
+    });
+
+    it("ensureFolders runs the script and refuses its unsafe results", async () => {
+      reset();
+      await expect(ensureFolders(via("ok"), [{ path: "a", create: true }, { path: "a-link", create: false }])).rejects.toThrow(/a-link: is a reparse point/);
+      await expect(ensureFolders(via("ok"), [{ path: "a", create: true }])).resolves.toEqual([expect.objectContaining({ path: "a", created: true })]);
+      expect(await ensureFolders(via("ok"), [])).toEqual([]);
+    });
   });
 
   it("keeps each folder's error, exists and reason, the DACL's open, reason and threadError, and the starter's reason", async () => {

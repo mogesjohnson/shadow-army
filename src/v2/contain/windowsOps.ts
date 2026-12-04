@@ -150,7 +150,11 @@ export interface FolderResult {
 
 /**
  * PO-5: one result per folder, in the order asked. A reparse point, a folder another user owns, a missing one or one with
- * an `error` is the caller's refusal.
+ * an `error` is the caller's refusal: go through `ensureFolders` or `requireSafeFolders`, which make it.
+ *
+ * List a folder's parents before it. The script handles the folders one after another: a folder made in this batch
+ * can be the parent of the next one, but a folder asked with `create` whose parent is also missing (and not listed
+ * earlier with `create`) fails with "cannot find the path", and the rest of the batch is skipped (review 189 C3).
  */
 export async function checkFolders(options: WindowsOpsOptions, folders: FolderRequest[]): Promise<FolderResult[]> {
   if (folders.length === 0) return [];
@@ -166,6 +170,37 @@ export async function checkFolders(options: WindowsOpsOptions, folders: FolderRe
       ...(exists === false ? { exists } : {}), ...(reason === undefined ? {} : { reason }), ...(error === undefined ? {} : { error }),
     };
   });
+}
+
+const folderProblem = (result: FolderResult): string | null =>
+  result.error !== undefined ? `could not be read: ${result.error}`
+  : result.reparsePoint ? (result.reason || "is a reparse point")
+  : result.exists === false ? (result.reason || "is missing")
+  : !result.ownedByUser ? "is owned by another user"
+  : null;
+
+/**
+ * PO-5's refusal, made part of the API (review 189 C2): `results` is returned only when there is one result per
+ * requested folder, in order, and none has an `error`, `exists: false`, a reparse point or another owner. Anything
+ * else throws a `WindowsOpError` naming each folder and why, so a partial batch is never a pass. The caller must not
+ * use a `checkFolders` array it hasn't been through this. A pass holds only when it was made: run it again before each
+ * new use of the folders. A refused batch may have made or narrowed the folders before the one that failed.
+ */
+export function requireSafeFolders(requested: FolderRequest[], results: FolderResult[]): FolderResult[] {
+  if (results.length !== requested.length) throw new WindowsOpError(`${results.length} result(s) for ${requested.length} folder(s)`, "folders");
+  const problems: string[] = [];
+  results.forEach((result, index) => {
+    const wanted = requested[index]!.path;
+    if (result.path !== wanted) problems.push(`${wanted}: result for ${result.path}, not ${wanted}`);
+    else { const problem = folderProblem(result); if (problem) problems.push(`${wanted}: ${problem}`); }
+  });
+  if (problems.length) throw new WindowsOpError(`refused: ${problems.join("; ")}`, "folders");
+  return results;
+}
+
+/** `checkFolders` then `requireSafeFolders`: the way the post office reads PO-5's folders. Parents before children. */
+export async function ensureFolders(options: WindowsOpsOptions, folders: FolderRequest[]): Promise<FolderResult[]> {
+  return requireSafeFolders(folders, await checkFolders(options, folders));
 }
 
 /** PO-1: each pid's creation time as the script reports it (an opaque string), or null when no process has the pid. */
