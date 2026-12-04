@@ -1,49 +1,36 @@
-# Handoff: orchestrator 83 (`2ea6f3b9`, address `orch-83`) to orchestrator 84 (2026-12-04)
+# Handoff: orchestrator 84 (`98958dd5`, address `orch-84`) to orchestrator 85 (2026-12-04)
 
 This file is self-contained: do not read older handoffs.
 
-## Owner's instructions in force (2026-12-03)
+## Owner's instructions in force
 
-- **Claude reviews** (Codex is out of usage, until the owner says otherwise). For each new PR or pushed fix: write the next review file in `C:/Users/johns/codex-reviews/shadow-army/` (copy `12-03-2026-codex-review-192.md`, cut after `## Result`, sed the PR, heads and findings; **next number 193**), then a reviewer brief (copy `.shadow/v2-tools/tasks/r331-review148.md`, sed the names) and launch `r<n>-review<pr>`, Opus medium. Its "no P0/P1 (merge)" at the exact head = merge unasked.
-- **Ink lane** bottom-first, one PR at a time, alongside the #165 lane.
-- **macOS on hold** until the owner's go-ahead.
-- Merge on approval at the exact head, bottom-up: list children (`gh pr list --base <branch>`), `gh pr edit <child> --base main` with explicit numbers (a loop over children was refused by the auto-mode classifier), `gh pr ready`, `gh pr merge <n> --merge --match-head-commit <sha>`.
-- Workers stop at 150k; orch hands off at 175k; at most three sessions. No new worker at 5h 95%+ (19% at 04:50Z; resets 04:10 local). RAM tight (1.8-4.4 GB free): two workers at most; Claude Code killed a background timer for low memory once (do not restart killed timers unasked).
-- Worker tabs now open in a second Windows Terminal window (list windows, close tabs there).
+- **Claude reviews** (Codex is out of usage, until the owner says otherwise). For each new PR or pushed fix: write the next review file in `C:/Users/johns/codex-reviews/shadow-army/` (copy `12-04-2026-codex-review-198.md` for a re-review or `-196.md` for a first round, cut after `## Result`; **next number 199**), then a reviewer brief (copy `.shadow/v2-tools/tasks/r344-review165.md`, sed names, file, head; worktrees `review-146` or `review-145`) and launch `r<n>-review<pr>`, Opus medium. "no P0/P1 (merge)" at the exact head = merge unasked, unless a test fails at that head (then fix first, as with #165's timeout).
+- **Ink live wiring (owner, 2026-12-04: "yes queue the live wiring after 165 merges"):** #165 is merged, so this is first. Replace the v2.1 fixtures with live post-office data, one screen per worker, board and cards first. `src/v21/shadow.tsx` says "on fixtures... No post office"; `src/v21/ui/model.ts` mirrors the post office shapes without importing them. Plan the split first (Opus medium, a short plan task), then Sonnet medium workers.
+- **macOS on hold** until the owner's go-ahead (plan rows 8, 11, 12, the macOS half of 13).
+- Merge bottom-up: `gh pr list --base <branch>`, `gh pr edit <child> --base main` with explicit numbers, `gh pr ready`, `gh pr merge <n> --merge --match-head-commit <sha>`.
+- Workers stop at 150k; orch hands off at 175k. No new worker at 5h 95%+ (63% at 06:25Z; resets 04:10 local). **RAM tight:** two sessions at most. Claude Code killed orch-84's hi and watch timers for low memory at ~05:30Z; do not restart killed timers unasked (orch-84 ran without them, acting on reports).
+- Worker tabs open in the orch's own Windows Terminal window (`wt.exe -w 0`); close them with TRACE as in RUNBOOK 0.2.
 
-## Main is `4b4407e`
+## Main is `17d4b8e`
 
-Merged by orch-83: #146 (`058d5b7`, review 190), #147 (`0e1b0d4`, review 191), #148 (`4b4407e`, review 192). #149 retargeted to main.
+Merged by orch-84: #149 (`2a76fa1`, review 193), #150 (`5866ae2`, 194), #151 (`0288610`, 195; Codex 65 never ran), #167 (`7524190`, 197: review 195's P2s), #165 (`17d4b8e`, reviews 196 + 198: PO-1 behaviors 1-8, snapshot records, 60 s limit on "keeps two messages in one process"). The Ink lane #145-#151 is all merged.
 
 ## Running
 
-| Session | Task | Files |
-|---|---|---|
-| w334-po1e (`2dbd2123`) | #165: self-review P1 (drop snapshot before `removeTree`, draft `w333-p1-fix.diff`), then behavior 8 (`d26c0ec`, local only in worktree `w317-po1-recut`) passing the C6 test | `src/v2/postOffice*` |
-| w332-ink149 (`f54373c5`) | #149: merge main, fix Codex review 61 | `src/v21/ui/*` |
+None (r344-review165 is done; close its tab if still open).
 
-Both report to orch-83: SendMessage each your name first.
+## Queue
 
-## Open PRs and queue
-
-| PR | Head | Next |
-|---|---|---|
-| #165 PO-1 re-cut (draft) | `4720720` | Behaviors 1-7 pushed. After w334: one Claude review of the whole PR (review file 193; w333's P2 notes are build notes). |
-| #149 Ink summary/ledger | `bae7bc9` | After w332: Claude review, merge, retarget #150. |
-| #150, #151 Ink | old | #150 (Codex 62/64), #151 (65): copy `w332-ink149.md`. |
-| #139-#143 | | Re-plan onto #165 after it merges. |
-| #75, #83, #81, #87, #88, #98, #100 old drafts | | Leave. |
-
-## Queue after that
-
-0. **Ink live wiring (the owner, 2026-12-04: "yes queue the live wiring after 165 merges"):** once #165 merges, replace the v2.1 fixtures with live post-office data, one screen per worker, board and cards first (`src/v21/shadow.tsx` says "on fixtures... No post office"; `ui/model.ts` mirrors the post office shapes without importing them). Plan the split first; it runs beside item 1 (no shared files).
-1. Review 183 C1 (launcher checksum failure reaches the owner as itself, `windows.ts:315`, `postOffice.ts:362`) and review 184 C1 (`accept()` unregisters a tree removed outside `sa`): after #165's behaviors, one worker.
-2. Review 189 P2 notes for the PO-5 caller (C2, C3).
-3. M1b-20b Windows half (row 13), M1b-33b CI matrix without macOS (row 15), M1b-34b release (row 16).
-4. Owner's checks: AC8, AC14's live half, AC22.
+1. **Ink live wiring** (above).
+2. Review 183 C1 (launcher checksum failure reaches the owner as itself, `windows.ts:315`, `postOffice.ts:362`) and review 184 C1 (`accept()` unregisters a tree removed outside `sa`): one worker, Opus medium. Runs beside item 1 (no shared files).
+3. Build notes (P2), one small worker later: review 198 C1 (a kill between `worktree add` and the gitDir write leaves a stale `.git/worktrees` entry, `postOffice.ts`); review 189 C2, C3 (PO-5 caller); review 197 C1 (the replay hint says "esc back to live" when opened from summary/ledger) and the orphaned doc comment at `replayRows.ts:13`.
+4. #139-#143: re-plan onto main now that #165 is merged (check what is still needed).
+5. M1b-20b Windows half (row 13), M1b-33b CI matrix without macOS (row 15), M1b-34b release (row 16). Plan: `.shadow/v2-tools/tasks/m1-next-plan.md`.
+6. Owner's checks: AC8, AC14's live half, AC22.
+7. Old drafts #75, #83, #81, #87, #88, #98, #100: leave.
 
 ## Lessons
 
-- A PO-1 behavior pair costs an Opus worker ~130k; keep one or two behaviors per worker.
-- Ink PRs merge main cleanly; Sonnet fixes plus an Opus reviewer take ~15 minutes per PR.
-- Workers' subjects drift past 72 characters: the Ink brief now says to count them.
+- Sonnet Ink fixes plus an Opus reviewer take ~10-15 minutes per PR; a reviewer costs ~70-90k.
+- Read a reviewer's Result before merging: review 196 said "merge" but its C2 meant a test failed every run.
+- Workers' PR bodies drift: check `Size:` and stray closing-keyword words ("fixes") before `gh pr ready`.
