@@ -41,7 +41,8 @@ export function Live({ model, size }: { model: LiveModel; size?: { columns: numb
   const [state, setState] = useState(INITIAL);
   const { view, scene } = useLive(model, columns);
   useInput((input, key) => {
-    const live = state.focus === "pane" && !state.prefix && !key.ctrl;
+    // Only where the pinned card is drawn: the fixture screens never answer or stop the real office.
+    const live = (state.screen === "work" || state.screen === "needs") && state.focus === "pane" && !state.prefix && !key.ctrl;
     if (live && (input === "1" || input === "2" || input === "3")) { void model.answer(Number(input) as 1 | 2 | 3); return; }
     if (live && input === "s") { void model.stop(); return; }
     const next = press(state, input, { ctrl: key.ctrl, escape: key.escape, tab: key.tab });
@@ -67,7 +68,7 @@ export async function main(argv: string[], cwd: string): Promise<number> {
     console.error(error instanceof Error ? error.message : String(error));
     return 1;
   }
-  try { await render(<Live model={model} />, opts).waitUntilExit(); } finally { await model.close(); }
+  try { await render(<Live model={model} />, opts).waitUntilExit(); } finally { console.error("closing the post office…"); await model.close(); }
   return 0;
 }
 

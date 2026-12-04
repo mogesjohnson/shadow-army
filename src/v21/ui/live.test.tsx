@@ -65,11 +65,21 @@ describe("T4 live app model", () => {
     const m = memory();
     await m.model.start();
     m.send(opened("iron")); m.send({ soldier: "iron", type: "text", data: "working" });
-    expect(await m.model.stop()).toBeUndefined();
+    expect(await m.model.stop()).toBe("stopped iron");
     expect(cmd(m.calls, "interrupt")).toEqual([{ action: "interrupt", soldier: "iron" }]);
     m.send(delivery("iron", undefined, "interrupted"));
     expect(m.model.scene(110).scene.messages.map((x) => x.text).join("\n")).toMatch(/interrupted/);
     expect(m.calls.filter((c) => c.action !== "army" && c.action !== "interrupt")).toEqual([]);
+  });
+
+  it("review: with two soldiers working and none pinned, stop guesses none; a pinned one is stopped", async () => {
+    const m = memory(undefined, () => [...armyWith("working"), { ...armyWith("working")[0]!, key: "kaisel", name: "Kaisel" }]);
+    await m.model.start();
+    expect(await m.model.stop()).toMatch(/2 soldiers are working/);
+    expect(cmd(m.calls, "interrupt")).toHaveLength(0);
+    m.send(opened("kaisel")); m.send(approval("kaisel", "r2"));
+    expect(await m.model.stop()).toMatch(/stopped kaisel/);
+    expect(cmd(m.calls, "interrupt")).toEqual([{ action: "interrupt", soldier: "kaisel" }]);
   });
 
   it("stop with nobody working, or refused, says so and sends nothing more", async () => {
@@ -92,6 +102,8 @@ describe("T4 live app model", () => {
     expect(scene.pinned).toBeUndefined();
     expect(view.soldiers.every((s) => s.state === "down" || s.state === "off")).toBe(true);
     expect(view.soldiers[0]!.task).toMatch(/post office exited/);
+    expect(scene.cards.iron).toMatchObject({ note: { tone: "dn" } });
+    expect(scene.cards.iron!.elapsed).toBeUndefined();
   });
 
   it("a held office rejects start with the lock-held message", async () => {
@@ -136,6 +148,12 @@ describe("T4 live app screen", () => {
     expect(cmd(m.calls, "approval")).toHaveLength(1);
     stdin.write("s"); await tick();
     expect(cmd(m.calls, "interrupt")).toEqual([{ action: "interrupt", soldier: "iron" }]);
+    // The fixture replay screen never answers or stops the real office.
+    m.send(approval("iron", "r2"));
+    stdin.write("r"); await tick();
+    stdin.write("1"); stdin.write("s"); await tick();
+    expect(cmd(m.calls, "approval")).toHaveLength(1);
+    expect(cmd(m.calls, "interrupt")).toHaveLength(1);
     stdin.write("q");
     await app.waitUntilExit();
     expect(stdin.setRawMode).toHaveBeenLastCalledWith(false);

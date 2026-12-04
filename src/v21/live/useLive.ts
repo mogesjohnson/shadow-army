@@ -8,7 +8,7 @@ import { dropApproval, emptyCards, foldCards, toScene } from "./cards.js";
 import { toView } from "./fold.js";
 import type { Answer, Source } from "./source.js";
 
-export const HINT = "n needs you · 1-3 answer · s stop the working soldier · q quit";
+export const HINT = "n needs you · 1-3 answer · s stop the working soldier (pinned one first) · q quit";
 const TICK_MS = 1000;
 const clockText = () => new Date().toTimeString().slice(0, 8);
 
@@ -45,7 +45,13 @@ export function openLive(make: (tap: (e: OfficeEvent) => void) => Source, clock:
     async start() { await source.start(); },
     scene(width) {
       const live = toView(source.state(), width);
-      return { view: live.view, scene: toScene({ ...cards, approvals: open() }, live, clock(), { hint: notice ?? HINT }) };
+      const scene = toScene({ ...cards, approvals: open() }, live, clock(), { hint: notice ?? HINT });
+      // The office can exit without an event: a soldier the board shows down keeps no running clock or tool on its card.
+      for (const s of live.view.soldiers) {
+        const c = scene.cards[s.id];
+        if (s.state === "down" && c) scene.cards[s.id] = { role: c.role, note: { text: `down: ${s.task}`, tone: "dn" } };
+      }
+      return { view: live.view, scene };
     },
     subscribe(l) { listeners.add(l); return () => { listeners.delete(l); }; },
     async answer(n) {
@@ -61,10 +67,13 @@ export function openLive(make: (tap: (e: OfficeEvent) => void) => Source, clock:
       return say(undefined);
     },
     async stop() {
-      const id = source.state().soldiers.find((x) => x.life === "work")?.id;
-      if (!id) return say("no soldier is working");
+      // The pinned soldier, else the only one working: with several working and none pinned, an interrupt cannot be undone, so none is guessed.
+      const working = source.state().soldiers.filter((x) => x.life === "work").map((x) => x.id);
+      const id = open()[0]?.soldier ?? (working.length === 1 ? working[0] : undefined);
+      if (!working.length) return say("no soldier is working");
+      if (!id) return say(`${working.length} soldiers are working; pin one (answer its question) before stopping`);
       try { await source.interrupt(id); } catch (e) { return say(`could not stop ${id}: ${failure(e)}`); }
-      return say(undefined);
+      return say(`stopped ${id}`);
     },
     close: () => source.close(),
   };
