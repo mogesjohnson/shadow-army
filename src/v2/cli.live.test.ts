@@ -146,7 +146,7 @@ describe("sa live when stdin closes mid-question", () => {
 });
 
 describe("sa live when Ctrl+C comes", () => {
-  it.each(["open"] as const)("at the %s card: nothing is recorded or started, and it exits 130", async (stage) => {
+  it.each(["open", "send"] as const)("at the %s card: nothing is recorded or started, and it exits 130 (review 213 C1)", async (stage) => {
     office({ [stage]: [card(H("a"))] });
     const running = run("scout", "task");
     await vi.waitFor(() => expect(cards()).toBe(1));
@@ -156,7 +156,7 @@ describe("sa live when Ctrl+C comes", () => {
     expect(process.exitCode).toBe(130);
   });
 
-  it.each(["open"] as const)("while the %s card's trust request is in flight: no interrupt, no replay, exit 130 (C2)", async (stage) => {
+  it.each(["open", "send"] as const)("while the %s card's trust request is in flight: no interrupt, no replay, exit 130 (C2)", async (stage) => {
     let settle!: () => void;
     office({ [stage]: [card(H("a"))] }, () => new Promise((resolve) => { settle = () => resolve({}); }));
     const running = run("scout", "task");
@@ -166,6 +166,20 @@ describe("sa live when Ctrl+C comes", () => {
     settle();
     await running;
     expect(actions()).toEqual(stage === "open" ? ["open", "trust"] : ["open", "send", "trust"]);
+    expect(process.exitCode).toBe(130);
+  });
+
+  it("at a send-time card of the interactive form: the card is not answered, nothing is recorded, the session goes on, and it exits 130", async () => {
+    office({ send: [card(H("a"))] });
+    const running = run("scout");
+    await vi.waitFor(() => expect(actions()).toEqual(["open"]));
+    stdin.write("hello\n");
+    await vi.waitFor(() => expect(cards()).toBe(1));
+    ctrlC();
+    await vi.waitFor(() => expect(errors.join("\n")).toContain("it was interrupted"));
+    stdin.write("/exit\n");
+    await running;
+    expect(actions()).toEqual(["open", "send"]);
     expect(process.exitCode).toBe(130);
   });
 

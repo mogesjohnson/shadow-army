@@ -155,13 +155,15 @@ export function registerLiveCommand(program: Command): void {
       // `asking` is the command's whole exchange (it may be a dispatched turn); `waiting` is only the time the card waits for an answer.
       let asking: AbortController | undefined;
       let waiting = false;
+      // Ctrl+C reached a card that waited for its answer: the exchange ends declined, and that exits 130, not 1.
+      let interrupted = false;
       let inputEnded = false;
       let lineTaker: ((line: string | undefined) => void) | undefined;
       const stopAsking = () => { asking?.abort(); const take = lineTaker; lineTaker = undefined; take?.(undefined); };
       // With --json, stdout holds only the result: the card and its question go to stderr.
       const promptOutput = options.json ? process.stderr : process.stdout;
       const ask = async <T>(command: Record<string, unknown>, readLine?: () => Promise<string | undefined>) => {
-        asking = new AbortController();
+        asking = new AbortController(); interrupted = false;
         try { return await requestWithTrust<T>(command, { input: process.stdin, output: promptOutput, client, readLine, signal: asking.signal, onWait: (on) => { waiting = on; } }); }
         finally { asking = undefined; waiting = false; }
       };
@@ -172,7 +174,7 @@ export function registerLiveCommand(program: Command): void {
           stopAsking();
           closeInput?.();
           void client.close().catch(() => {});
-        } else if (waiting) stopAsking();
+        } else if (waiting) { interrupted = true; stopAsking(); }
         else void client.request({ action: "interrupt", soldier }).catch(() => {});
       };
       process.on("SIGINT", onStop);
@@ -180,7 +182,7 @@ export function registerLiveCommand(program: Command): void {
         console.log(options.json ? JSON.stringify(result, null, 2) : renderLiveResult(result));
         if (result.status !== "completed") process.exitCode = 1;
       };
-      const declined = (reason: string) => { console.error(reason); process.exitCode = 1; };
+      const declined = (reason: string) => { console.error(reason); process.exitCode = interrupted ? 130 : 1; };
       try {
         const opened = await ask({ action: "open", soldier });
         if (cancelled) return;
