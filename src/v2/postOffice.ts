@@ -850,7 +850,7 @@ export class PostOffice {
       // WSP-11: a soldier whose snapshot can't be made does not start, and never runs in the folder itself.
       if (!ws && !this.snapshots.ok) throw new Error(`${key} can't start: ${this.snapshots.reason}`);
       if (!ws && this.snapshots.ok) { await this.unheld(); snapshot = await this.openRecorded(this.snapshots.root, id); }
-    } catch (error) { await tree?.remove().catch(() => {}); await ws?.release(); throw error; }
+    } catch (error) { if (!this.keepsTree(id)) await tree?.remove().catch(() => {}); await ws?.release(); throw error; }
     const cwd = ws ? ws.cwd : snapshot!.path;
     const session: Session = { spec, id, cwd, instructions, ...(snapshot ? { snapshot } : {}), ...(tree ? { tree } : {}), generation: 0, restarts: 0, crashes: [], down: false, tainted: false, restartPending: false, ...(ws ? { write: { ws, repo: wsRepo!, claims: [...claims!] } } : {}) };
     // C3: other calls wait on the opening promise; the session is published only once its lease and channel exist.
@@ -918,9 +918,18 @@ export class PostOffice {
 
   /** PO-1: a turn's pending baseline needs its post office's identity at a later start, so the tree record stays with it. */
   private removeTree(session: Session): Promise<void> | undefined {
-    // A snapshot whose record stays (kept, or its removal failed) is judged at a later start by the same office line.
-    const snapshotKept = session.snapshot && existsSync(join(snapshotsDir(this.root), `${basename(session.snapshot.path)}.json`));
-    return snapshotKept || existsSync(join(turnsDir(this.root), `${session.id}.json`)) ? undefined : session.tree?.remove();
+    return this.keepsTree(session.id) ? undefined : session.tree?.remove();
+  }
+
+  /**
+   * A pending turn baseline, or any snapshot record of the session (its first, or a restart's `-r<n>`, kept, unremoved
+   * or left by an open that failed), is judged at a later start by the tree record's office line.
+   */
+  private keepsTree(id: string): boolean {
+    if (existsSync(join(turnsDir(this.root), `${id}.json`))) return true;
+    let names: string[] = [];
+    try { names = readdirSync(snapshotsDir(this.root)); } catch { /* no records */ }
+    return names.some((name) => name === `${id}.json` || (name.startsWith(`${id}-r`) && /^\d+\.json$/.test(name.slice(id.length + 2))));
   }
 
   /** WSP-11: a snapshot with its record: the path before it is made, its git folder and HEAD once it is, for a later start. */

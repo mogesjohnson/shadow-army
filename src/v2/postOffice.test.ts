@@ -1500,6 +1500,26 @@ describe("M1b-26 PO-1 recovery of earlier offices' trees, turns and snapshots (f
     expect(existsSync(opened.cwd)).toBe(false);
   });
 
+  it("keeps the tree record when a snapshot that was recorded fails to open, so a later start resolves it (WSP-11, PO-1)", async () => {
+    const repo = makeRepo(); repos.push(repo);
+    let fail = true;
+    const gitFactory: GitFactory = (gitRepo) => {
+      const harness = new HarnessGit({ repo: gitRepo, hooksDir: join(repo.dir, ".shadow", "v2", "hooks") });
+      return { run: async (args, kind, cwd) => fail && args[0] === "worktree" && args[1] === "add" ? { code: 1, stdout: "", stderr: "add failed" } : harness.run(args, kind, cwd) };
+    };
+    const first = await PostOffice.create({ cwd: repo.dir, credential, roster, gitFactory, processOps: fakeOps(new Map()), channelFactory: idle });
+    await expect(first.open("scout")).rejects.toThrow();
+    await first.close();
+    const [record] = readdirSync(v2(repo.dir, "snapshots"));
+    expect([treeFiles(repo.dir), record]).toEqual([[record!.replace(/\.json$/, ".jsonl")], expect.stringMatching(/^session-.*\.json$/)]);
+    fail = false;
+    const events: OfficeEvent[] = [];
+    const second = await start(repo.dir, fakeOps(new Map([[process.pid, 2]])), events);
+    await second.open("scout");
+    expect(readdirSync(v2(repo.dir, "snapshots"))).not.toContain(record);
+    expect(events.some((event) => event.type === "startup" && (event.data as { unresolved?: boolean }).unresolved)).toBe(false);
+  });
+
   it("reconnects after a containment failure only once the processes it named have stopped (PO-15)", async () => {
     const repo = makeRepo(); repos.push(repo);
     const alive = new Map<number, number>(), events: OfficeEvent[] = [], channels: ChannelOptions[] = [];
