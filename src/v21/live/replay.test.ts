@@ -1,8 +1,8 @@
-import { mkdtemp, mkdir, writeFile, readFile, readdir, rm } from "node:fs/promises";
+import { mkdtemp, mkdir, writeFile, readFile, readdir, rm, utimes } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
-import { loadReplay, parseLog, replayAt, replayModel, replayProps } from "./replay.js";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { loadReplay, officeRoot, parseLog, replayAt, replayModel, replayProps } from "./replay.js";
 import type { Soldier } from "../ui/model.js";
 
 const army: Soldier[] = [
@@ -190,5 +190,54 @@ describe("T6 only the latest run", () => {
     const m = replayModel(parseLog("post-office.jsonl", text).records, army);
     expect(m.steps.map((s) => s.kind)).toEqual(["sent"]);
     expect(replayAt(m, 1).scene.briefs.sent).toBe(1);
+  });
+});
+
+describe("build notes 209", () => {
+  it("C1: started from a subfolder, the replay reads the office's logs under the repository root", async () => {
+    const { root } = await logsDir({ "iron.jsonl": log(opened(1), started(2, "a"), confirmed(2, "a")) });
+    await mkdir(join(root, ".git"));
+    const sub = join(root, "src", "deep");
+    await mkdir(sub, { recursive: true });
+    expect(officeRoot(sub)).toBe(root);
+    expect(replayProps(sub, army).replay.steps).toBe(0); // the old call: the cwd itself holds no logs
+    expect(replayProps(officeRoot(sub), army).replay).toMatchObject({ step: 1, steps: 1 });
+  });
+
+  it("C2: a cut log and skipped lines are said on the replay screen, and a clean run says nothing", async () => {
+    const whole = log(opened(1), started(2, "a"), confirmed(2, "a"));
+    const clean = await logsDir({ "iron.jsonl": whole });
+    expect(replayProps(clean.root, army).scene.hint).toBe("esc back to live");
+    const cut = await logsDir({ "iron.jsonl": whole + '{"soldier":"iron","type":"deliv' });
+    expect(replayProps(cut.root, army).scene.hint).toBe("esc back to live · a log was cut off");
+    const bad = await logsDir({ "iron.jsonl": log(opened(1), "not json", "[1]", started(2, "a"), confirmed(2, "a")) });
+    expect(replayProps(bad.root, army).scene.hint).toBe("esc back to live · 2 unreadable lines skipped");
+  });
+
+  it("C3: a log last written before the run began is not read; one written at that very time is", async () => {
+    const start = (s: number) => row({ type: "started", time: T(s), pid: 1 });
+    const { dir, root } = await logsDir({
+      "post-office.jsonl": log(start(0), start(20)),
+      "old.jsonl": log(opened(1, "old"), started(2, "o", "old run", "old"), confirmed(2, "o")),
+      "tie.jsonl": log(opened(21, "tie"), started(22, "t", "same time", "tie"), confirmed(22, "t")),
+      "new.jsonl": log(opened(21), started(23, "n"), confirmed(23, "n")),
+    });
+    const at = (s: number) => new Date(T(s));
+    await utimes(join(dir, "old.jsonl"), at(2), at(2));
+    await utimes(join(dir, "tie.jsonl"), at(20), at(20)); // written at the very time the run began
+    await utimes(join(dir, "new.jsonl"), at(30), at(30));
+    const props = replayProps(root, army);
+    expect(props.scene.messages.map((x) => x.to).sort()).toEqual(["iron", "tie"]);
+    expect(props.scene.briefs.sent).toBe(2);
+  });
+
+  it("C3: each line is parsed once: the confirmation is found in the same pass", () => {
+    const spy = vi.spyOn(JSON, "parse");
+    const text = log(opened(1), started(2, "a"), confirmed(2, "a"), started(3, "b"));
+    const parsed = parseLog("iron.jsonl", text);
+    const calls = spy.mock.calls.length;
+    spy.mockRestore();
+    expect(calls).toBe(4);
+    expect(parsed.records.filter((r) => r.type === "turn_started").map((r) => r.opening)).toEqual(["a"]);
   });
 });
