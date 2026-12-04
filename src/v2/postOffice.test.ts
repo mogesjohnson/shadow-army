@@ -1,4 +1,5 @@
 import type { TreeListing } from "./contain/windows.js";
+import type { Identity } from "./contain/trees.js";
 import * as fsPromises from "node:fs/promises";
 import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
@@ -1433,6 +1434,47 @@ describe("M1b-26 PO-1 recovery of earlier offices' trees, turns and snapshots (f
     await second.open("scout");
     expect(readdirSync(v2(repo.dir, "turns"))).toEqual([]);
     expect(events.some((event) => event.type === "late_guard" && /checked after its post office stopped/.test((event.data as { line: string }).line))).toBe(true);
+  });
+
+  /** A channel whose turn fails containment: its stream closes with `containmentStopped: false` before the result. */
+  const leaky = (options: ChannelOptions, guardian?: Identity): NativeChannel => ({ ...idle(options), ...(guardian ? { guardian } : {}),
+    async send(text) { options.onEvent({ type: "closed", data: { containmentStopped: false } }); return { status: "completed", text, refusal: false }; } });
+
+  it("holds a containment turn's guard until the named processes end, and the turn is interrupted (C5, PO-15)", async () => {
+    const repo = makeRepo(); repos.push(repo);
+    const alive = new Map([[600, 6]]), ended: number[] = [], events: OfficeEvent[] = [];
+    const made = await PostOffice.create({ cwd: repo.dir, credential, roster, processOps: fakeOps(alive, ended), onEvent: (event) => events.push(event),
+      channelFactory: (options) => leaky(options, { pid: 600, startTime: 6 }) });
+    // The soldier stays down after a containment failure, so closing the office reports it.
+    const result = await made.send("scout", "spawn and leak").finally(() => made.close().catch(() => {}));
+    expect([result.status, ended]).toEqual(["interrupted", [600]]);
+    expect(result.error?.message).toMatch(/the processes it named have stopped; nothing is applied/);
+    expect(events.find((event) => event.type === "containment_turn")?.data).toEqual(expect.objectContaining({ ended: true }));
+  });
+
+  it("cuts a containment turn's guard short when no process was named, and says what it can't cover (C5, PO-15)", async () => {
+    const repo = makeRepo(); repos.push(repo);
+    const made = await PostOffice.create({ cwd: repo.dir, credential, roster, processOps: fakeOps(new Map()), channelFactory: (options) => leaky(options) });
+    const result = await made.send("scout", "leak unnamed").finally(() => made.close().catch(() => {}));
+    expect(result.status).toBe("interrupted");
+    expect(result.error?.message).toMatch(/may still be running, and what they change won't be on the turn's attribution card/);
+  });
+
+  it("reconnects after a containment failure only once the processes it named have stopped (PO-15)", async () => {
+    const repo = makeRepo(); repos.push(repo);
+    const alive = new Map<number, number>(), events: OfficeEvent[] = [], channels: ChannelOptions[] = [];
+    const made = await PostOffice.create({ cwd: repo.dir, credential, roster, processOps: fakeOps(alive, [], { result: "declined" }), onEvent: (event) => events.push(event),
+      channelFactory: (options) => { channels.push(options); return { ...idle(options), guardian: { pid: 600, startTime: 6 } }; } }); offices.push(made);
+    await made.send("scout", "records the guardian");
+    alive.set(600, 6);
+    channels[0]!.onEvent({ type: "closed", data: { containmentStopped: false } });
+    await expect(made.open("scout")).rejects.toThrow("not confirmed stopped");
+    await expect(made.closeSession("scout")).rejects.toThrow("not confirmed stopped");
+    expect((events.findLast((event) => event.type === "containment_failed")?.data as { message: string }).message).toMatch(/1 process couldn't be ended \(600 fake 600\)/);
+    expect(channels).toHaveLength(1);
+    alive.delete(600);
+    await made.open("scout");
+    expect([channels.length, made.downSoldiers.isDown("scout")]).toEqual([2, false]);
   });
 });
 

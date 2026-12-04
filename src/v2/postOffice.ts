@@ -18,7 +18,7 @@ import type { ChannelEvent, ChannelFactory, NativeChannel, RetryNotice, TurnResu
 import { ClaudeChannel } from "./claude.js";
 import { buildStandingInstructions, InstructionsTooLargeError, MAX_INSTRUCTION_TOKENS } from "./instructions.js";
 import { redact, REDACTED, SessionLogs } from "./logs.js";
-import { compareStart, containmentFailedMessage, DownSoldiers, parseTreeLine, TreeRecord, treesDir, windowsIdentity, type Identity } from "./contain/trees.js";
+import { compareStart, containmentFailedMessage, DownSoldiers, holdGuardOpen, parseTreeLine, readTrees, stillRunning, TreeRecord, treesDir, windowsIdentity, type Identity, type Leftover, type ProcessOps } from "./contain/trees.js";
 import { readVerifiedTrees, sweepTrees, systemOps, type SweepOps, type VerifiedTree } from "./contain/sweep.js";
 import type { LeaseRecord } from "./lease.js";
 import { loadV2Roster, resolveShadowNames } from "./roster.js";
@@ -153,6 +153,8 @@ interface Session {
   restartPending: boolean;
   stopRequested?: boolean;
   containmentFailed?: boolean;
+  /** PO-15: stops a guard held open for a failed containment's processes, when the session closes. */
+  guardHold?: AbortController;
   /** WSP-11's throwaway snapshot of HEAD, outside the folder; a read-only session's working directory. */
   snapshot?: Snapshot;
   /** WSP-11: what the running read-only turn began with. */
@@ -755,7 +757,15 @@ export class PostOffice {
     this.check();
     let existing = this.sessions.get(key);
     if (existing?.down) {
-      if (existing.containmentFailed) throw new Error("native descendants were not confirmed stopped; end this caller and inspect them before starting another session");
+      if (existing.containmentFailed) {
+        // PO-15: a reconnect starts the CLI only once no process the failure named still runs; unnamed ones keep it down.
+        const ops = this.ops, left = await this.leftovers(existing);
+        if (left !== "unknown" && !this.downSoldiers.isDown(key)) this.downSoldiers.fail(key, left);
+        if (left === "unknown" || !ops || !(await this.downSoldiers.mayStart(key, this.processOps(ops, left)))) {
+          throw new Error("native descendants were not confirmed stopped; end this caller and inspect them before starting another session");
+        }
+        await this.removeTree(existing)?.catch(() => {});
+      }
       if (existing.active) throw new Error("cannot reconnect while the previous turn is finalizing");
       await existing.channel?.close();
       await this.releaseWrite(existing);
@@ -906,6 +916,31 @@ export class PostOffice {
   /** PO-1: a turn's pending baseline needs its post office's identity at a later start, so the tree record stays with it. */
   private removeTree(session: Session): Promise<void> | undefined {
     return existsSync(join(turnsDir(this.root), `${session.id}.json`)) ? undefined : session.tree?.remove();
+  }
+
+  /** PO-15's checks bound to identity: a probe that can't tell counts a named process as still running; an end is `endIdentity`. */
+  private processOps(ops: SweepOps, named: readonly Identity[]): ProcessOps {
+    return {
+      startTimeOf: async (pid) => {
+        const now = await ops.probe(pid).catch(() => "unknown" as const);
+        if (now === "absent") return undefined;
+        if (now !== "unknown") return now;
+        const one = named.find((each) => each.pid === pid);
+        return one ? one.creationTime ?? one.startTime : undefined;
+      },
+      end: async (processes) => { for (const one of processes) await ops.endIdentity(one, false).catch(() => "declined"); },
+    };
+  }
+
+  /** PO-15: the processes of the session's tree record that still run, with their command lines; `"unknown"` when none was recorded. */
+  private async leftovers(session: Session): Promise<Leftover[] | "unknown"> {
+    const ops = this.ops;
+    const lines = (await readTrees(this.root).catch(() => [])).find((tree) => tree.id === session.id)?.lines ?? [];
+    const named: Leftover[] = lines.flatMap((line) => "pid" in line && line.kind !== "post-office"
+      ? [{ pid: line.pid, startTime: line.startTime, ...(line.creationTime === undefined ? {} : { creationTime: line.creationTime }), command: "" }] : []);
+    if (!ops || named.length === 0) return "unknown";
+    const left = await stillRunning(this.processOps(ops, named), named);
+    return Promise.all(left.map(async (one) => ({ ...one, command: (await ops.commandOf?.(one.pid).catch(() => undefined)) ?? "" })));
   }
 
   /**
@@ -1142,6 +1177,21 @@ export class PostOffice {
     if (result.status === "completed") session.loginNeeded = false;
     else if (result.error?.kind === "login_needed") session.loginNeeded = true;
     await this.listTree(session).catch((error: unknown) => this.record({ soldier: session.spec.key, type: "tree_record", data: { listed: false, reason: message(error) } }, session));
+    // PO-15 (C5): while a process the failed containment named still runs, the guard stays open; with none named it is cut
+    // short, and the turn says what it can't cover. Either way the turn is interrupted (PO-8) and nothing it did is applied.
+    let containment: string | undefined;
+    if (session.containmentFailed) {
+      const ops = this.ops, left = ops ? await this.leftovers(session) : "unknown";
+      session.guardHold = new AbortController();
+      const held = left !== "unknown" && left.length === 0 ? "ended"
+        : ops ? await holdGuardOpen(left, this.processOps(ops, left === "unknown" ? [] : left), { wait: (ms) => ops.wait(ms), signal: session.guardHold.signal }) : "cut-short";
+      session.guardHold = undefined;
+      containment = held === "ended"
+        ? "containment failed during the turn; the processes it named have stopped; nothing is applied"
+        : "containment failed during the turn; processes the CLI started may still be running, and what they change won't be on the turn's attribution card; nothing is applied";
+      result = { ...result, status: "interrupted", error: { kind: result.error?.kind ?? "transport", message: result.error ? `${result.error.message}\n${containment}` : containment } };
+      this.record({ soldier: session.spec.key, type: "containment_turn", data: { ended: held === "ended", line: containment } }, session);
+    }
     const changes: string[] = startFailure ? [`checkout guard could not start: ${startFailure}`] : [];
     const start = session.turnStart;
     session.turnStart = undefined;
@@ -1194,10 +1244,11 @@ export class PostOffice {
       session.down = true;
       await session.channel!.close();
       const guard = `${session.write ? "checkout guard failed; nothing is applied" : "read-only guard failed"}; partial work is retained at ${session.cwd}: ${changes.join("; ")}`;
-      // PO-8: the CLI's own error keeps its kind and words; the guard failure follows it.
-      result = { ...result, status: "failed", error: result.error ? { ...result.error, message: `${result.error.message}\n${guard}` } : { kind: "other", message: guard } };
-      if (write) write = { ...write, applicable: false, reason: changes.join("; ") };
-    }
+      // PO-8: the CLI's own error keeps its kind and words; the guard failure follows it. A containment failure's turn stays
+      // interrupted (C5), and its line stays ahead of the guard's in the error and the write's reason.
+      result = { ...result, status: containment ? "interrupted" : "failed", error: result.error ? { ...result.error, message: `${result.error.message}\n${guard}` } : { kind: "other", message: guard } };
+      if (write) write = { ...write, applicable: false, reason: containment ? `${containment}; ${changes.join("; ")}` : changes.join("; ") };
+    } else if (write && containment) write = { ...write, applicable: false, reason: containment };
     const tip = session.write?.tip;
     if (session.write && write) session.write.tip = write.tip;
     // M1-AC28: only a completed turn that passed the guard and the audit reaches the owner's folder, and only its own
@@ -1304,6 +1355,7 @@ export class PostOffice {
     if (!session || (only !== undefined && session.id !== only)) return;
     session.down = true;
     session.wake?.();
+    session.guardHold?.abort();
     let failure: string | undefined;
     try { await session.channel?.close(); } catch (error) {
       session.containmentFailed = true;
@@ -1313,8 +1365,9 @@ export class PostOffice {
     await session.restart;
     if (session.containmentFailed) {
       // PO-15: the tree record stays for the next start's sweep (PO-16), and the soldier stays down.
-      this.downSoldiers.fail(key);
-      this.record({ soldier: key, type: "containment_failed", data: { message: containmentFailedMessage(this.names.get(key) ?? key, failure ? { reason: failure } : { leftovers: "unknown" }) } }, session);
+      const leftovers = await this.leftovers(session);
+      this.downSoldiers.fail(key, leftovers === "unknown" ? [] : leftovers);
+      this.record({ soldier: key, type: "containment_failed", data: { message: containmentFailedMessage(this.names.get(key) ?? key, failure ? { reason: failure } : { leftovers }) } }, session);
       throw new Error(`native descendants for ${key} were not confirmed stopped`);
     }
     // PO-16: the tree has ended, so its entry goes, unless a turn's baseline is still pending (PO-1, C6): a later start
