@@ -5,7 +5,7 @@ import * as fsPromises from "node:fs/promises";
 import { PassThrough, Writable } from "node:stream";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it, vi } from "vitest";
-import { checkContainment, createContainmentGate, type CheckOptions, type ChecksumsOutcome, type Clock, type StepContext, type StepOutcome, type SystemSteps } from "./check.js";
+import { checkContainment, createContainmentGate, windowsSteps, windowsSystems, type ScriptRun, type WindowsStepOptions, type CheckOptions, type ChecksumsOutcome, type Clock, type StepContext, type StepOutcome, type SystemSteps } from "./check.js";
 import * as contain from "./index.js";
 import type { ManagedProcess } from "./index.js";
 import { failureMessage, type Failure, type Where } from "./messages.js";
@@ -331,11 +331,17 @@ describe("PO-14 messages per cause (AC18)", () => {
     { cause: "cannot-run", smartAppControl: state },
   ];
 
+  it.each(sac(2))("names evaluation, not a block, when its value is 2: %j", (failure) => {
+    const text = failureMessage(failure, where);
+    expect(text).toContain("in evaluation");
+    expect(text).not.toContain("Smart App Control blocked");
+  });
+
   it.each(sac(1))("names Smart App Control when its value is 1: %j", (failure) => {
     expect(failureMessage(failure, where)).toContain("Smart App Control blocked Shadow Army's Windows script or its DLL");
   });
 
-  it.each([0, 2, undefined] as const)("does not name it when its value is %s", (state) => {
+  it.each([0, undefined] as const)("does not name it when its value is %s", (state) => {
     for (const failure of sac(state)) expect(failureMessage(failure, where)).not.toContain("Smart App Control");
   });
 
@@ -441,4 +447,104 @@ describe.skipIf(process.platform !== "win32")("Windows driver: cancel and no-gra
     expect(closeMs).toBeGreaterThan(1900);
     expect(killMs).toBeLessThan(1500);
   }, 30_000);
+});
+
+describe("PO-14 Windows steps (PO-19)", () => {
+  const dir = fileURLToPath(new URL("../../../package.json", import.meta.url)); // any two files that exist
+  const there = { script: dir, dll: dir };
+  const refused: ScriptRun = { exitCode: 2, stdout: '{"kind":"refused","reason":"unknown operation"}\n', stderr: "" };
+  const win = (over: WindowsStepOptions = {}, spawnOver: Partial<CheckOptions> = {}) => {
+    const clock = new FakeClock();
+    return { clock, options: base({ clock, ...spawnOver }, windowsSteps({
+      ...there, run: async () => refused, readPolicyState: async () => 0, verify: async () => null, ...over })) };
+  };
+  const failed = async (over: WindowsStepOptions = {}, spawnOver: Partial<CheckOptions> = {}) => {
+    const result = await checkContainment(win(over, spawnOver).options);
+    if (result.ok) throw new Error("the check passed");
+    return result;
+  };
+
+  it("passes when the script refuses the operation it doesn't have, in a job", async () => {
+    const probe = fakeProbe();
+    const spawn: CheckOptions["spawn"] = async (...args) => Object.assign(await probe.spawn(...args), {
+      list: async () => ({ status: "listed", processes: [{ pid: 10, startTime: 0 }, { pid: 12, startTime: 0 }] }) }) as ManagedProcess;
+    const result = await checkContainment(win({}, { spawn }).options);
+    expect(result.ok && result.containment).toContain("Job Object");
+  });
+
+  it("step 1: a missing DLL is its own message", async () => {
+    const result = await failed({ dll: `${dir}.missing` });
+    expect([result.step, result.failure.cause]).toEqual(["helper", "cannot-run"]);
+    expect(result.message).toContain("package.json.missing is missing");
+    expect((await failed({ dll: `${dir}.missing`, readPolicyState: async () => 1 })).message).not.toMatch(/Smart App Control/); // a reinstall fixes it
+  });
+
+  it("step 2 fails after step 1 passed, and the script ran once", async () => {
+    const run = vi.fn(async () => refused);
+    const result = await failed({ run, verify: async () => ({ cause: "changed", file: "native/windows/SaContain.dll" }) });
+    expect([result.step, result.failure.cause]).toEqual(["checksums", "changed"]);
+    expect(run).toHaveBeenCalledTimes(1);
+  });
+
+  it("step 3: Smart App Control on names it; evaluation has its own message; off and unreadable add nothing", async () => {
+    const constrained: ScriptRun = { exitCode: 3, stdout: '{"kind":"refused","reason":"language mode","detail":"ConstrainedLanguage"}\n', stderr: "" };
+    const on = await failed({ run: async () => constrained, readPolicyState: async () => 1 });
+    expect(on.message).toContain("Smart App Control blocked");
+    expect(on.step).toBe("mode");
+    const evaluation = await failed({ run: async () => constrained, readPolicyState: async () => 2 });
+    expect(evaluation.message).toContain("ConstrainedLanguage mode");
+    expect(evaluation.message).toContain("in evaluation");
+    for (const read of [async () => 0, async () => undefined, async () => { throw new Error("denied"); }]) {
+      const quiet = await failed({ run: async () => constrained, readPolicyState: read });
+      expect(quiet.failure).toEqual({ cause: "constrained-language", smartAppControl: quiet.failure.cause === "constrained-language" ? quiet.failure.smartAppControl : undefined });
+      expect(quiet.message).not.toMatch(/Smart App Control/);
+    }
+  });
+
+  it("step 3: a DLL that won't load names its code; a Group Policy execution policy names the policy", async () => {
+    const dll = await failed({ run: async () => ({ exitCode: 4, stdout: '{"kind":"refused","reason":"dll load","detail":"0x800711C7 blocked"}\n', stderr: "" }) });
+    expect(dll.failure).toMatchObject({ cause: "dll-load", code: "0x800711C7" });
+    const policy = await failed({ run: async () => ({ exitCode: 1, stdout: "", stderr: "File sa-contain.ps1 cannot be loaded. The file is not digitally signed. AllSigned" }) });
+    expect(policy.failure).toEqual({ cause: "execution-policy", policy: "AllSigned" });
+    expect([dll.step, policy.step]).toEqual(["helper", "helper"]); // PO-14 step 1: the script cannot be run
+    const other = await failed({ run: async () => ({ exitCode: 7, stdout: "", stderr: "" }) });
+    expect(other.message).toContain("exit code 7");
+  });
+
+  it("a step that hangs past 10 s times out in its own message and kills what it started", async () => {
+    const killed = vi.fn();
+    let started!: () => void;
+    const running = new Promise<void>((done) => { started = done; });
+    const { clock, options } = win({ run: (_script, _signal, killOnFail) => { killOnFail(killed); started(); return new Promise<ScriptRun>(() => {}); } });
+    const pending = checkContainment(options);
+    await running; // the earlier steps read real files; the 10 s counts only once the script is running
+    await clock.advance(11_000);
+    const result = await pending;
+    expect(result).toMatchObject({ ok: false, step: "helper", failure: { cause: "timeout", step: "helper" } });
+    expect(result.ok ? "" : result.message).toContain("still in the helper step");
+    await flush();
+    expect(killed).toHaveBeenCalledTimes(1);
+  });
+
+  it("a launcher the driver refuses (a stale build) says to reinstall, not 'containment failed'", async () => {
+    const spawn = async () => { throw Object.assign(new Error("the packaged launcher is out of date"), { launchRefused: true }); };
+    const result = await failed({}, { spawn });
+    expect([result.step, result.failure.cause]).toEqual(["probe", "cannot-run"]);
+    expect(result.message).toContain("out of date");
+    expect(result.message).toContain("Reinstall Shadow Army");
+    expect((await failed({ readPolicyState: async () => 1 }, { spawn })).message).not.toMatch(/Smart App Control/);
+  });
+
+  it("the listing: an incomplete or missing one fails the probe step", async () => {
+    const child = { list: async () => ({ status: "incomplete", reason: "the query timed out", lastVerified: [] }) };
+    const listTree = windowsSteps(there).listTree;
+    await expect(listTree({} as StepContext, 10, child as unknown as ManagedProcess)).rejects.toThrow("timed out");
+    await expect(listTree({} as StepContext, 10, undefined)).rejects.toThrow("no process listing");
+    const listed = { list: async () => ({ status: "listed", processes: [{ pid: 10, startTime: 0 }, { pid: 12, startTime: 0 }] }) };
+    await expect(listTree({} as StepContext, 10, listed as unknown as ManagedProcess)).resolves.toMatchObject({ pids: [10, 12] });
+  });
+
+  it("registers a table entry for both Windows processors", () => {
+    expect(Object.keys(windowsSystems())).toEqual(["win32-x64", "win32-arm64"]);
+  });
 });
