@@ -1639,6 +1639,86 @@ describe("M1b-26 PO-1 recovery of earlier offices' trees, turns and snapshots (f
     await made.open("scout");
     expect([channels.length, made.downSoldiers.isDown("scout")]).toEqual([2, false]);
   });
+
+  /** PO-8: a claude channel whose turn `run <ids>` starts those background tasks; `task` sends a later task frame. */
+  async function background() {
+    const repo = makeRepo(); repos.push(repo);
+    const events: OfficeEvent[] = [], channels: ChannelOptions[] = [];
+    const listing: { now: TreeListing } = { now: { status: "listed", processes: [{ pid: 700, startTime: 1 }] } };
+    const made = await PostOffice.create({ cwd: repo.dir, credential, roster, processOps: fakeOps(new Map()), backgroundPollMs: 5, restartDelaysMs: [0, 0, 0], onEvent: (event) => events.push(event),
+      channelFactory: (options) => { channels.push(options); return { ...idle(options), guardian: { pid: 600, startTime: 6 }, list: async () => listing.now,
+        async send(text) {
+          for (const id of text.split(" ").slice(1)) options.onEvent({ type: "raw", data: { type: "system", subtype: "task_started", task_id: id } });
+          return { status: "completed", text, refusal: false };
+        } }; } }); offices.push(made);
+    const task = (subtype: string, id: string) => channels.at(-1)!.onEvent({ type: "raw", data: { type: "system", subtype, task_id: id } });
+    const held = (type: string) => events.filter((event) => event.type === type).map((event) => event.data);
+    // A turn whose hold has begun: its first background_work line is out.
+    const turn = async (text: string) => {
+      const state = { done: false }, before = held("background_work").length;
+      const result = made.send("scout", text).finally(() => { state.done = true; });
+      await until(() => held("background_work").length > before);
+      return { result, state };
+    };
+    return { repo, made, channels, listing, task, turn, held, settle: () => new Promise((done) => setTimeout(done, 60)) };
+  }
+
+  it("holds the turn and its guard until the last of two overlapping tasks reports, once each (PO-8)", async () => {
+    const { repo, task, turn, held, settle } = await background();
+    const run = await turn("run t1 t2");
+    await settle();
+    expect(run.state.done).toBe(false);
+    expect(held("background_work")[0]).toEqual({ tasks: ["t1", "t2"], processes: [] });
+    task("task_notification", "t1"); task("task_notification", "t1");
+    await settle();
+    expect(run.state.done).toBe(false);
+    // What the open work changes belongs to the turn: its guard is still open.
+    repo.write("late.txt", "written by the background task\n");
+    task("task_notification", "t2");
+    const result = await run.result;
+    expect(result.status).toBe("failed");
+    expect(result.error?.message).toMatch(/late\.txt/);
+  });
+
+  it("re-lists the tree while held and records joined processes by identity, a reused pid as a new process (PO-8, PO-11)", async () => {
+    const { made, listing, task, turn, held, settle } = await background();
+    const opened = await made.open("scout");
+    const run = await turn("run t1");
+    listing.now = { status: "listed", processes: [{ pid: 700, startTime: 1 }, { pid: 701, startTime: 2 }] };
+    await until(() => held("background_work").length === 2);
+    // pid 700 ended and was reused by another process: same pid, a new start time.
+    listing.now = { status: "listed", processes: [{ pid: 701, startTime: 2 }, { pid: 700, startTime: 9 }] };
+    await until(() => held("background_work").length === 3);
+    await settle();
+    task("task_notification", "t1");
+    await run.result;
+    expect(held("background_work").slice(1, 3)).toEqual([{ tasks: ["t1"], processes: [{ pid: 701, startTime: 2 }] }, { tasks: ["t1"], processes: [{ pid: 700, startTime: 9 }] }]);
+    expect(await treeLines(made.root, opened.session)).toEqual(expect.arrayContaining([{ kind: "process", pid: 701, startTime: 2 }, { kind: "process", pid: 700, startTime: 9 }]));
+    expect(held("background_work").at(-1)).toEqual({ ended: true, joined: [{ pid: 701, startTime: 2 }, { pid: 700, startTime: 9 }] });
+    // A notification before its start (out of order) never opens a task.
+    task("task_notification", "t3");
+    expect((await made.send("scout", "run t3")).status).toBe("completed");
+    expect(held("background_work")).toHaveLength(4);
+  });
+
+  it("ends the hold when the stream dies, the owner stops it or the session closes on a task that never reports (PO-8)", async () => {
+    const { made, channels, turn, held, settle } = await background();
+    const died = await turn("run t1");
+    channels[0]!.onEvent({ type: "closed", data: {} });
+    expect((await died.result).error?.message).toMatch(/process ended before background task t1 reported; nothing is applied/);
+    await until(() => held("restarted").length === 1);
+    expect(channels).toHaveLength(2);
+    const stopped = await turn("run t2");
+    await made.interrupt("scout");
+    const result = await stopped.result;
+    expect(result.status).toBe("interrupted");
+    expect(result.error?.message).toMatch(/background task t2 was still running/);
+    const never = await turn("run t3");
+    await settle();
+    expect(never.state.done).toBe(false);
+    await made.closeSession("scout");
+    expect(never.state.done).toBe(true);
+  });
 });
 
 describe("M1b-26 review 11: write sessions on harness git, and reconnect cleanup", () => {
