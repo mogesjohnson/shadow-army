@@ -4,6 +4,15 @@ Big changes and architecture questions. Only the orchestrator writes this file (
 
 The owner pre-approved the orchestrator's recommendations on 2026-11-23. Each entry says whether the work went ahead on its recommendation or waits for the owner. Newest first.
 
+## S-11 A claude background task that never reports (2026-12-04, w383-fix183 for orch-89)
+
+From review 215 C3 on #183. PO-8 holds a turn until each background task reports, "at the latest at the CLI's own time limit for background work". claude's background shells have no such limit, so a task that never reports (`npm run dev`, a watcher) holds the turn until the owner stops it. A stopped task stays open, because `stop_task` isn't wired yet, so every later turn holds again and is interrupted with "nothing is applied" until the CLI restarts.
+
+- **Options:** A: wire `stop_task` in `src/v2/claude.ts` so the owner's stop (MSG-9) ends each open task, which PO-8 already asks for. B: add our own limit for a held turn, which needs a spec number and a D-number. C: keep it as it is; the stop line names the open tasks.
+- **Recommended:** A. It is what PO-8 says, and it adds no limit of our own. B only if a never-ending task should end the turn without the owner.
+- **Can be undone:** yes, inside the repository. A is a build task for `claude.ts` (not in #183's files).
+- **Status:** orch-89 chose A (2026-12-04): a later build task for `claude.ts`, queued after T6; #183 records it as a build note.
+
 ## S-10 The Ink app beside a post office the mod already runs (2026-12-04, orch-85)
 
 - **Question:** the post office has one owner (`.shadow/v2/post-office.lock`). The live Ink app (plan `.shadow/v2-tools/tasks/ink-live-plan.md`) runs its own office through `OfficeClient`. When the Claude Code mod already holds the office, should the Ink app watch it?
