@@ -938,6 +938,9 @@ export class PostOffice {
     // The snapshot root goes in the record too: a later start finds it even after SHADOW_ARMY_SNAPSHOTS changed.
     await writeAtomic(file, JSON.stringify({ path: join(snapshotSubfolder(root, this.root), sessionId), root }));
     const snapshot = await openSnapshot({ root, folder: this.root, sessionId, repo: this.repo, git: this.harness });
+    // Its git folder is recorded before the HEAD read joins it to the hold: a kill between them leaves a made snapshot's
+    // record, which a later start removes as the hold's own, worktree entry included, rather than as one never made.
+    await writeAtomic(file, JSON.stringify({ path: snapshot.path, root, gitDir: snapshot.gitDir }));
     // The HEAD it was made at, so a later start can report a commit made in it (WSP-11); left out when it can't be read.
     const head = await this.harness({ gitDir: snapshot.gitDir, workTree: snapshot.path, commonDir: snapshot.commonDir }).run(["rev-parse", "HEAD"], "guard");
     await writeAtomic(file, JSON.stringify({ path: snapshot.path, root, gitDir: snapshot.gitDir, ...(head.code === 0 ? { head: head.stdout.trim() } : {}) }));

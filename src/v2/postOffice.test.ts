@@ -87,7 +87,8 @@ describe("M1 office integration with synthetic native processes", () => {
     const logs = join(repo.dir, ".shadow", "v2", "logs");
     for (const path of await readdir(logs)) expect(await readFile(join(logs, path), "utf8")).not.toContain(credential);
     expect(await readFile(join(repo.dir, "src/a.ts"), "utf8")).toBe("owner's uncommitted work\n");
-  }, 30_000);
+  // Five read-only turns, each with its baseline on disk and ~440 ms harness git calls: about 31-33 s on Windows (30 s before PO-1).
+  }, 60_000);
 
   windowsOnly.each(["die", "partial"])("finalizes both guards after %s, retains partial work, then requires explicit reconnect without replay", async (prompt) => {
     const { repo, office, events } = await setup();
@@ -1519,6 +1520,34 @@ describe("M1b-26 PO-1 recovery of earlier offices' trees, turns and snapshots (f
     expect(readdirSync(v2(repo.dir, "snapshots"))).not.toContain(record);
     expect(events.some((event) => event.type === "startup" && (event.data as { unresolved?: boolean }).unresolved)).toBe(false);
   });
+
+  it("records a snapshot's git folder before the HEAD read that joins it to the hold, so a kill there is cleaned up at the next start (WSP-11)", async () => {
+    const repo = makeRepo(); repos.push(repo);
+    // The office is killed during the snapshot's HEAD read: that call never returns.
+    const gitFactory: GitFactory = (gitRepo) => {
+      const harness = new HarnessGit({ repo: gitRepo, hooksDir: join(repo.dir, ".shadow", "v2", "hooks") });
+      const inSnapshot = gitRepo.gitDir.replace(/\\/g, "/").includes("/worktrees/");
+      return { run: (args, kind, cwd) => inSnapshot && args[0] === "rev-parse" && args[1] === "HEAD" ? new Promise<never>(() => {}) : harness.run(args, kind, cwd) };
+    };
+    const first = await PostOffice.create({ cwd: repo.dir, credential, roster, gitFactory, processOps: fakeOps(new Map()), channelFactory: idle });
+    void first.open("scout");
+    const records = v2(repo.dir, "snapshots");
+    let name: string | undefined, record: { path?: string; gitDir?: string } = {};
+    for (let tries = 0; !record.gitDir && tries < 100; tries++) {
+      await new Promise((done) => setTimeout(done, 100));
+      [name] = existsSync(records) ? readdirSync(records) : [];
+      if (name) try { record = JSON.parse(readFileSync(join(records, name), "utf8")); } catch { /* mid-write */ }
+    }
+    expect(record.gitDir).toBeTruthy();
+    const second = await start(repo.dir, fakeOps(new Map([[process.pid, 2]])), []);
+    // The killed command's outcome was never recorded, so the next start is held until the owner tries again (WSP-10).
+    await expect(second.open("scout")).rejects.toThrow(/could not be removed/);
+    expect(existsSync(record.path!)).toBe(true);
+    await (second as unknown as { hold: { retry(): Promise<void> } }).hold.retry(); // stands in for the owner trying again
+    await second.open("scout");
+    expect(readdirSync(records)).not.toContain(name);
+    expect([existsSync(record.path!), existsSync(record.gitDir!)]).toEqual([false, false]);
+  }, 60_000);
 
   it("reconnects after a containment failure only once the processes it named have stopped (PO-15)", async () => {
     const repo = makeRepo(); repos.push(repo);
