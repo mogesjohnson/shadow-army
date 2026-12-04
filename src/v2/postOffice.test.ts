@@ -1,3 +1,5 @@
+import type { TreeListing } from "./contain/windows.js";
+import type { Identity } from "./contain/trees.js";
 import * as fsPromises from "node:fs/promises";
 import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
@@ -16,6 +18,7 @@ import type { ChannelOptions, NativeChannel } from "./channel.js";
 import { ClaudeChannel } from "./claude.js";
 import * as managedProcesses from "./processTree.js";
 import { buildStandingInstructions, estimateInstructionTokens, MAX_INSTRUCTION_TOKENS } from "./instructions.js";
+import type { EndResult, SweepOps } from "./contain/sweep.js";
 import { PostOffice, type OfficeEvent } from "./postOffice.js";
 import { credential, factory, roster, until } from "./fixture-main.testutil.js";
 
@@ -84,7 +87,8 @@ describe("M1 office integration with synthetic native processes", () => {
     const logs = join(repo.dir, ".shadow", "v2", "logs");
     for (const path of await readdir(logs)) expect(await readFile(join(logs, path), "utf8")).not.toContain(credential);
     expect(await readFile(join(repo.dir, "src/a.ts"), "utf8")).toBe("owner's uncommitted work\n");
-  }, 30_000);
+  // Five read-only turns, each with its baseline on disk and ~440 ms harness git calls: about 31-33 s on Windows (30 s before PO-1).
+  }, 60_000);
 
   windowsOnly.each(["die", "partial"])("finalizes both guards after %s, retains partial work, then requires explicit reconnect without replay", async (prompt) => {
     const { repo, office, events } = await setup();
@@ -132,7 +136,7 @@ describe("M1 office integration with synthetic native processes", () => {
     await office.open("scout");
     expect(JSON.parse((await office.send("scout", "inspect")).text).history).toEqual(["inspect"]);
     expect(await readFile(join(opened.cwd, "partial.txt"), "utf8")).toBe("successful first edit\n");
-  }, 30_000);
+  }, 60_000);
 
   windowsOnly("keeps rate limits, context overflow, login and refusal distinct without restart or automatic retry", async () => {
     const { office, events } = await setup();
@@ -145,7 +149,7 @@ describe("M1 office integration with synthetic native processes", () => {
     const inspected = JSON.parse((await office.send("scout", "inspect")).text);
     expect(inspected.history).toEqual(["rate", "context", "login", "refusal", "inspect"]);
     expect(events.filter((event) => event.type === "restarted")).toHaveLength(0);
-  }, 30_000);
+  }, 60_000);
 
   windowsOnly("passes through provider usage/cache fields and leaves missing usage unknown", async () => {
     const { office } = await setup();
@@ -1127,6 +1131,19 @@ describe("shadow names and the size refusal through the office (ARM-3, SI-3; Cod
 });
 
 describe("M1b-26 harness git and outside snapshots", () => {
+  it("prepares an office without starting the hold, and runs its one recovery before the first channel opens (PO-1)", async () => {
+    const repo = makeRepo(); repos.push(repo);
+    const state = join(repo.dir, ".shadow", "v2", "git-hold.json");
+    let starts = 0;
+    const office = await PostOffice.prepare({ cwd: repo.dir, credential, roster, channelFactory: (options) => { starts++; return factory(options); } }); offices.push(office);
+    expect(existsSync(state)).toBe(false);
+    const first = office.recover();
+    expect(office.recover()).toBe(first);
+    await office.open("scout");
+    expect(existsSync(state)).toBe(true);
+    expect(starts).toBe(1);
+  }, 30_000);
+
   it("opens a read-only session in a snapshot outside the folder, under the army's mark, and removes it at close", async () => {
     const { repo, office, events } = await setup();
     const opened = await office.open("scout");
@@ -1197,6 +1214,356 @@ describe("M1b-26 harness git and outside snapshots", () => {
     const outside = mkdtempSync(join(homedir(), ".sa-test-nogit-"));
     try { await expect(PostOffice.create({ cwd: outside, credential, roster })).rejects.toThrow("the army runs only inside a git working tree"); }
     finally { rmSync(outside, { recursive: true, force: true }); }
+  });
+});
+
+describe("M1b-26 PO-1 recovery of earlier offices' trees, turns and snapshots (fake processes, no real waits)", () => {
+  /** pid -> start time of the processes that run (this office's own, 1, unless named); an end removes one unless `end` says otherwise. */
+  function fakeOps(alive: Map<number, number>, ended: number[] = [], end: { result: EndResult } = { result: "ended" }): SweepOps {
+    let clock = 0;
+    return { platform: "linux", trust: null, probe: async (pid) => alive.get(pid) ?? (pid === process.pid ? 1 : "absent"), commandOf: async (pid) => `fake ${pid}`,
+      endIdentity: async (target) => { if (end.result !== "ended") return end.result; ended.push(target.pid); alive.delete(target.pid); return "ended"; },
+      wait: async (ms) => { clock += ms; }, now: () => clock };
+  }
+  const idle = (options: ChannelOptions): NativeChannel => ({ async send(text) { return { status: "completed", text, refusal: false }; }, async interrupt() {}, async respondApproval() {}, async close() {}, ...{ options } });
+  const v2 = (dir: string, ...path: string[]) => join(dir, ".shadow", "v2", ...path);
+  const office = (pid: number, startTime: number) => `${JSON.stringify({ kind: "post-office", pid, startTime })}\n`;
+  const base = { head: "", branch: "", dirty: [], index: [], refs: [] };
+  const completions = async (dir: string) => (await readFile(v2(dir, "completed-turns.jsonl"), "utf8")).split("\n").filter(Boolean).map((line) => JSON.parse(line) as { turn: string });
+  async function earlier(dir: string, files: Record<string, string>) {
+    for (const [path, text] of Object.entries(files)) { await mkdir(dirname(v2(dir, path)), { recursive: true }); await writeFile(v2(dir, path), text); }
+  }
+  const start = (dir: string, ops: SweepOps, events: OfficeEvent[] = []) => PostOffice.create({ cwd: dir, credential, roster, processOps: ops, onEvent: (event) => events.push(event), channelFactory: idle })
+    .then((made) => { offices.push(made); return made; });
+
+  it("ends a dead office's tree, closes its turn's guard late, and leaves turns whose office runs or can't be identified (PO-1, PO-15)", async () => {
+    const repo = makeRepo(); repos.push(repo);
+    const turn = (id: string) => JSON.stringify({ turn: `t-${id}`, soldier: "scout", time: new Date().toISOString(), base });
+    await earlier(repo.dir, { "trees/s-dead.jsonl": `${office(999, 5)}${JSON.stringify({ kind: "process", pid: 501, startTime: 3 })}\n`, "trees/s-live.jsonl": office(700, 7),
+      "turns/s-dead.json": turn("dead"), "turns/s-live.json": turn("live"), "turns/s-none.json": turn("none"), "turns/s-broken.json": "{" });
+    await writeFile(v2(repo.dir, "trees", "s-broken.jsonl"), office(998, 4));
+    const events: OfficeEvent[] = [], ended: number[] = [];
+    await start(repo.dir, fakeOps(new Map([[501, 3], [700, 7]]), ended), events);
+    expect(ended).toEqual([501]);
+    expect(readdirSync(v2(repo.dir, "trees")).sort()).toEqual(["s-live.jsonl"]);
+    const lines = events.filter((event) => event.type === "late_guard").map((event) => (event.data as { line: string }).line);
+    expect(lines).toEqual(expect.arrayContaining([expect.stringMatching(/^s-broken's turn at an unknown time not checked: baseline missing$/), expect.stringMatching(/turn at \d\d:\d\d checked after its post office stopped: /)]));
+    expect(lines).toHaveLength(2);
+    expect(readdirSync(v2(repo.dir, "turns")).sort()).toEqual(["s-live.json", "s-none.json"]);
+    expect(events.find((event) => event.type === "startup" && (event.data as { unresolved?: boolean }).unresolved)?.data).toMatchObject({ session: "s-none" });
+    expect((await completions(repo.dir)).map((line) => line.turn).sort()).toEqual(["s-broken:unreadable", "t-dead"]);
+  });
+
+  it("removes a baseline whose completion is on disk without reporting it again, and keeps one whose completion can't be written (PO-1)", async () => {
+    const repo = makeRepo(); repos.push(repo);
+    for (const [session, turn] of [["s-done", "t-done"], ["s-open", "t-open"]]) {
+      await earlier(repo.dir, { [`turns/${session}.json`]: JSON.stringify({ turn, soldier: "scout", time: new Date().toISOString(), base }), [`trees/${session}.jsonl`]: office(998, 4) });
+    }
+    // s-done finished, but its office stopped before the baseline went; the completion file can't be appended to.
+    await mkdir(v2(repo.dir, "completed-turns.jsonl"));
+    const events: OfficeEvent[] = [];
+    const first = await start(repo.dir, fakeOps(new Map()), events);
+    expect(readdirSync(v2(repo.dir, "turns")).sort()).toEqual(["s-done.json", "s-open.json"]);
+    expect(events.some((event) => event.type === "startup" && (event.data as { pending?: boolean }).pending)).toBe(true);
+    rmSync(v2(repo.dir, "completed-turns.jsonl"), { recursive: true });
+    await writeFile(v2(repo.dir, "completed-turns.jsonl"), `${JSON.stringify({ turn: "t-done" })}\n`);
+    events.length = 0;
+    await first.open("scout");
+    expect(readdirSync(v2(repo.dir, "turns"))).toEqual([]);
+    expect(events.filter((event) => event.type === "late_guard").map((event) => (event.data as { session: string }).session)).toEqual(["s-open"]);
+    expect((await completions(repo.dir)).map((line) => line.turn)).toEqual(["t-done", "t-open"]);
+  });
+
+  it("starts no soldier while an earlier tree's process can't be ended, and starts once it can (C1)", async () => {
+    const repo = makeRepo(); repos.push(repo);
+    await earlier(repo.dir, { "trees/s-dead.jsonl": `${office(999, 5)}${JSON.stringify({ kind: "process", pid: 501, startTime: 3 })}\n` });
+    const end = { result: "declined" as EndResult }, alive = new Map([[501, 3]]);
+    const first = await start(repo.dir, fakeOps(alive, [], end));
+    await expect(first.open("scout")).rejects.toThrow(/earlier trees still run, and no soldier starts until they stop: 501 fake 501/);
+    expect(readdirSync(v2(repo.dir, "trees"))).toEqual(["s-dead.jsonl"]);
+    end.result = "ended";
+    await first.open("scout");
+    expect(alive.size).toBe(0);
+  });
+
+  /** A read-only snapshot a stopped office left: a real worktree under the snapshot root, its record and a dead office's tree. */
+  async function leftSnapshot(repo: ReturnType<typeof makeRepo>, id: string) {
+    const path = join(snapshots, `left-${Date.now()}`, id);
+    await mkdir(dirname(path), { recursive: true });
+    await git(repo.dir, ["worktree", "add", "--detach", path]);
+    const gitDir = (await git(path, ["rev-parse", "--absolute-git-dir"])).trim();
+    const head = (await git(path, ["rev-parse", "HEAD"])).trim();
+    await earlier(repo.dir, { [`snapshots/${id}.json`]: JSON.stringify({ path, root: snapshots, gitDir, head }), [`trees/${id}.jsonl`]: office(999, 5) });
+    return { path, gitDir, record: v2(repo.dir, "snapshots", `${id}.json`) };
+  }
+
+  it("reports a write in a snapshot a dead office left, then removes it and its record (WSP-11)", async () => {
+    const repo = makeRepo(); repos.push(repo);
+    const left = await leftSnapshot(repo, "s-snap");
+    await writeFile(join(left.path, "soldier.txt"), "a write\n");
+    const events: OfficeEvent[] = [];
+    const made = await start(repo.dir, fakeOps(new Map()), events);
+    expect(events.find((event) => event.type === "read_violation")?.data).toMatchObject({ session: "s-snap", files: ["soldier.txt"] });
+    expect([existsSync(left.path), existsSync(left.record)]).toEqual([false, false]);
+    await made.close();
+  }, 60_000);
+
+  it("reports an orphan snapshot whose folder is gone and removes only its own worktree entry (WSP-11)", async () => {
+    const repo = makeRepo(); repos.push(repo);
+    const left = await leftSnapshot(repo, "s-orphan");
+    rmSync(left.path, { recursive: true, force: true });
+    const events: OfficeEvent[] = [];
+    await start(repo.dir, fakeOps(new Map()), events);
+    expect(events.find((event) => event.type === "snapshot" && (event.data as { orphan?: boolean }).orphan)?.data).toMatchObject({ session: "s-orphan", line: expect.stringMatching(/was gone; its worktree entry is removed/) });
+    expect([existsSync(left.gitDir), existsSync(left.record)]).toEqual([false, false]);
+  }, 60_000);
+
+  it("keeps a dead office's turn and snapshot while harness git is held, and recovers both once a hold check passes (WSP-10)", async () => {
+    const repo = makeRepo(); repos.push(repo);
+    // A hook added while the first office runs holds it, and an office that ended held stays held at the next start.
+    const first = await start(repo.dir, fakeOps(new Map()));
+    const hook = join(repo.dir, ".git", "hooks", "post-checkout");
+    await writeFile(hook, "#!/bin/sh\n");
+    await expect(first.open("scout")).rejects.toThrow(/harness git held/);
+    await first.close();
+    const left = await leftSnapshot(repo, "s-held");
+    await earlier(repo.dir, { "turns/s-held.json": JSON.stringify({ turn: "t-held", soldier: "scout", time: new Date().toISOString(), base }) });
+    const events: OfficeEvent[] = [];
+    const second = await start(repo.dir, fakeOps(new Map()), events);
+    expect(events.some((event) => event.type === "startup" && (event.data as { pending?: boolean }).pending)).toBe(true);
+    await expect(second.open("scout")).rejects.toThrow(/harness git held/);
+    expect([existsSync(v2(repo.dir, "turns", "s-held.json")), existsSync(left.path), existsSync(left.record)]).toEqual([true, true, true]);
+    rmSync(hook);
+    await second.open("scout");
+    expect([existsSync(v2(repo.dir, "turns", "s-held.json")), existsSync(left.path), existsSync(left.record)]).toEqual([false, false, false]);
+    expect(events.some((event) => event.type === "late_guard" && /checked after its post office stopped/.test((event.data as { line: string }).line))).toBe(true);
+    await second.close();
+  }, 60_000);
+
+  it("keeps each turn's baseline on disk while it runs, records the finished turn by its ID, and sends nothing when the baseline can't be written (PO-1)", async () => {
+    const repo = makeRepo(); repos.push(repo);
+    const seen: boolean[] = [];
+    const made = await PostOffice.create({ cwd: repo.dir, credential, roster, processOps: fakeOps(new Map()), channelFactory: (options) => ({ ...idle(options),
+      async send(text) { seen.push(readdirSync(v2(repo.dir, "turns")).length === 1); return { status: "completed", text, refusal: false }; } }) }); offices.push(made);
+    await made.send("scout", "first");
+    expect(seen).toEqual([true]);
+    expect(readdirSync(v2(repo.dir, "turns"))).toEqual([]);
+    const [first] = await completions(repo.dir);
+    expect(first!.turn).toMatch(/^[0-9a-f-]{36}$/);
+    rmSync(v2(repo.dir, "turns"), { recursive: true });
+    await writeFile(v2(repo.dir, "turns"), "a file where the folder goes");
+    const blocked = await made.send("scout", "second");
+    expect(seen).toEqual([true]);
+    expect(blocked.status).not.toBe("completed");
+    expect(blocked.error?.message).toMatch(/baseline could not be written/);
+  });
+
+  it("keeps the turn's baseline pending, with no completion, when the guard comparison can't run (C6, PO-1)", async () => {
+    const repo = makeRepo(); repos.push(repo);
+    const made = await PostOffice.create({ cwd: repo.dir, credential, roster, processOps: fakeOps(new Map()), channelFactory: (options) => ({ ...idle(options),
+      async send(text) {
+        // The checkout's index is unreadable afterwards, so the end-of-turn state can't be read.
+        await writeFile(join(repo.dir, ".git", "index"), "not an index");
+        return { status: "completed", text, refusal: false };
+      } }) }); offices.push(made);
+    const result = await made.send("scout", "break");
+    expect(result.status).toBe("failed");
+    expect(result.error?.message).toMatch(/checkout guard could not complete/);
+    expect(readdirSync(v2(repo.dir, "turns"))).toHaveLength(1);
+    expect(existsSync(v2(repo.dir, "completed-turns.jsonl"))).toBe(false);
+  });
+
+  const treeFiles = (dir: string) => existsSync(v2(dir, "trees")) ? readdirSync(v2(dir, "trees")) : [];
+  const treeLines = async (dir: string, id: string) => (await readFile(v2(dir, "trees", `${id}.jsonl`), "utf8")).trim().split(/\r?\n/).map((line) => JSON.parse(line) as object);
+
+  it("writes the tree record before the CLI starts, adds the guardian and each turn's listing, and removes it at close (PO-11, PO-16)", async () => {
+    const repo = makeRepo(); repos.push(repo);
+    const listings: TreeListing[] = [{ status: "listed", processes: [{ pid: 601, startTime: 7 }] }, { status: "incomplete", reason: "query timed out", lastVerified: [{ pid: 602, startTime: 8 }] }];
+    let atStart: string[] = [];
+    const events: OfficeEvent[] = [];
+    const made = await PostOffice.create({ cwd: repo.dir, credential, roster, processOps: fakeOps(new Map()), onEvent: (event) => events.push(event), channelFactory: (options) => {
+      atStart = treeFiles(repo.dir);
+      return { ...idle(options), guardian: { pid: 600, startTime: 6 }, list: async () => listings.shift()! };
+    } }); offices.push(made);
+    const opened = await made.open("scout");
+    expect(atStart).toEqual([`${opened.session}.jsonl`]);
+    await made.send("scout", "one");
+    await made.send("scout", "two");
+    expect(await treeLines(repo.dir, opened.session)).toEqual([{ kind: "post-office", pid: process.pid, startTime: 1 }, { kind: "guardian", pid: 600, startTime: 6 },
+      { kind: "process", pid: 601, startTime: 7 }, { kind: "process", pid: 602, startTime: 8 }]);
+    expect(events.find((event) => event.type === "tree_record")?.data).toEqual({ listed: false, reason: "query timed out" });
+    await made.closeSession("scout");
+    expect(treeFiles(repo.dir)).toEqual([]);
+  });
+
+  it("starts no CLI when the post office's own identity can't be verified, and the soldier is down (PO-15)", async () => {
+    const repo = makeRepo(); repos.push(repo);
+    let starts = 0;
+    const made = await PostOffice.create({ cwd: repo.dir, credential, roster, processOps: { ...fakeOps(new Map()), probe: async () => "unknown" }, channelFactory: (options) => { starts++; return idle(options); } }); offices.push(made);
+    await expect(made.open("scout")).rejects.toThrow(/Containment failed for .*own identity can't be verified/);
+    expect([starts, treeFiles(repo.dir), made.downSoldiers.isDown("scout")]).toEqual([0, [], true]);
+  });
+
+  it("sends nothing and takes the soldier down when the guardian's line can't be written (PO-11, PO-15)", async () => {
+    const repo = makeRepo(); repos.push(repo);
+    let sent = 0;
+    const made = await PostOffice.create({ cwd: repo.dir, credential, roster, processOps: fakeOps(new Map()), channelFactory: (options) => ({ ...idle(options), guardian: { pid: 600, startTime: 6 },
+      async send(text) { sent++; return { status: "completed", text, refusal: false }; } }) }); offices.push(made);
+    const opened = await made.open("scout");
+    // The record's file becomes a folder, so the next line can't be appended.
+    rmSync(v2(repo.dir, "trees", `${opened.session}.jsonl`)); await mkdir(v2(repo.dir, "trees", `${opened.session}.jsonl`));
+    const result = await made.send("scout", "first");
+    expect(sent).toBe(0);
+    expect(result.status).not.toBe("completed");
+    expect(result.error?.message ?? "").toMatch(/Containment failed for .*tree record not written/);
+    expect(made.downSoldiers.isDown("scout")).toBe(true);
+  });
+
+  it("keeps the tree record while a turn's baseline is pending, so a start after a clean close checks it (C6, PO-1)", async () => {
+    const repo = makeRepo(); repos.push(repo);
+    const index = join(repo.dir, ".git", "index");
+    let saved: Buffer | undefined;
+    const first = await PostOffice.create({ cwd: repo.dir, credential, roster, processOps: fakeOps(new Map()), channelFactory: (options) => ({ ...idle(options),
+      async send(text) { saved = await readFile(index); await writeFile(index, "not an index"); return { status: "completed", text, refusal: false }; } }) });
+    await first.send("scout", "break");
+    await first.close();
+    // The tree record behavior 4 wrote stays, with the office's own line, beside the pending baseline.
+    expect([treeFiles(repo.dir).length, readdirSync(v2(repo.dir, "turns")).length]).toEqual([1, 1]);
+    await writeFile(index, saved!);
+    const events: OfficeEvent[] = [];
+    const second = await start(repo.dir, fakeOps(new Map([[process.pid, 2]])), events);
+    await second.open("scout");
+    expect(readdirSync(v2(repo.dir, "turns"))).toEqual([]);
+    expect(events.some((event) => event.type === "late_guard" && /checked after its post office stopped/.test((event.data as { line: string }).line))).toBe(true);
+  });
+
+  /** A channel whose turn fails containment: its stream closes with `containmentStopped: false` before the result. */
+  const leaky = (options: ChannelOptions, guardian?: Identity): NativeChannel => ({ ...idle(options), ...(guardian ? { guardian } : {}),
+    async send(text) { options.onEvent({ type: "closed", data: { containmentStopped: false } }); return { status: "completed", text, refusal: false }; } });
+
+  it("holds a containment turn's guard until the named processes end, and the turn is interrupted (C5, PO-15)", async () => {
+    const repo = makeRepo(); repos.push(repo);
+    const alive = new Map([[600, 6]]), ended: number[] = [], events: OfficeEvent[] = [];
+    const made = await PostOffice.create({ cwd: repo.dir, credential, roster, processOps: fakeOps(alive, ended), onEvent: (event) => events.push(event),
+      channelFactory: (options) => leaky(options, { pid: 600, startTime: 6 }) });
+    // The soldier stays down after a containment failure, so closing the office reports it.
+    const result = await made.send("scout", "spawn and leak").finally(() => made.close().catch(() => {}));
+    expect([result.status, ended]).toEqual(["interrupted", [600]]);
+    expect(result.error?.message).toMatch(/the processes it named have stopped; nothing is applied/);
+    expect(events.find((event) => event.type === "containment_turn")?.data).toEqual(expect.objectContaining({ ended: true }));
+  });
+
+  it("cuts a containment turn's guard short when no process was named, and says what it can't cover (C5, PO-15)", async () => {
+    const repo = makeRepo(); repos.push(repo);
+    const made = await PostOffice.create({ cwd: repo.dir, credential, roster, processOps: fakeOps(new Map()), channelFactory: (options) => leaky(options) });
+    const result = await made.send("scout", "leak unnamed").finally(() => made.close().catch(() => {}));
+    expect(result.status).toBe("interrupted");
+    expect(result.error?.message).toMatch(/may still be running, and what they change won't be on the turn's attribution card/);
+  });
+
+  it("records each snapshot with its root, git folder and HEAD as it is made, and drops the record with it (WSP-11, PO-1)", async () => {
+    const repo = makeRepo(); repos.push(repo);
+    const channels: ChannelOptions[] = [];
+    const made = await PostOffice.create({ cwd: repo.dir, credential, roster, restartDelaysMs: [0, 0, 0], processOps: fakeOps(new Map()),
+      channelFactory: (options) => { channels.push(options); return idle(options); } }); offices.push(made);
+    const opened = await made.open("scout");
+    const read = async (id: string) => JSON.parse(await readFile(v2(repo.dir, "snapshots", `${id}.json`), "utf8")) as { path: string; root: string; gitDir: string; head: string };
+    const first = await read(opened.session);
+    expect(first.path).toBe(opened.cwd);
+    expect([existsSync(first.gitDir), first.head]).toEqual([true, (await git(repo.dir, ["rev-parse", "HEAD"])).trim()]);
+    expect(first.path.startsWith(first.root)).toBe(true);
+    // A crash restarts on a fresh snapshot: the old one and its record go, the new one is recorded.
+    channels[0]!.onEvent({ type: "closed", data: { crash: 1 } });
+    await until(() => channels.length === 2);
+    await made.send("scout", "after the restart");
+    expect(readdirSync(v2(repo.dir, "snapshots"))).toEqual([`${opened.session}-r1.json`]);
+    expect([existsSync(first.path), existsSync((await read(`${opened.session}-r1`)).path)]).toEqual([false, true]);
+    await made.closeSession("scout");
+    expect(readdirSync(v2(repo.dir, "snapshots"))).toEqual([]);
+  });
+
+  it("keeps the tree record when a snapshot can't be removed at close, so a later start finishes it (WSP-11, PO-1)", async () => {
+    const repo = makeRepo(); repos.push(repo);
+    const first = await PostOffice.create({ cwd: repo.dir, credential, roster, processOps: fakeOps(new Map()), channelFactory: idle });
+    const opened = await first.open("scout");
+    // The owner edits the folder's git config while the office runs: the hold holds harness git, so the removal fails.
+    const config = join(repo.dir, ".git", "config"), before = await readFile(config, "utf8");
+    await writeFile(config, `${before}
+[sa-test]
+	note = 1
+`);
+    await first.close().catch(() => {});
+    expect([treeFiles(repo.dir), readdirSync(v2(repo.dir, "snapshots"))]).toEqual([[`${opened.session}.jsonl`], [`${opened.session}.json`]]);
+    await writeFile(config, before);
+    const second = await start(repo.dir, fakeOps(new Map([[process.pid, 2]])), []);
+    await second.open("scout");
+    expect(readdirSync(v2(repo.dir, "snapshots")).filter((name) => name.startsWith(opened.session))).toEqual([]);
+    expect(existsSync(opened.cwd)).toBe(false);
+  });
+
+  it("keeps the tree record when a snapshot that was recorded fails to open, so a later start resolves it (WSP-11, PO-1)", async () => {
+    const repo = makeRepo(); repos.push(repo);
+    let fail = true;
+    const gitFactory: GitFactory = (gitRepo) => {
+      const harness = new HarnessGit({ repo: gitRepo, hooksDir: join(repo.dir, ".shadow", "v2", "hooks") });
+      return { run: async (args, kind, cwd) => fail && args[0] === "worktree" && args[1] === "add" ? { code: 1, stdout: "", stderr: "add failed" } : harness.run(args, kind, cwd) };
+    };
+    const first = await PostOffice.create({ cwd: repo.dir, credential, roster, gitFactory, processOps: fakeOps(new Map()), channelFactory: idle });
+    await expect(first.open("scout")).rejects.toThrow();
+    await first.close();
+    const [record] = readdirSync(v2(repo.dir, "snapshots"));
+    expect([treeFiles(repo.dir), record]).toEqual([[record!.replace(/\.json$/, ".jsonl")], expect.stringMatching(/^session-.*\.json$/)]);
+    fail = false;
+    const events: OfficeEvent[] = [];
+    const second = await start(repo.dir, fakeOps(new Map([[process.pid, 2]])), events);
+    await second.open("scout");
+    expect(readdirSync(v2(repo.dir, "snapshots"))).not.toContain(record);
+    expect(events.some((event) => event.type === "startup" && (event.data as { unresolved?: boolean }).unresolved)).toBe(false);
+  });
+
+  it("records a snapshot's git folder before the HEAD read that joins it to the hold, so a kill there is cleaned up at the next start (WSP-11)", async () => {
+    const repo = makeRepo(); repos.push(repo);
+    // The office is killed during the snapshot's HEAD read: that call never returns.
+    const gitFactory: GitFactory = (gitRepo) => {
+      const harness = new HarnessGit({ repo: gitRepo, hooksDir: join(repo.dir, ".shadow", "v2", "hooks") });
+      const inSnapshot = gitRepo.gitDir.replace(/\\/g, "/").includes("/worktrees/");
+      return { run: (args, kind, cwd) => inSnapshot && args[0] === "rev-parse" && args[1] === "HEAD" ? new Promise<never>(() => {}) : harness.run(args, kind, cwd) };
+    };
+    const first = await PostOffice.create({ cwd: repo.dir, credential, roster, gitFactory, processOps: fakeOps(new Map()), channelFactory: idle });
+    void first.open("scout");
+    const records = v2(repo.dir, "snapshots");
+    let name: string | undefined, record: { path?: string; gitDir?: string } = {};
+    for (let tries = 0; !record.gitDir && tries < 100; tries++) {
+      await new Promise((done) => setTimeout(done, 100));
+      [name] = existsSync(records) ? readdirSync(records) : [];
+      if (name) try { record = JSON.parse(readFileSync(join(records, name), "utf8")); } catch { /* mid-write */ }
+    }
+    expect(record.gitDir).toBeTruthy();
+    const second = await start(repo.dir, fakeOps(new Map([[process.pid, 2]])), []);
+    // The killed command's outcome was never recorded, so the next start is held until the owner tries again (WSP-10).
+    await expect(second.open("scout")).rejects.toThrow(/could not be removed/);
+    expect(existsSync(record.path!)).toBe(true);
+    await (second as unknown as { hold: { retry(): Promise<void> } }).hold.retry(); // stands in for the owner trying again
+    await second.open("scout");
+    expect(readdirSync(records)).not.toContain(name);
+    expect([existsSync(record.path!), existsSync(record.gitDir!)]).toEqual([false, false]);
+  }, 60_000);
+
+  it("reconnects after a containment failure only once the processes it named have stopped (PO-15)", async () => {
+    const repo = makeRepo(); repos.push(repo);
+    const alive = new Map<number, number>(), events: OfficeEvent[] = [], channels: ChannelOptions[] = [];
+    const made = await PostOffice.create({ cwd: repo.dir, credential, roster, processOps: fakeOps(alive, [], { result: "declined" }), onEvent: (event) => events.push(event),
+      channelFactory: (options) => { channels.push(options); return { ...idle(options), guardian: { pid: 600, startTime: 6 } }; } }); offices.push(made);
+    await made.send("scout", "records the guardian");
+    alive.set(600, 6);
+    channels[0]!.onEvent({ type: "closed", data: { containmentStopped: false } });
+    await expect(made.open("scout")).rejects.toThrow("not confirmed stopped");
+    await expect(made.closeSession("scout")).rejects.toThrow("not confirmed stopped");
+    expect((events.findLast((event) => event.type === "containment_failed")?.data as { message: string }).message).toMatch(/1 process couldn't be ended \(600 fake 600\)/);
+    expect(channels).toHaveLength(1);
+    alive.delete(600);
+    await made.open("scout");
+    expect([channels.length, made.downSoldiers.isDown("scout")]).toEqual([2, false]);
   });
 });
 

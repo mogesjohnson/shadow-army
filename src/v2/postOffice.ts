@@ -1,7 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmdirSync, rmSync, statSync } from "node:fs";
+import { mkdir, open, readdir, readFile, rename, stat, unlink } from "node:fs/promises";
 import { homedir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import type { Roster, SoldierSpec } from "../core/roster.js";
 import { applyAudited } from "./apply.js";
 import type { AppliedFile, ApplyResult } from "../workspace/apply.js";
@@ -11,13 +12,14 @@ import { Locks } from "../workspace/locks.js";
 import { ensureShadowRoot, openWriteSession, type SessionGit, type WriteSession } from "../workspace/session.js";
 import { HarnessGit, HarnessGitHeld, type GitResult } from "./git/harness.js";
 import { HarnessHold, type GitRepo } from "./git/hold.js";
-import { beginTurn, discardWrites, findWrites, FOLDER_FILE, openSnapshot, realish, removeInside, validateSnapshotRoot, within, type FolderFacts, type GitFactory, type RunGit, type Snapshot, type TurnStart } from "./snapshot.js";
+import { beginTurn, discardWrites, findWrites, FOLDER_FILE, openSnapshot, realish, removeInside, snapshotSubfolder, validateSnapshotRoot, within, type FolderFacts, type GitFactory, type RunGit, type Snapshot, type TurnStart } from "./snapshot.js";
 import { platformInspect } from "./winAcl.js";
 import type { ChannelEvent, ChannelFactory, NativeChannel, RetryNotice, TurnResult, WriteOutcome } from "./channel.js";
 import { ClaudeChannel } from "./claude.js";
 import { buildStandingInstructions, InstructionsTooLargeError, MAX_INSTRUCTION_TOKENS } from "./instructions.js";
 import { redact, REDACTED, SessionLogs } from "./logs.js";
-import { containmentFailedMessage, DownSoldiers, type TreeRecord } from "./contain/trees.js";
+import { compareStart, containmentFailedMessage, DownSoldiers, holdGuardOpen, parseTreeLine, readTrees, stillRunning, TreeRecord, treesDir, windowsIdentity, type Identity, type Leftover, type ProcessOps } from "./contain/trees.js";
+import { readVerifiedTrees, sweepTrees, systemOps, type SweepOps, type VerifiedTree } from "./contain/sweep.js";
 import type { LeaseRecord } from "./lease.js";
 import { loadV2Roster, resolveShadowNames } from "./roster.js";
 
@@ -71,6 +73,39 @@ export interface OfficeOptions {
   inspect?: (dir: string) => FolderFacts;
   /** Harness git for a repository (WSP-10); tests pass their own. */
   gitFactory?: GitFactory;
+  /** The machine's processes (PO-15, PO-16); tests pass fakes. `null` where the platform has none yet (macOS: M1b-18). */
+  processOps?: SweepOps | null;
+}
+
+/** PO-1: each turn's checkout baseline is kept on disk while the turn runs, so a later post office can close its guard. */
+const turnsDir = (root: string) => join(root, ".shadow", "v2", "turns");
+/** WSP-11: each snapshot's path and git folder as read when it was made, so a later start never reads them from the snapshot. */
+const snapshotsDir = (root: string) => join(root, ".shadow", "v2", "snapshots");
+const stateToJson = (state: RepoState) => ({ ...state, dirty: [...state.dirty], index: [...state.index], refs: [...state.refs] });
+const stateFromJson = (value: ReturnType<typeof stateToJson>): RepoState => ({ head: value.head, branch: value.branch, dirty: new Map(value.dirty), index: new Map(value.index), refs: new Map(value.refs) });
+/** PO-1: one line per finished turn, by turn ID, flushed before its baseline goes; a later start never reports it twice. */
+const completedFile = (root: string) => join(root, ".shadow", "v2", "completed-turns.jsonl");
+/** Writes a whole file or none of it: a flushed temporary file renamed over the target. */
+async function writeAtomic(file: string, text: string): Promise<void> {
+  await mkdir(dirname(file), { recursive: true });
+  const temp = `${file}.${randomUUID()}.tmp`;
+  const handle = await open(temp, "w", 0o600);
+  try { await handle.writeFile(text); await handle.sync(); } finally { await handle.close(); }
+  await rename(temp, file).catch(async (error: unknown) => { await unlink(temp).catch(() => {}); throw error; });
+}
+/** The turn IDs whose completion is on disk; a line that doesn't parse is skipped (PO-5). */
+async function completedTurns(root: string): Promise<Set<string>> {
+  const text = await readFile(completedFile(root), "utf8").catch((error: NodeJS.ErrnoException) => { if (error.code === "ENOENT") return ""; throw error; });
+  const done = new Set<string>();
+  for (const line of text.split(/\r?\n/)) { try { const turn = (JSON.parse(line) as { turn?: unknown }).turn; if (typeof turn === "string") done.add(turn); } catch { /* skipped */ } }
+  return done;
+}
+/** Appends a turn's completion, flushed, and reads it back: only a completion found on disk lets the baseline go. */
+async function completeTurn(root: string, entry: { turn: string } & Record<string, unknown>): Promise<void> {
+  await mkdir(dirname(completedFile(root)), { recursive: true });
+  const handle = await open(completedFile(root), "a", 0o600);
+  try { await handle.appendFile(`${JSON.stringify(entry)}\n`); await handle.sync(); } finally { await handle.close(); }
+  if (!(await completedTurns(root)).has(entry.turn)) throw new Error(`turn ${entry.turn}'s completion is not on disk`);
 }
 
 /** The repository `cwd` is in, found from its `.git` as git finds it, so nothing the repository names runs to find it. */
@@ -118,12 +153,16 @@ interface Session {
   restartPending: boolean;
   stopRequested?: boolean;
   containmentFailed?: boolean;
+  /** PO-15: stops a guard held open for a failed containment's processes, when the session closes. */
+  guardHold?: AbortController;
   /** WSP-11's throwaway snapshot of HEAD, outside the folder; a read-only session's working directory. */
   snapshot?: Snapshot;
   /** WSP-11: what the running read-only turn began with. */
   turnStart?: TurnStart;
-  /** PO-16's record of the soldier's process tree, removed once the tree has ended. Created before start in M1b-26. */
+  /** PO-16's record of the soldier's process tree, written before anything of the session starts, removed once the tree has ended. */
   tree?: TreeRecord;
+  /** PO-11: the current channel's guardian is in the tree's record. */
+  identified?: boolean;
 }
 
 /** The owner's one-line notice for a CLI backing off before an API retry. */
@@ -260,8 +299,23 @@ export class PostOffice {
   private readonly secrets: string[];
   /** Applies and guard captures take turns, so no guard reads the owner's folder halfway through an apply. */
   private applying = Promise.resolve();
-  /** WSP-10's hold on harness git, set at create. */
+  /** WSP-10's hold on harness git, set at prepare and started by the recovery. */
   private hold?: HarnessHold;
+  /** PO-1's recovery: the one running, whether it is done, and whether the hold has started. */
+  private recovery?: Promise<void>;
+  private recovered = false;
+  private holdStarted = false;
+  /** The machine's processes; undefined where there are none, so the recovery leaves everything (PO-15). */
+  private readonly ops: SweepOps | undefined;
+  /** C1: earlier trees verified and swept with nothing left; until then the recovery fails and no new soldier starts. */
+  private swept = false;
+  /** How many turns have their guard open (PO-8): the hold keeps its trusted state while any is (WSP-10). */
+  private openTurns = 0;
+  /** What the recovery reads once: the last log's end, and earlier offices' tree records as read before the sweep. */
+  private lastLogEnd?: string;
+  private earlierTrees?: VerifiedTree[];
+  /** The post office's own identity, read once (C1), the first line of every tree record it writes. */
+  private self?: Promise<Identity>;
   /** One harness git for the folder, so a guard timed out twice stays held (WSP-10). */
   private readonly officeGit: { run: RunGit };
   /** WSP-10: harness git for any repository, each command between a hold check before and one after (once the hold is set). */
@@ -294,6 +348,8 @@ export class PostOffice {
     private readonly snapshots: { ok: true; root: string } | { ok: false; reason: string }, private readonly options: OfficeOptions) {
     this.root = root;
     this.officeGit = this.harness(repo);
+    if (options.processOps !== undefined) this.ops = options.processOps ?? undefined;
+    else { try { this.ops = systemOps(); } catch { this.ops = undefined; } }
     const loaded = options.roster
       ? { roster: options.roster, names: resolveShadowNames([...options.roster.soldiers.keys()], options.names ? Object.fromEntries(options.names) : {}) }
       : loadV2Roster(root);
@@ -428,7 +484,15 @@ export class PostOffice {
     this.toolInputs.delete(session.id);
   }
 
+  /** The office with PO-1's recovery tried, for callers that hold the folder themselves. A held recovery resumes at the next open. */
   static async create(options: OfficeOptions): Promise<PostOffice> {
+    const office = await PostOffice.prepare(options);
+    await office.recover().catch(() => {});
+    return office;
+  }
+
+  /** The office before PO-1's recovery: it changes nothing an earlier post office left, so a caller that loses the folder lock touched none of it. */
+  static async prepare(options: OfficeOptions): Promise<PostOffice> {
     if (!/^[a-f0-9]{64}$/i.test(options.credential)) throw new Error("post office requires a credential of 32 random bytes");
     const found = findRepo(options.cwd);
     // WSP-10: an empty hooks folder Shadow Army keeps; PATH may not name the folder or the snapshots.
@@ -451,14 +515,180 @@ export class PostOffice {
     const repo = { ...found, workTree: root };
     await ensureShadowRoot(join(root, ".shadow"));
     const office = new PostOffice(root, repo, gitFor, snapshots, options);
+    office.lastLogEnd = await stat(join(root, ".shadow", "v2", "logs", "post-office.jsonl")).then((file) => file.mtime.toISOString(), () => undefined);
     await office.logs.write("post-office", { type: "started", time: new Date().toISOString(), pid: process.pid });
     if (!snapshots.ok) office.record({ type: "snapshot_root", data: { ok: false, reason: snapshots.reason } });
     // WSP-10: every office-side git call checks the repository's git state against the trusted one, before and after.
     // Its state sits beside the logs, not in them: a log folder that breaks must not take the hold's record with it.
     office.hold = new HarnessHold({ repo, gitFor, statePath: join(root, ".shadow", "v2", "git-hold.json"), log: (event) => office.record({ type: "git_hold", data: event }) });
-    const held = await office.hold.start();
-    if (held.held) office.record({ type: "git_hold", data: { held: true, line: held.line } });
     return office;
+  }
+
+  /**
+   * PO-1: the lock holder's one recovery of what earlier post offices left; channel opens wait for it. A recovery that
+   * fails stays pending, and the next call (the next open) tries it again.
+   */
+  recover(): Promise<void> {
+    if (this.recovered) return Promise.resolve();
+    return this.recovery ??= (async () => {
+      try {
+        if (!this.holdStarted) {
+          const held = await this.hold!.start();
+          this.holdStarted = true;
+          if (held.held) this.record({ type: "git_hold", data: { held: true, line: held.line } });
+        }
+        await this.finishLast();
+        this.recovered = true;
+      } catch (error) {
+        this.record({ type: "startup", data: { finished: false, pending: true, reason: String(error) } });
+        throw error;
+      } finally { this.recovery = undefined; }
+    })();
+  }
+
+  /**
+   * PO-1, PO-15: ends what earlier post offices left. Their trees are swept first (C1: anything left, unhandled or kept
+   * fails the recovery, so no soldier starts). Then each turn baseline and snapshot record whose office is identified as
+   * stopped is closed: the turn's guard runs late, the snapshot is checked for writes and removed. One whose office can't
+   * be identified is logged unresolved and left; a held or failed step stays for the next attempt.
+   */
+  private async finishLast(): Promise<void> {
+    const ops = this.ops;
+    if (!ops) { this.record({ type: "startup", data: { finished: false, reason: `no process operations on ${process.platform}; earlier trees, turns and snapshots are left` } }); return; }
+    await this.unheld();
+    if (!this.swept) {
+      const message = (error: unknown) => error instanceof Error ? error.message : String(error);
+      // No trees folder: no earlier office recorded one, so there is nothing to read or sweep.
+      if (existsSync(treesDir(this.root))) {
+        try { this.earlierTrees ??= await readVerifiedTrees(this.root, ops.trust); } catch (error) { throw new Error(`earlier trees not swept, and no soldier starts: ${message(error)}`); }
+        let swept: Awaited<ReturnType<typeof sweepTrees>>;
+        try { swept = await sweepTrees(this.root, ops); } catch (error) { throw new Error(`earlier trees not swept, and no soldier starts: ${message(error)}`); }
+        if (swept.swept || swept.left.length || swept.unhandled || swept.kept.length) this.record({ type: "swept", data: swept });
+        if (swept.left.length || swept.unhandled || swept.kept.length) {
+          const named = swept.left.map((one) => `${one.pid}${one.command ? ` ${one.command}` : ""}`).join(", ");
+          const kept = swept.kept.map((one) => `${one.id} (${one.reason})`).join(", ");
+          throw new Error(`earlier trees still run, and no soldier starts until they stop: ${named || "no process named"}${swept.unhandled ? `; ${swept.unhandled} job(s) this machine can't end` : ""}${kept ? `; kept: ${kept}` : ""}`);
+        }
+      } else this.earlierTrees ??= [];
+      this.swept = true;
+    }
+    const trees = this.earlierTrees ?? [];
+    // An office is stopped only when its probe compares "different" with its record; a probe that can't tell is unknown.
+    const identity = async (id: string): Promise<"running" | "stopped" | "unknown"> => {
+      const office = trees.find((tree) => tree.id === id.replace(/-r\d+$/, ""))?.lines.find((line) => line.kind === "post-office");
+      if (!office || !("pid" in office)) return "unknown";
+      const now = await ops.probe(office.pid).catch(() => "unknown" as const);
+      if (now === "unknown") return "unknown";
+      const compared = compareStart(office, now === "absent" ? undefined : now);
+      return compared === "same" ? "running" : compared === "different" ? "stopped" : "unknown";
+    };
+    const unresolved = (id: string, what: string) => this.record({ type: "startup", data: { session: id, unresolved: true, line: `${what} left: the post office that ran it can't be identified as stopped` } });
+    let pending: unknown, done: Set<string> | undefined;
+    for (const name of (await readdir(turnsDir(this.root)).catch(() => [] as string[])).filter((name) => name.endsWith(".json"))) {
+      const id = name.slice(0, -".json".length), file = join(turnsDir(this.root), name);
+      const state = await identity(id);
+      if (state === "unknown") unresolved(id, `${id}'s turn`);
+      if (state !== "stopped") continue;
+      let turn: { turn?: string; soldier?: string; time?: string; base?: ReturnType<typeof stateToJson> } = {};
+      try { turn = JSON.parse(await readFile(file, "utf8")); } catch { /* reported as missing below */ }
+      // A turn whose completion is already on disk was reported; only its baseline is left to remove.
+      const turnId = turn.turn ?? `${id}:unreadable`;
+      if ((done ??= await completedTurns(this.root)).has(turnId)) { await unlink(file).catch(() => {}); continue; }
+      const who = `${turn.soldier ? this.names.get(turn.soldier) ?? turn.soldier : id}'s turn at ${turn.time ? new Date(turn.time).toTimeString().slice(0, 5) : "an unknown time"}`;
+      let line = `${who} not checked: baseline missing`;
+      if (turn.base) {
+        try {
+          const changes = diffState(stateFromJson(turn.base), await this.exclusive(() => this.guardState()));
+          line = `${who} checked after its post office stopped: this compares the checkout now with the turn's start; the last post office's log ends at ${this.lastLogEnd ?? "an unknown time"}, and changes made since then, the owner's own included, show too: ${changes.length ? changes.join("; ") : "no change"}`;
+        } catch (error) {
+          // WSP-10: a held or refused check keeps the baseline for the next attempt.
+          pending ??= error;
+          this.record({ ...(turn.soldier ? { soldier: turn.soldier } : {}), type: "late_guard", data: { session: id, pending: true, line: `${who} not checked yet: ${String(error)}` } });
+          continue;
+        }
+      }
+      this.record({ ...(turn.soldier ? { soldier: turn.soldier } : {}), type: "late_guard", data: { session: id, line } });
+      try {
+        await this.durable();
+        await completeTurn(this.root, { turn: turnId, session: id, late: true, line });
+        done.add(turnId);
+      } catch (error) {
+        // The baseline stays as evidence; the next attempt reports the turn again rather than lose it.
+        pending ??= error;
+        continue;
+      }
+      await unlink(file).catch(() => {});
+    }
+    for (const name of (await readdir(snapshotsDir(this.root)).catch(() => [] as string[])).filter((name) => name.endsWith(".json"))) {
+      const id = name.slice(0, -".json".length), file = join(snapshotsDir(this.root), name);
+      const state = await identity(id);
+      if (state === "unknown") unresolved(id, `${id}'s snapshot`);
+      if (state !== "stopped") continue;
+      let recorded: { path?: string; root?: string; gitDir?: string; head?: string } = {};
+      try { recorded = JSON.parse(await readFile(file, "utf8")); } catch { /* reported below */ }
+      // WSP-11: the root the snapshot was made under, as recorded; the current setting only for records older than that.
+      const root = recorded.root ?? (this.snapshots.ok ? this.snapshots.root : undefined);
+      if (!recorded.path || !root) { unresolved(id, `${id}'s snapshot (no usable record)`); continue; }
+      const snapshot: Snapshot = { path: recorded.path, subfolder: dirname(recorded.path), gitDir: recorded.gitDir ?? "", commonDir: this.repo.commonDir };
+      try {
+        if (!recorded.gitDir) {
+          // A snapshot started but not made: removed as one that timed out (WSP-10).
+          removeInside(root, snapshot.path);
+          this.record({ type: "snapshot", data: { session: id, removed: true, made: false } });
+          await this.durable();
+          await unlink(file).catch(() => {});
+          continue;
+        }
+        if (!existsSync(snapshot.path)) {
+          // An orphan: its folder is gone, its worktree entry may not be. Only that entry goes, never a repository-wide prune.
+          const admin = resolve(snapshot.gitDir);
+          const entry = within(resolve(this.repo.commonDir, "worktrees"), admin) && existsSync(admin);
+          this.record({ type: "snapshot", data: { session: id, orphan: true, line: `${id}'s snapshot at ${snapshot.path} was gone; ${entry ? "its worktree entry is removed" : "it left no worktree entry"}` } });
+          await this.durable();
+          if (entry) rmSync(admin, { recursive: true, force: true });
+          await unlink(file).catch(() => {});
+          continue;
+        }
+        // The git identity recorded as the snapshot was made, never re-read from the snapshot (WSP-10).
+        await this.unheld();
+        const own = this.git({ gitDir: snapshot.gitDir, workTree: snapshot.path, commonDir: snapshot.commonDir });
+        const status = await own.run(["status", "--porcelain", "--untracked-files=all"], "guard");
+        if (status.code !== 0) throw new Error(`git status failed: ${status.stderr.trim() || `exit ${status.code}`}`);
+        const headNow = recorded.head ? await own.run(["rev-parse", "HEAD"], "guard") : undefined;
+        await this.unheld();
+        if (headNow && headNow.code !== 0) throw new Error(`git rev-parse HEAD failed: ${headNow.stderr.trim() || `exit ${headNow.code}`}`);
+        const files = status.stdout.split(/\r?\n/).filter(Boolean).map((line) => line.slice(3));
+        const head = headNow && headNow.stdout.trim() !== recorded.head ? { from: recorded.head!, to: headNow.stdout.trim() } : undefined;
+        if (files.length || head) {
+          const what = [...(files.length ? [`writes: ${files.join(", ")}`] : []), ...(head ? [`HEAD moved from ${head.from} to ${head.to}`] : [])];
+          this.record({ type: "read_violation", data: { session: id, files, ...(head ? { head } : {}), line: `a read-only snapshot the last post office left had ${what.join("; ")}` } });
+        }
+        // The report is on disk before the snapshot it describes goes.
+        await this.durable();
+      } catch (error) {
+        pending ??= error;
+        this.record({ type: "snapshot", data: { session: id, pending: true, reason: String(error) } });
+        continue;
+      }
+      // An earlier office's snapshot the hold restored from its record: its removal is marked as this office's own are,
+      // so the folder going isn't held (WSP-10). One the hold never knew is left as it is.
+      this.registered.set(slashKey(snapshot.gitDir), { gitDir: snapshot.gitDir, workTree: snapshot.path, commonDir: snapshot.commonDir });
+      if (!await this.dropSnapshot(snapshot, undefined, root)) pending ??= new Error(`the snapshot ${snapshot.path} could not be removed`);
+    }
+    await this.logPending;
+    if (pending) throw pending;
+  }
+
+  /** Waits for the log's pending lines; throws if a write failed, so what they report is kept (PO-5). */
+  private async durable(): Promise<void> {
+    await this.logPending;
+    if (this.logFailure) throw this.logFailure;
+  }
+
+  /** Throws while WSP-10's hold is on: nothing office-side runs git then. */
+  private async unheld(): Promise<void> {
+    const state = await this.hold?.check();
+    if (state?.held) throw new HarnessGitHeld(state.line);
   }
 
   /** The worktree a held `worktree add` made: its registration and its folder, each only inside its own root. Its branch stays, recorded. */
@@ -530,7 +760,14 @@ export class PostOffice {
     this.check();
     let existing = this.sessions.get(key);
     if (existing?.down) {
-      if (existing.containmentFailed) throw new Error("native descendants were not confirmed stopped; end this caller and inspect them before starting another session");
+      if (existing.containmentFailed) {
+        // PO-15: a reconnect starts the CLI only once no process the failure named still runs; unnamed ones keep it down.
+        const ops = this.ops, left = await this.leftovers(existing);
+        if (left !== "unknown" && !this.downSoldiers.isDown(key)) this.downSoldiers.fail(key, left);
+        if (left === "unknown" || !ops || !(await this.downSoldiers.mayStart(key, this.processOps(ops, left)))) {
+          throw new Error("native descendants were not confirmed stopped; end this caller and inspect them before starting another session");
+        }
+      }
       if (existing.active) throw new Error("cannot reconnect while the previous turn is finalizing");
       await existing.channel?.close();
       await this.releaseWrite(existing);
@@ -538,10 +775,11 @@ export class PostOffice {
       // A tainted snapshot keeps the partial work its guard line names; an untainted one goes, logged, as at close.
       // A failed removal keeps the session down and its snapshot recorded: the next reconnect or close tries again,
       // and the logged intent lets a later start finish it (PO-1 startup).
-      if (existing.snapshot && !existing.tainted && !await this.dropSnapshot(existing)) {
+      if (existing.snapshot && !existing.tainted && !await this.dropSnapshot(existing.snapshot, existing)) {
         throw new Error(`the old snapshot ${existing.snapshot.path} could not be removed; reconnect or close ${key} to try again`);
       }
       if (existing.snapshot && existing.tainted) this.record({ soldier: key, type: "snapshot", data: { path: existing.snapshot.path, retained: true } }, existing);
+      if (existing.containmentFailed) await this.removeTree(existing)?.catch(() => {});
       // A fresh snapshot keeps partial work in the previous one, never silently repeats it.
       this.sessions.delete(key);
       existing = undefined;
@@ -580,6 +818,8 @@ export class PostOffice {
   }
 
   private async makeSession(key: string, claims?: string[]): Promise<Session> {
+    // PO-1: no channel opens before the recovery of earlier post offices is done.
+    await this.recover();
     const spec = this.roster.soldiers.get(key);
     if (!spec) throw new Error(`unknown soldier ${key}`);
     if (spec.cli !== "claude") throw new Error(`${key}: ${spec.cli} live channels are not implemented in M1`);
@@ -596,9 +836,11 @@ export class PostOffice {
     // WSP-10: the worktree is made by harness git under the hold, and its identity is recorded as it is made.
     const ws = claims?.length ? await openWriteSession({ cwd: this.root, soldier: key, claims, ttlMs: WRITE_LEASE_MS, git: this.sessionGit() }) : undefined;
     const id = `session-${randomUUID()}`;
-    let snapshot: Snapshot | undefined;
+    let snapshot: Snapshot | undefined, tree: TreeRecord | undefined;
     let wsRepo: GitRepo | undefined;
     try {
+      // PO-16: the tree's record exists before anything of the session does; one that can't be written starts nothing (PO-15).
+      tree = await this.treeRecord(key, id);
       // WSP-10: the worktree's git identity is read now, before the soldier runs, and used for its audit.
       if (ws) {
         wsRepo = findRepo(ws.cwd);
@@ -607,10 +849,10 @@ export class PostOffice {
       }
       // WSP-11: a soldier whose snapshot can't be made does not start, and never runs in the folder itself.
       if (!ws && !this.snapshots.ok) throw new Error(`${key} can't start: ${this.snapshots.reason}`);
-      if (!ws && this.snapshots.ok) snapshot = await openSnapshot({ root: this.snapshots.root, folder: this.root, sessionId: id, repo: this.repo, git: this.harness });
-    } catch (error) { await ws?.release(); throw error; }
+      if (!ws && this.snapshots.ok) { await this.unheld(); snapshot = await this.openRecorded(this.snapshots.root, id); }
+    } catch (error) { if (!this.keepsTree(id)) await tree?.remove().catch(() => {}); await ws?.release(); throw error; }
     const cwd = ws ? ws.cwd : snapshot!.path;
-    const session: Session = { spec, id, cwd, instructions, ...(snapshot ? { snapshot } : {}), generation: 0, restarts: 0, crashes: [], down: false, tainted: false, restartPending: false, ...(ws ? { write: { ws, repo: wsRepo!, claims: [...claims!] } } : {}) };
+    const session: Session = { spec, id, cwd, instructions, ...(snapshot ? { snapshot } : {}), ...(tree ? { tree } : {}), generation: 0, restarts: 0, crashes: [], down: false, tainted: false, restartPending: false, ...(ws ? { write: { ws, repo: wsRepo!, claims: [...claims!] } } : {}) };
     // C3: other calls wait on the opening promise; the session is published only once its lease and channel exist.
     try {
       if (ws) await this.holdLease(session);
@@ -619,13 +861,145 @@ export class PostOffice {
       this.start(session);
     } catch (error) {
       session.down = true;
-      await session.channel?.close().catch(() => {});
+      // A channel that closed, or never started, leaves no tree; one whose close failed keeps its record for the sweep.
+      if (await (session.channel?.close().then(() => true, () => false) ?? true)) await this.removeTree(session)?.catch(() => {});
       await this.releaseWrite(session);
       throw error;
     }
     this.sessions.set(key, session);
     this.record({ soldier: key, type: "opened", data: { session: id, cwd, ...(ws ? { branch: ws.branch, claims: session.write!.claims } : {}) } }, session);
     return session;
+  }
+
+  /**
+   * PO-16: the session's tree record, written and read back before anything of the session starts. With no process
+   * operations, no verified own identity or a failed write, nothing starts: the soldier is down, with one owner line.
+   */
+  private async treeRecord(key: string, id: string): Promise<TreeRecord> {
+    const fail = async (reason: string): Promise<never> => {
+      const line = containmentFailedMessage(this.names.get(key) ?? key, { reason });
+      this.downSoldiers.fail(key);
+      this.record({ soldier: key, type: "containment_failed", data: { down: true, message: line } });
+      await this.logPending;
+      throw new Error(this.logFailure ? `${line} The post office's log can't be written either: ${String(this.logFailure)}` : line);
+    };
+    const ops = this.ops;
+    if (!ops) return fail(`no process operations on ${process.platform}, so its tree can't be recorded`);
+    let self: Identity;
+    try { self = await this.ownIdentity(ops); } catch (error) { return fail(`the post office's own identity can't be verified: ${message(error)}`); }
+    let record: TreeRecord;
+    try {
+      // C1: made for this user alone, so a loose umask can't leave a folder the next start's check refuses.
+      await mkdir(treesDir(this.root), { recursive: true, mode: 0o700 });
+      record = await TreeRecord.create(this.root, id, self, undefined, (error) => this.record({ soldier: key, type: "tree_record", data: { listed: false, reason: String(error) } }));
+    } catch (error) { return fail(`tree record not written: ${message(error)}`); }
+    const back = await readFile(join(treesDir(this.root), `${id}.jsonl`), "utf8").then((text) => text.split(/\r?\n/).filter(Boolean).map(parseTreeLine), () => []);
+    const first = back[0];
+    if (back.length !== 1 || first?.kind !== "post-office" || first.pid !== self.pid || first.startTime !== self.startTime || first.creationTime !== self.creationTime) {
+      await record.remove().catch(() => {});
+      return fail("tree record not verified: it doesn't read back as written");
+    }
+    return record;
+  }
+
+  /** C1: the post office's own start time, probed twice and the same, before it is trusted. */
+  private ownIdentity(ops: SweepOps): Promise<Identity> {
+    const read = this.self ??= (async () => {
+      const [first, second] = [await ops.probe(process.pid), await ops.probe(process.pid)];
+      if (first === "absent" || first === "unknown" || first !== second) throw new Error(`the process check reads its start time as ${first}, then ${second}`);
+      const self = typeof first === "string" ? windowsIdentity(process.pid, first) : { pid: process.pid, startTime: first };
+      if (!self) throw new Error(`the process check's start time ${first} isn't a creation time`);
+      return self;
+    })();
+    // A failed read is tried again at the next open, not kept.
+    read.catch(() => { if (this.self === read) this.self = undefined; });
+    return read;
+  }
+
+  /** PO-1: a turn's pending baseline needs its post office's identity at a later start, so the tree record stays with it. */
+  private removeTree(session: Session): Promise<void> | undefined {
+    return this.keepsTree(session.id) ? undefined : session.tree?.remove();
+  }
+
+  /**
+   * A pending turn baseline, or any snapshot record of the session (its first, or a restart's `-r<n>`, kept, unremoved
+   * or left by an open that failed), is judged at a later start by the tree record's office line.
+   */
+  private keepsTree(id: string): boolean {
+    if (existsSync(join(turnsDir(this.root), `${id}.json`))) return true;
+    let names: string[] = [];
+    try { names = readdirSync(snapshotsDir(this.root)); } catch { /* no records */ }
+    return names.some((name) => name === `${id}.json` || (name.startsWith(`${id}-r`) && /^\d+\.json$/.test(name.slice(id.length + 2))));
+  }
+
+  /** WSP-11: a snapshot with its record: the path before it is made, its git folder and HEAD once it is, for a later start. */
+  private async openRecorded(root: string, sessionId: string): Promise<Snapshot> {
+    const file = join(snapshotsDir(this.root), `${sessionId}.json`);
+    // The snapshot root goes in the record too: a later start finds it even after SHADOW_ARMY_SNAPSHOTS changed.
+    await writeAtomic(file, JSON.stringify({ path: join(snapshotSubfolder(root, this.root), sessionId), root }));
+    const snapshot = await openSnapshot({ root, folder: this.root, sessionId, repo: this.repo, git: this.harness });
+    // Its git folder is recorded before the HEAD read joins it to the hold: a kill between them leaves a made snapshot's
+    // record, which a later start removes as the hold's own, worktree entry included, rather than as one never made.
+    await writeAtomic(file, JSON.stringify({ path: snapshot.path, root, gitDir: snapshot.gitDir }));
+    // The HEAD it was made at, so a later start can report a commit made in it (WSP-11); left out when it can't be read.
+    const head = await this.harness({ gitDir: snapshot.gitDir, workTree: snapshot.path, commonDir: snapshot.commonDir }).run(["rev-parse", "HEAD"], "guard");
+    await writeAtomic(file, JSON.stringify({ path: snapshot.path, root, gitDir: snapshot.gitDir, ...(head.code === 0 ? { head: head.stdout.trim() } : {}) }));
+    return snapshot;
+  }
+
+  /** PO-15's checks bound to identity: a probe that can't tell counts a named process as still running; an end is `endIdentity`. */
+  private processOps(ops: SweepOps, named: readonly Identity[]): ProcessOps {
+    return {
+      startTimeOf: async (pid) => {
+        const now = await ops.probe(pid).catch(() => "unknown" as const);
+        if (now === "absent") return undefined;
+        if (now !== "unknown") return now;
+        const one = named.find((each) => each.pid === pid);
+        return one ? one.creationTime ?? one.startTime : undefined;
+      },
+      end: async (processes) => { for (const one of processes) await ops.endIdentity(one, false).catch(() => "declined"); },
+    };
+  }
+
+  /** PO-15: the processes of the session's tree record that still run, with their command lines; `"unknown"` when none was recorded. */
+  private async leftovers(session: Session): Promise<Leftover[] | "unknown"> {
+    const ops = this.ops;
+    const lines = (await readTrees(this.root).catch(() => [])).find((tree) => tree.id === session.id)?.lines ?? [];
+    const named: Leftover[] = lines.flatMap((line) => "pid" in line && line.kind !== "post-office"
+      ? [{ pid: line.pid, startTime: line.startTime, ...(line.creationTime === undefined ? {} : { creationTime: line.creationTime }), command: "" }] : []);
+    if (!ops || named.length === 0) return "unknown";
+    const left = await stillRunning(this.processOps(ops, named), named);
+    return Promise.all(left.map(async (one) => ({ ...one, command: (await ops.commandOf?.(one.pid).catch(() => undefined)) ?? "" })));
+  }
+
+  /**
+   * PO-11: the guardian, as the channel names it once started, appended to the tree's record once per channel. A write
+   * that fails takes the soldier down with one owner line (PO-15), and its turn sends nothing.
+   */
+  private async identify(session: Session): Promise<void> {
+    const guardian = session.channel?.guardian;
+    if (session.identified || !guardian || !session.tree) return;
+    try {
+      await session.tree.add({ kind: "guardian", pid: guardian.pid, startTime: guardian.startTime, ...(guardian.creationTime === undefined ? {} : { creationTime: guardian.creationTime }) });
+      session.identified = true;
+    } catch (error) {
+      const key = session.spec.key, line = containmentFailedMessage(this.names.get(key) ?? key, { reason: `tree record not written: ${message(error)}` });
+      session.down = true;
+      this.downSoldiers.fail(key);
+      this.record({ soldier: key, type: "containment_failed", data: { down: true, message: line } });
+      await this.logPending;
+      throw new Error(line);
+    }
+  }
+
+  /** PO-11: the tree's processes as the channel lists them go into its record; an incomplete listing is logged and its last verified ones kept. */
+  private async listTree(session: Session): Promise<void> {
+    const channel = session.channel, tree = session.tree;
+    if (!channel?.list || !tree) return;
+    const listed = await channel.list().catch((error: unknown) => ({ status: "incomplete" as const, reason: `the channel's listing failed: ${message(error)}`, lastVerified: [] as Identity[] }));
+    if (listed.status === "ended") return;
+    if (listed.status === "incomplete") this.record({ soldier: session.spec.key, type: "tree_record", data: { listed: false, reason: listed.reason } }, session);
+    await tree.listing(listed.status === "listed" ? listed.processes : listed.lastVerified);
   }
 
   /** WSP-2: the lease must hold while the session is open, so keep renewing it until release. Owner, pid and claims name it: no two live leases overlap. */
@@ -656,6 +1030,7 @@ export class PostOffice {
   private start(session: Session): void {
     const generation = ++session.generation;
     session.restartPending = false;
+    session.identified = false;
     session.channel = this.factory({ cwd: session.cwd, model: session.spec.model, autonomy: session.spec.autonomy, instructions: session.instructions,
       onEvent: (event: ChannelEvent) => {
         if (generation !== session.generation) return;
@@ -716,10 +1091,11 @@ export class PostOffice {
       session.restarts = session.crashes.length;
       // WSP-11: a fresh session gets a fresh snapshot; the old one's writes were reported when its turn's guard closed.
       if (session.snapshot && this.snapshots.ok) {
-        if (!await this.dropSnapshot(session)) throw new Error(`the old snapshot ${session.snapshot.path} could not be removed; reconnect explicitly`);
+        if (!await this.dropSnapshot(session.snapshot, session)) throw new Error(`the old snapshot ${session.snapshot.path} could not be removed; reconnect explicitly`);
         // Removed, so no longer this session's: a failed open below leaves nothing for reconnect to remove again.
         session.snapshot = undefined;
-        session.snapshot = await openSnapshot({ root: this.snapshots.root, folder: this.root, sessionId: `${session.id}-r${session.restarts}`, repo: this.repo, git: this.harness });
+        await this.unheld();
+        session.snapshot = await this.openRecorded(this.snapshots.root, `${session.id}-r${session.restarts}`);
         session.cwd = session.snapshot.path;
       }
       this.start(session);
@@ -795,6 +1171,24 @@ export class PostOffice {
       session.guardBase = undefined;
       throw new Error(`message not sent: the session log could not record the turn's start (${String(redact(opened.error?.message ?? "unknown error", this.secrets))})`);
     }
+    // PO-1: the baseline, under the turn's own ID, is on disk whole before anything is sent. It is written after the
+    // opening, so a turn refused before that (a lost lease, a failed opening) leaves no baseline behind.
+    const turnFile = join(turnsDir(this.root), `${session.id}.json`), turnId = randomUUID();
+    let baselineWritten = false;
+    if (session.guardBase) {
+      try {
+        await writeAtomic(turnFile, JSON.stringify({ turn: turnId, soldier: session.spec.key, time: new Date().toISOString(), base: stateToJson(session.guardBase) }));
+        baselineWritten = true;
+      } catch (error) {
+        startFailure ??= `the turn's baseline could not be written: ${String(error)}`;
+        session.stopRequested = true;
+        this.record({ soldier: session.spec.key, type: "turn_baseline", data: { written: false, reason: String(error) } }, session);
+      }
+    }
+    // WSP-10: an office that stops with a turn open leaves the next one the state trusted before it, not the state it finds.
+    await this.hold?.setTurnOpen(++this.openTurns > 0).catch((error: unknown) => { startFailure ??= `the hold could not mark the turn open: ${String(error)}`; session.stopRequested = true; });
+    // PO-11: the guardian goes into the tree's record before the channel's first turn; a failed write sends nothing.
+    if (!session.stopRequested) await this.identify(session).catch((error: unknown) => { startFailure ??= message(error); session.stopRequested = true; });
     let result: TurnResult;
     try {
       this.check();
@@ -812,17 +1206,48 @@ export class PostOffice {
     this.flushBlocks(session, true);
     if (result.status === "completed") session.loginNeeded = false;
     else if (result.error?.kind === "login_needed") session.loginNeeded = true;
+    await this.listTree(session).catch((error: unknown) => this.record({ soldier: session.spec.key, type: "tree_record", data: { listed: false, reason: message(error) } }, session));
+    // PO-15 (C5): while a process the failed containment named still runs, the guard stays open; with none named it is cut
+    // short, and the turn says what it can't cover. Either way the turn is interrupted (PO-8) and nothing it did is applied.
+    let containment: string | undefined;
+    if (session.containmentFailed) {
+      const ops = this.ops, left = ops ? await this.leftovers(session) : "unknown";
+      session.guardHold = new AbortController();
+      const held = left !== "unknown" && left.length === 0 ? "ended"
+        : ops ? await holdGuardOpen(left, this.processOps(ops, left === "unknown" ? [] : left), { wait: (ms) => ops.wait(ms), signal: session.guardHold.signal }) : "cut-short";
+      session.guardHold = undefined;
+      containment = held === "ended"
+        ? "containment failed during the turn; the processes it named have stopped; nothing is applied"
+        : "containment failed during the turn; processes the CLI started may still be running, and what they change won't be on the turn's attribution card; nothing is applied";
+      result = { ...result, status: "interrupted", error: { kind: result.error?.kind ?? "transport", message: result.error ? `${result.error.message}\n${containment}` : containment } };
+      this.record({ soldier: session.spec.key, type: "containment_turn", data: { ended: held === "ended", line: containment } }, session);
+    }
     const changes: string[] = startFailure ? [`checkout guard could not start: ${startFailure}`] : [];
     const start = session.turnStart;
     session.turnStart = undefined;
+    // C6: true only once the baseline was compared with the state now; a failed or held comparison keeps the turn pending.
+    let compared = false;
     try {
       // The baseline is read and cleared under the lock, so an apply queued ahead of this guard still carries into it (W12-3).
       if (session.guardBase) changes.push(...await this.exclusive(async () => {
         const base = session.guardBase;
         session.guardBase = undefined;
-        return base ? diffState(base, await this.guardState()) : [];
+        if (!base) return [];
+        const found = diffState(base, await this.guardState());
+        compared = true;
+        return found;
       }));
     } catch (error) { changes.push(`checkout guard could not complete: ${String(error)}`); }
+    // PO-1: the baseline goes only once the turn's guard outcome is on disk under its ID. If it can't be, or the comparison
+    // never ran (C6), the baseline stays as evidence for the next start, and the session goes down so no later turn writes over it.
+    if (baselineWritten && !compared) changes.push(`the turn's guard comparison did not run, so its baseline is kept at ${turnFile}`);
+    else if (baselineWritten) {
+      try {
+        await completeTurn(this.root, { turn: turnId, session: session.id, soldier: session.spec.key, changes });
+        await unlink(turnFile).catch(() => {});
+      } catch (error) { changes.push(`the turn's completion could not be recorded, so its baseline is kept at ${turnFile}: ${String(error)}`); }
+    }
+    await this.hold?.setTurnOpen(--this.openTurns > 0).catch((error: unknown) => { changes.push(`the hold could not mark the turn closed: ${String(error)}`); });
     // WSP-11: the snapshot's writes are a read-violation, reported, then discarded before its next turn.
     // A failed guard keeps them instead, as the partial work its line names.
     if (session.snapshot && start) {
@@ -849,10 +1274,11 @@ export class PostOffice {
       session.down = true;
       await session.channel!.close();
       const guard = `${session.write ? "checkout guard failed; nothing is applied" : "read-only guard failed"}; partial work is retained at ${session.cwd}: ${changes.join("; ")}`;
-      // PO-8: the CLI's own error keeps its kind and words; the guard failure follows it.
-      result = { ...result, status: "failed", error: result.error ? { ...result.error, message: `${result.error.message}\n${guard}` } : { kind: "other", message: guard } };
-      if (write) write = { ...write, applicable: false, reason: changes.join("; ") };
-    }
+      // PO-8: the CLI's own error keeps its kind and words; the guard failure follows it. A containment failure's turn stays
+      // interrupted (C5), and its line stays ahead of the guard's in the error and the write's reason.
+      result = { ...result, status: containment ? "interrupted" : "failed", error: result.error ? { ...result.error, message: `${result.error.message}\n${guard}` } : { kind: "other", message: guard } };
+      if (write) write = { ...write, applicable: false, reason: containment ? `${containment}; ${changes.join("; ")}` : changes.join("; ") };
+    } else if (write && containment) write = { ...write, applicable: false, reason: containment };
     const tip = session.write?.tip;
     if (session.write && write) session.write.tip = write.tip;
     // M1-AC28: only a completed turn that passed the guard and the audit reaches the owner's folder, and only its own
@@ -959,6 +1385,7 @@ export class PostOffice {
     if (!session || (only !== undefined && session.id !== only)) return;
     session.down = true;
     session.wake?.();
+    session.guardHold?.abort();
     let failure: string | undefined;
     try { await session.channel?.close(); } catch (error) {
       session.containmentFailed = true;
@@ -968,15 +1395,17 @@ export class PostOffice {
     await session.restart;
     if (session.containmentFailed) {
       // PO-15: the tree record stays for the next start's sweep (PO-16), and the soldier stays down.
-      this.downSoldiers.fail(key);
-      this.record({ soldier: key, type: "containment_failed", data: { message: containmentFailedMessage(this.names.get(key) ?? key, failure ? { reason: failure } : { leftovers: "unknown" }) } }, session);
+      const leftovers = await this.leftovers(session);
+      this.downSoldiers.fail(key, leftovers === "unknown" ? [] : leftovers);
+      this.record({ soldier: key, type: "containment_failed", data: { message: containmentFailedMessage(this.names.get(key) ?? key, failure ? { reason: failure } : { leftovers }) } }, session);
       throw new Error(`native descendants for ${key} were not confirmed stopped`);
     }
-    // PO-16: the tree has ended, so its entry goes. A failed removal is logged; the next sweep finds an empty tree.
-    await session.tree?.remove().catch((error: unknown) => this.record({ soldier: key, type: "tree_record", data: { removed: false, reason: String(error) } }, session));
     await this.releaseWrite(session);
     // WSP-11: the snapshot goes with its session. A tainted one keeps the partial work its guard line names.
-    const retained = !session.snapshot || session.tainted || !await this.dropSnapshot(session);
+    const retained = !session.snapshot || session.tainted || !await this.dropSnapshot(session.snapshot, session);
+    // PO-16: the tree has ended, so its entry goes, unless a turn's baseline or the snapshot's record stays (PO-1, C6): a later
+    // start judges those by this record's office line. A failed removal is logged; the next sweep finds an empty tree.
+    await this.removeTree(session)?.catch((error: unknown) => this.record({ soldier: key, type: "tree_record", data: { removed: false, reason: String(error) } }, session));
     this.record({ soldier: key, type: "session_closed", data: { cwd: session.cwd, retained } }, session);
     // C19/C20: a gap no send claimed, or the close record's own, is reported with its soldier before the session goes.
     await this.settleLogs(session);
@@ -987,11 +1416,9 @@ export class PostOffice {
    * WSP-11: removes this session's snapshot alone, by `git worktree remove` on its own path (never a repository-wide prune), and
    * checks the result. The intent is logged before and the outcome after, so a later start can find an unfinished removal.
    */
-  private async dropSnapshot(session: Session): Promise<boolean> {
-    const snapshot = session.snapshot;
-    if (!snapshot || !this.snapshots.ok) return false;
-    const root = this.snapshots.root;
-    const note = (data: Record<string, unknown>) => this.record({ soldier: session.spec.key, type: "snapshot", data: { path: snapshot.path, ...data } }, session);
+  private async dropSnapshot(snapshot: Snapshot | undefined, session?: Session, root = this.snapshots.ok ? this.snapshots.root : undefined): Promise<boolean> {
+    if (!snapshot || !root) return false;
+    const note = (data: Record<string, unknown>) => this.record({ ...(session ? { soldier: session.spec.key } : {}), type: "snapshot", data: { path: snapshot.path, ...data } }, session);
     try {
       const real = realish(snapshot.path);
       if (lstatSync(snapshot.path, { throwIfNoEntry: false })?.isSymbolicLink() || real === realish(root) || !within(realish(root), real)) throw new Error(`refusing to remove ${snapshot.path}: not a folder inside ${root}`);
@@ -1003,6 +1430,9 @@ export class PostOffice {
         if (readdirSync(snapshot.subfolder).every((name) => name === FOLDER_FILE)) { rmSync(join(snapshot.subfolder, FOLDER_FILE), { force: true }); rmdirSync(snapshot.subfolder); }
       } catch { /* not there, or not empty */ }
       note({ removed: true });
+      // Its record goes once the removal is logged, so a later start doesn't recover it again (WSP-11).
+      await this.logPending;
+      await unlink(join(snapshotsDir(this.root), `${basename(snapshot.path)}.json`)).catch(() => {});
       return true;
     } catch (error) {
       note({ removed: false, reason: String(error) });
@@ -1043,6 +1473,7 @@ export class PostOffice {
   close(): Promise<void> {
     return this.closePromise ??= (async () => {
       this.closed = true;
+      await this.recovery?.catch(() => {});
       await Promise.allSettled(this.opening.values());
       const ended = await Promise.allSettled([...this.sessions.keys()].map((key) => this.closeSession(key)));
       await this.logPending;

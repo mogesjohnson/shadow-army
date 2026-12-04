@@ -142,7 +142,8 @@ export async function startOfficeServer(options: ServerOptions): Promise<OfficeS
   if (options.host !== undefined) assertLoopback(options.host);
   if (!!options.lease === !!options.live) throw new Error("post office refuses to start: it needs the mod's session lease or `sa live`, exactly one");
   if (options.lease) assertSessionId(options.lease.session);
-  const office = await PostOffice.create(options);
+  // PO-1: the office before its recovery, so a caller that loses the folder lock below touches nothing an earlier post office left.
+  const office = await PostOffice.prepare(options);
   // The office's own writer by default, so there is one writer on post-office.jsonl; `options.log` replaces it.
   const log = (record: Record<string, unknown>) => { void Promise.resolve(options.log ? options.log(record) : office.logRecord(record)).catch(() => {}); };
   const refusals = new RefusalReporter((count, first) => {
@@ -273,6 +274,8 @@ export async function startOfficeServer(options: ServerOptions): Promise<OfficeS
       requestShutdown();
     }, options.leaseClock, (record) => office.leaseRecord(record));
     ready = true;
+    // PO-1: the lock holder runs the one recovery once it is ready; opens wait for it, and a failed one is tried again there.
+    void office.recover().catch(() => {});
     return api;
   } catch (error) {
     lease?.dispose();
