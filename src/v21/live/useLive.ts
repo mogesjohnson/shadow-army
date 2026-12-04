@@ -1,0 +1,92 @@
+// Ink live wiring T4: what the app holds over a source. The model folds the cards (cards.ts) from the source's own events,
+// turns the board and cards into one scene, and carries the owner's keys (answer a pinned decision, stop a turn) to the office.
+import { useEffect, useState } from "react";
+import type { OfficeEvent } from "../../v2/postOffice.js";
+import type { ArmyView } from "../ui/model.js";
+import type { TableScene } from "../ui/tableRows.js";
+import { dropApproval, emptyCards, foldCards, toScene } from "./cards.js";
+import { toView } from "./fold.js";
+import type { Answer, Source } from "./source.js";
+
+export const HINT = "n needs you · 1-3 answer · s stop the working soldier (pinned one first) · q quit";
+const TICK_MS = 1000;
+const clockText = () => new Date().toTimeString().slice(0, 8);
+
+export interface LiveScene { view: ArmyView; scene: TableScene }
+export interface LiveModel {
+  /** Starts the office; rejects with the lock-held message when another owner has it. */
+  start(): Promise<void>;
+  scene(width: number): LiveScene;
+  subscribe(listener: () => void): () => void;
+  /** 1-3 on the pinned decision; returns what went wrong, if anything. */
+  answer(n: Answer): Promise<string | undefined>;
+  /** Interrupts the working soldier; its queue stays. */
+  stop(): Promise<string | undefined>;
+  close(): Promise<void>;
+}
+
+/** `make` builds the source with the model's tap, so cards fold from the same events as the board. */
+export function openLive(make: (tap: (e: OfficeEvent) => void) => Source, clock: () => number = Date.now): LiveModel {
+  let cards = emptyCards();
+  let notice: string | undefined;
+  const listeners = new Set<() => void>();
+  const notify = () => { for (const l of listeners) { try { l(); } catch { /* one listener never stops the others */ } } };
+  const source = make((e) => { cards = foldCards(cards, e, clock(), clockText()); });
+  source.subscribe(notify);
+  /** The pinned decisions the office still holds: a cancelled or exited one is gone from the fold, so it leaves the pin too. */
+  const open = () => {
+    const held = new Set(source.state().decisions.map((d) => d.requestId));
+    return cards.approvals.filter((a) => held.has(a.requestId));
+  };
+  const say = (text: string | undefined) => { notice = text; notify(); return text; };
+  const failure = (e: unknown) => (e instanceof Error ? e.message : String(e));
+
+  return {
+    async start() { await source.start(); },
+    scene(width) {
+      const live = toView(source.state(), width);
+      const scene = toScene({ ...cards, approvals: open() }, live, clock(), { hint: notice ?? HINT });
+      // The office can exit without an event: a soldier the board shows down keeps no running clock or tool on its card.
+      for (const s of live.view.soldiers) {
+        const c = scene.cards[s.id];
+        if (s.state === "down" && c) scene.cards[s.id] = { role: c.role, note: { text: `down: ${s.task}`, tone: "dn" } };
+      }
+      return { view: live.view, scene };
+    },
+    subscribe(l) { listeners.add(l); return () => { listeners.delete(l); }; },
+    async answer(n) {
+      const a = open()[0];
+      if (!a) return undefined;
+      try {
+        await source.answer(a.soldier, a.requestId, n);
+      } catch (e) {
+        // Claude cancelled it on its side: the card goes; any other refusal keeps it and says why.
+        if (!/no longer open/.test(failure(e))) return say(`could not answer: ${failure(e)}`);
+      }
+      cards = dropApproval(cards, a.soldier, a.requestId);
+      return say(undefined);
+    },
+    async stop() {
+      // The pinned soldier, else the only one working: with several working and none pinned, an interrupt cannot be undone, so none is guessed.
+      const working = source.state().soldiers.filter((x) => x.life === "work").map((x) => x.id);
+      const id = open()[0]?.soldier ?? (working.length === 1 ? working[0] : undefined);
+      if (!working.length) return say("no soldier is working");
+      if (!id) return say(`${working.length} soldiers are working; pin one (answer its question) before stopping`);
+      try { await source.interrupt(id); } catch (e) { return say(`could not stop ${id}: ${failure(e)}`); }
+      return say(`stopped ${id}`);
+    },
+    close: () => source.close(),
+  };
+}
+
+/** The scene at this width, redrawn on the source's batches and once a second for the elapsed clocks. */
+export function useLive(model: LiveModel, width: number): LiveScene {
+  const [, setTick] = useState(0);
+  useEffect(() => {
+    const redraw = () => setTick((n) => n + 1);
+    const off = model.subscribe(redraw);
+    const timer = setInterval(redraw, TICK_MS);
+    return () => { off(); clearInterval(timer); };
+  }, [model]);
+  return model.scene(width);
+}

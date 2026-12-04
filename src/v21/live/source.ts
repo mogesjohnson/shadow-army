@@ -41,6 +41,8 @@ export interface SourceOptions {
   /** Close on SIGINT, then exit 130 (`exit`, for tests). */
   sigint?: boolean;
   exit?: (code: number) => void;
+  /** Sees every event after it is accepted, before the redraw: the app folds its cards (cards.ts) from the same stream. */
+  tap?: (e: OfficeEvent) => void;
 }
 
 const clock = () => new Date().toTimeString().slice(0, 8);
@@ -113,6 +115,7 @@ export function createSource(connect: (wire: Wire) => Office, options: SourceOpt
       seq++;
       if (e.type === "approval") { const d = obj(e.data); if (typeof d?.request_id === "string") { requests.set(d.request_id, d.request); askedAt.set(d.request_id, seq); } }
       state = fold(state, e, now());
+      if (options.tap) { try { options.tap(e); } catch { /* a tap's failure never stops the source */ } }
       for (const id of requests.keys()) if (!state.decisions.some((d) => d.requestId === id)) { requests.delete(id); askedAt.delete(id); }
       redraw();
       if (REFRESH.has(e.type)) void refresh();
@@ -153,7 +156,10 @@ export function createSource(connect: (wire: Wire) => Office, options: SourceOpt
       inflight.add(soldier); pending.set(soldier, text);
       try {
         // An accepted send shows itself by its turn's first event (wire.event); a refusal rejects before any.
-        return await o.request({ action: "send", soldier, text });
+        const reply = await o.request({ action: "send", soldier, text });
+        // The events come over stdout and the reply over HTTP: a reply that wins the race is still an accepted send.
+        if (!closed && !ended) { accept(soldier); redraw(); }
+        return reply;
       } finally { pending.delete(soldier); inflight.delete(soldier); }
     },
     async answer(soldier, requestId, n) {

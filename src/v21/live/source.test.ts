@@ -70,6 +70,30 @@ describe("T3 source over an office", () => {
     await sent;
   });
 
+  it("review 204 C2: a send the office accepted is noted when its reply arrives with no soldier event yet", async () => {
+    const m = memory();
+    await m.source.start();
+    await m.source.send("iron", "add a toggle");
+    expect(m.source.state().sent).toBe(1);
+  });
+
+  it("review 204 C1: opened and down during a send the office then refuses do not note it", async () => {
+    let release!: (e: Error) => void;
+    let wire!: Wire;
+    const source = createSource((w) => {
+      wire = w;
+      return { request: (c) => (c.action === "army" ? Promise.resolve(armyWith("idle") as never) : new Promise<never>((_, no) => { release = no; })), close: async () => {} };
+    }, { now: () => "12:00:00" });
+    sources.push(source);
+    await source.start();
+    const sent = source.send("iron", "add a toggle");
+    wire.event(opened("iron"));
+    wire.event({ soldier: "iron", type: "down", data: { reason: "lease lost" } });
+    release(new Error("lease lost"));
+    await expect(sent).rejects.toThrow(/lease lost/);
+    expect(source.state().sent).toBe(0);
+  });
+
   it("review: a second send during a streaming turn is refused before any event can note it", async () => {
     let wire!: Wire;
     const source = createSource((w) => { wire = w; return { request: (c) => (c.action === "army" ? Promise.resolve(armyWith("idle") as never) : new Promise<never>(() => {})), close: async () => {} }; });
