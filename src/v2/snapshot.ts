@@ -155,7 +155,7 @@ function unquote(text: string) {
   const bytes: number[] = [];
   for (let i = 1; i < text.length - 1; i++) {
     const octal = /^[0-3][0-7]{2}/.exec(text.slice(i + 1, i + 4));
-    if (text[i] !== "\\") bytes.push(...Buffer.from(text[i]));
+    if (text[i] !== "\\") { const point = String.fromCodePoint(text.codePointAt(i)!); bytes.push(...Buffer.from(point)); i += point.length - 1; }
     else if (octal) { bytes.push(parseInt(octal[0], 8)); i += 3; }
     else bytes.push(escapes[text[++i]] ?? text.charCodeAt(i));
   }
