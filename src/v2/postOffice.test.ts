@@ -1460,6 +1460,27 @@ describe("M1b-26 PO-1 recovery of earlier offices' trees, turns and snapshots (f
     expect(result.error?.message).toMatch(/may still be running, and what they change won't be on the turn's attribution card/);
   });
 
+  it("records each snapshot with its root, git folder and HEAD as it is made, and drops the record with it (WSP-11, PO-1)", async () => {
+    const repo = makeRepo(); repos.push(repo);
+    const channels: ChannelOptions[] = [];
+    const made = await PostOffice.create({ cwd: repo.dir, credential, roster, restartDelaysMs: [0, 0, 0], processOps: fakeOps(new Map()),
+      channelFactory: (options) => { channels.push(options); return idle(options); } }); offices.push(made);
+    const opened = await made.open("scout");
+    const read = async (id: string) => JSON.parse(await readFile(v2(repo.dir, "snapshots", `${id}.json`), "utf8")) as { path: string; root: string; gitDir: string; head: string };
+    const first = await read(opened.session);
+    expect(first.path).toBe(opened.cwd);
+    expect([existsSync(first.gitDir), first.head]).toEqual([true, (await git(repo.dir, ["rev-parse", "HEAD"])).trim()]);
+    expect(first.path.startsWith(first.root)).toBe(true);
+    // A crash restarts on a fresh snapshot: the old one and its record go, the new one is recorded.
+    channels[0]!.onEvent({ type: "closed", data: { crash: 1 } });
+    await until(() => channels.length === 2);
+    await made.send("scout", "after the restart");
+    expect(readdirSync(v2(repo.dir, "snapshots"))).toEqual([`${opened.session}-r1.json`]);
+    expect([existsSync(first.path), existsSync((await read(`${opened.session}-r1`)).path)]).toEqual([false, true]);
+    await made.closeSession("scout");
+    expect(readdirSync(v2(repo.dir, "snapshots"))).toEqual([]);
+  });
+
   it("reconnects after a containment failure only once the processes it named have stopped (PO-15)", async () => {
     const repo = makeRepo(); repos.push(repo);
     const alive = new Map<number, number>(), events: OfficeEvent[] = [], channels: ChannelOptions[] = [];

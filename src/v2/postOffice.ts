@@ -12,7 +12,7 @@ import { Locks } from "../workspace/locks.js";
 import { ensureShadowRoot, openWriteSession, type SessionGit, type WriteSession } from "../workspace/session.js";
 import { HarnessGit, HarnessGitHeld, type GitResult } from "./git/harness.js";
 import { HarnessHold, type GitRepo } from "./git/hold.js";
-import { beginTurn, discardWrites, findWrites, FOLDER_FILE, openSnapshot, realish, removeInside, validateSnapshotRoot, within, type FolderFacts, type GitFactory, type RunGit, type Snapshot, type TurnStart } from "./snapshot.js";
+import { beginTurn, discardWrites, findWrites, FOLDER_FILE, openSnapshot, realish, removeInside, snapshotSubfolder, validateSnapshotRoot, within, type FolderFacts, type GitFactory, type RunGit, type Snapshot, type TurnStart } from "./snapshot.js";
 import { platformInspect } from "./winAcl.js";
 import type { ChannelEvent, ChannelFactory, NativeChannel, RetryNotice, TurnResult, WriteOutcome } from "./channel.js";
 import { ClaudeChannel } from "./claude.js";
@@ -846,7 +846,7 @@ export class PostOffice {
       }
       // WSP-11: a soldier whose snapshot can't be made does not start, and never runs in the folder itself.
       if (!ws && !this.snapshots.ok) throw new Error(`${key} can't start: ${this.snapshots.reason}`);
-      if (!ws && this.snapshots.ok) snapshot = await openSnapshot({ root: this.snapshots.root, folder: this.root, sessionId: id, repo: this.repo, git: this.harness });
+      if (!ws && this.snapshots.ok) { await this.unheld(); snapshot = await this.openRecorded(this.snapshots.root, id); }
     } catch (error) { await tree?.remove().catch(() => {}); await ws?.release(); throw error; }
     const cwd = ws ? ws.cwd : snapshot!.path;
     const session: Session = { spec, id, cwd, instructions, ...(snapshot ? { snapshot } : {}), ...(tree ? { tree } : {}), generation: 0, restarts: 0, crashes: [], down: false, tainted: false, restartPending: false, ...(ws ? { write: { ws, repo: wsRepo!, claims: [...claims!] } } : {}) };
@@ -916,6 +916,18 @@ export class PostOffice {
   /** PO-1: a turn's pending baseline needs its post office's identity at a later start, so the tree record stays with it. */
   private removeTree(session: Session): Promise<void> | undefined {
     return existsSync(join(turnsDir(this.root), `${session.id}.json`)) ? undefined : session.tree?.remove();
+  }
+
+  /** WSP-11: a snapshot with its record: the path before it is made, its git folder and HEAD once it is, for a later start. */
+  private async openRecorded(root: string, sessionId: string): Promise<Snapshot> {
+    const file = join(snapshotsDir(this.root), `${sessionId}.json`);
+    // The snapshot root goes in the record too: a later start finds it even after SHADOW_ARMY_SNAPSHOTS changed.
+    await writeAtomic(file, JSON.stringify({ path: join(snapshotSubfolder(root, this.root), sessionId), root }));
+    const snapshot = await openSnapshot({ root, folder: this.root, sessionId, repo: this.repo, git: this.harness });
+    // The HEAD it was made at, so a later start can report a commit made in it (WSP-11); left out when it can't be read.
+    const head = await this.harness({ gitDir: snapshot.gitDir, workTree: snapshot.path, commonDir: snapshot.commonDir }).run(["rev-parse", "HEAD"], "guard");
+    await writeAtomic(file, JSON.stringify({ path: snapshot.path, root, gitDir: snapshot.gitDir, ...(head.code === 0 ? { head: head.stdout.trim() } : {}) }));
+    return snapshot;
   }
 
   /** PO-15's checks bound to identity: a probe that can't tell counts a named process as still running; an end is `endIdentity`. */
@@ -1065,7 +1077,8 @@ export class PostOffice {
         if (!await this.dropSnapshot(session.snapshot, session)) throw new Error(`the old snapshot ${session.snapshot.path} could not be removed; reconnect explicitly`);
         // Removed, so no longer this session's: a failed open below leaves nothing for reconnect to remove again.
         session.snapshot = undefined;
-        session.snapshot = await openSnapshot({ root: this.snapshots.root, folder: this.root, sessionId: `${session.id}-r${session.restarts}`, repo: this.repo, git: this.harness });
+        await this.unheld();
+        session.snapshot = await this.openRecorded(this.snapshots.root, `${session.id}-r${session.restarts}`);
         session.cwd = session.snapshot.path;
       }
       this.start(session);
