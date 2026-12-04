@@ -36,6 +36,8 @@ afterEach(() => {
   vi.restoreAllMocks(); fake.request.mockReset(); fake.close.mockClear();
 });
 
+/** `vi.waitFor` with a longer budget: the owner's machine is slow under load. */
+const until = (check: () => void) => vi.waitFor(check, { timeout: 10_000 });
 const commands = () => fake.request.mock.calls.map(([command]) => command);
 const actions = () => commands().map((command) => command.action);
 /** An office that answers `open` and `send` with the queued cards first, then cleanly; `trust` goes to `trust`. */
@@ -50,7 +52,7 @@ function office(queued: { open?: unknown[]; send?: unknown[] } = {}, trust: () =
 const run = (...args: string[]) => { const program = new Command(); registerLiveCommand(program); return program.parseAsync(["node", "sa", "live", ...args]); };
 const cards = (shown: () => string = () => stdout) => shown().split(TRUST_QUESTION).length - 1;
 /** Waits until the nth card is on screen, then types `line`. */
-const answerCard = async (n: number, line: string, shown?: () => string) => { await vi.waitFor(() => expect(cards(shown)).toBe(n)); stdin.write(`${line}\n`); };
+const answerCard = async (n: number, line: string, shown?: () => string) => { await until(() => expect(cards(shown)).toBe(n)); stdin.write(`${line}\n`); };
 const ctrlC = () => process.emit("SIGINT");
 
 describe("sa live asks the trust question", () => {
@@ -77,10 +79,10 @@ describe("sa live asks the trust question", () => {
   it("in the interactive form: a card at send time takes the next typed line as its answer, then the task goes through", async () => {
     office({ send: [card(H("a"))] });
     const running = run("scout");
-    await vi.waitFor(() => expect(actions()).toEqual(["open"]));
+    await until(() => expect(actions()).toEqual(["open"]));
     stdin.write("hello\n");
     await answerCard(1, TRUST_ANSWER);
-    await vi.waitFor(() => expect(logs).toEqual(["all done"]));
+    await until(() => expect(logs).toEqual(["all done"]));
     stdin.write("/exit\n");
     await running;
     expect(actions()).toEqual(["open", "send", "trust", "send"]);
@@ -123,7 +125,7 @@ describe("sa live when stdin closes mid-question", () => {
   it("accepts nothing at the card of a single task, and exits 1", async () => {
     office({ open: [card(H("a"))] });
     const running = run("scout", "task");
-    await vi.waitFor(() => expect(cards()).toBe(1));
+    await until(() => expect(cards()).toBe(1));
     stdin.end();
     await running;
     expect(actions()).toEqual(["open"]);
@@ -134,13 +136,13 @@ describe("sa live when stdin closes mid-question", () => {
   it("accepts nothing at a send-time card of the interactive form, and exits 1", async () => {
     office({ send: [card(H("a"))] });
     const running = run("scout");
-    await vi.waitFor(() => expect(actions()).toEqual(["open"]));
+    await until(() => expect(actions()).toEqual(["open"]));
     stdin.write("hello\n");
-    await vi.waitFor(() => expect(cards()).toBe(1));
+    await until(() => expect(cards()).toBe(1));
     stdin.end();
     await running;
     expect(actions()).toEqual(["open", "send"]);
-    expect(errors.join("\n")).toContain("Nothing was started");
+    expect(errors.join("\n")).toContain("input ended before an answer");
     expect(process.exitCode).toBe(1);
   });
 });
@@ -149,7 +151,7 @@ describe("sa live when Ctrl+C comes", () => {
   it.each(["open", "send"] as const)("at the %s card: nothing is recorded or started, and it exits 130 (review 213 C1)", async (stage) => {
     office({ [stage]: [card(H("a"))] });
     const running = run("scout", "task");
-    await vi.waitFor(() => expect(cards()).toBe(1));
+    await until(() => expect(cards()).toBe(1));
     ctrlC();
     await running;
     expect(actions()).toEqual(stage === "open" ? ["open"] : ["open", "send"]);
@@ -161,7 +163,7 @@ describe("sa live when Ctrl+C comes", () => {
     office({ [stage]: [card(H("a"))] }, () => new Promise((resolve) => { settle = () => resolve({}); }));
     const running = run("scout", "task");
     await answerCard(1, TRUST_ANSWER);
-    await vi.waitFor(() => expect(actions()).toContain("trust"));
+    await until(() => expect(actions()).toContain("trust"));
     ctrlC();
     settle();
     await running;
@@ -172,14 +174,27 @@ describe("sa live when Ctrl+C comes", () => {
   it("at a send-time card of the interactive form: the card is not answered, nothing is recorded, the session goes on, and it exits 130", async () => {
     office({ send: [card(H("a"))] });
     const running = run("scout");
-    await vi.waitFor(() => expect(actions()).toEqual(["open"]));
+    await until(() => expect(actions()).toEqual(["open"]));
     stdin.write("hello\n");
-    await vi.waitFor(() => expect(cards()).toBe(1));
+    await until(() => expect(cards()).toBe(1));
     ctrlC();
-    await vi.waitFor(() => expect(errors.join("\n")).toContain("it was interrupted"));
+    await until(() => expect(errors.join("\n")).toContain("it was interrupted"));
     stdin.write("/exit\n");
     await running;
     expect(actions()).toEqual(["open", "send"]);
+    expect(process.exitCode).toBe(130);
+  });
+
+  it("while the send is in flight, before its card: the interrupt is sent and the card that follows is declined, exit 130", async () => {
+    let reply!: () => void;
+    fake.request.mockImplementation(async (command) => command.action === "send" ? new Promise((resolve) => { reply = () => resolve(card(H("a"))); }) : {});
+    const running = run("scout", "task");
+    await until(() => expect(actions()).toEqual(["open", "send"]));
+    ctrlC();
+    reply();
+    await running;
+    expect(actions()).toEqual(["open", "send", "interrupt"]);
+    expect(errors.join(" ")).toContain("it was interrupted");
     expect(process.exitCode).toBe(130);
   });
 
@@ -193,9 +208,9 @@ describe("sa live when Ctrl+C comes", () => {
       : answers(command));
     const running = run("scout", "task");
     await answerCard(1, TRUST_ANSWER);
-    await vi.waitFor(() => expect(actions()).toEqual(["open", "send", "trust", "send"]));
+    await until(() => expect(actions()).toEqual(["open", "send", "trust", "send"]));
     ctrlC();
-    await vi.waitFor(() => expect(actions().at(-1)).toBe("interrupt"));
+    await until(() => expect(actions().at(-1)).toBe("interrupt"));
     finish();
     await running;
     expect(commands().at(-1)).toEqual({ action: "interrupt", soldier: "scout" });

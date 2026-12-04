@@ -167,6 +167,8 @@ export function registerLiveCommand(program: Command): void {
         try { return await requestWithTrust<T>(command, { input: process.stdin, output: promptOutput, client, readLine, signal: asking.signal, onWait: (on) => { waiting = on; } }); }
         finally { asking = undefined; waiting = false; }
       };
+      // End of input answers a waiting card with no line (so it says "input ended"); with no card waiting it stops the exchange.
+      const endInput = () => { const take = lineTaker; lineTaker = undefined; if (take) take(undefined); else asking?.abort(); };
       const onStop = () => {
         if (!turnRequested) {
           cancelled = true;
@@ -175,7 +177,11 @@ export function registerLiveCommand(program: Command): void {
           closeInput?.();
           void client.close().catch(() => {});
         } else if (waiting) { interrupted = true; stopAsking(); }
-        else void client.request({ action: "interrupt", soldier }).catch(() => {});
+        else {
+          // Ctrl+C before a card arrives still counts when the card does: it is declined, not asked.
+          interrupted = true; asking?.abort();
+          void client.request({ action: "interrupt", soldier }).catch(() => {});
+        }
       };
       process.on("SIGINT", onStop);
       const show = (result: TurnResult) => {
@@ -225,7 +231,7 @@ export function registerLiveCommand(program: Command): void {
             }
             // Closing the caller ends pending work, instead of waiting indefinitely for another turn.
             inputEnded = true;
-            stopAsking();
+            endInput();
             await client.close();
             await active;
           } finally { input.close(); }
