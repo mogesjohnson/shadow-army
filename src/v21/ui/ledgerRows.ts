@@ -1,7 +1,7 @@
 // The war ledger as the finished table's drawer: what each soldier did this run. No Ink, so the mod can reuse it.
 import { safeText, type ArmyView, type Tone } from "./model.js";
-import { drawerBox, finishedRows, rw, wrapRow } from "./summaryRows.js";
-import type { Row, Seg } from "./layout.js";
+import { drawerBox, finishedRows, rw, shown, wrapRow } from "./summaryRows.js";
+import { fit, type Row, type Seg } from "./layout.js";
 import type { TableScene } from "./tableRows.js";
 
 export interface LedgerLine {
@@ -27,9 +27,11 @@ function columns(name: Seg, briefs: string, answers: string, peak: Row, time: st
 
 /** A narrow screen's soldier: name, time, cost, counts and peak, with the outcome wrapped under it. */
 function block(name: Seg, l: LedgerLine, peak: Row, cost: string, outcome: Row, inner: number): Row[] {
-  const lead: Row = [{ ...name, text: name.text.padEnd(9) }, seg(safeText(l.time).padStart(6)), seg(cost.padStart(8)), seg("  "),
-    seg(`${l.briefs}/${l.answers}`), seg(" "), ...peak];
-  return [lead, ...wrapRow(outcome, inner - 2).map((r): Row => [seg("  "), ...r])];
+  const fields: Row = [seg(l.time.padStart(6)), seg(cost.padStart(8)), seg("  "), seg(`${l.briefs}/${l.answers}`), seg(" "), ...peak];
+  const lead: Row = [{ ...name, text: name.text.padEnd(9) }, ...fields];
+  // A name too long for its line goes on its own line, the fields under it.
+  const top: Row[] = rw(lead) <= inner ? [lead] : [...wrapRow([name], inner), [seg("  "), ...fields]];
+  return [...top, ...wrapRow(outcome, inner - 2).map((r): Row => [seg("  "), ...r])];
 }
 
 export function ledgerRows(view: ArmyView, scene: TableScene, lines: LedgerLine[], height: number): Row[] {
@@ -39,11 +41,15 @@ export function ledgerRows(view: ArmyView, scene: TableScene, lines: LedgerLine[
     const s = view.soldiers.find((x) => x.id === l.soldier);
     const peak = [seg(`${l.peakK}k`), ...(l.peakMark ? [seg(" "), MARK[l.peakMark]] : [])];
     const cost = Number.isFinite(l.costUsd) ? `$${l.costUsd!.toFixed(2)}` : "—";
-    const name = seg(safeText(s?.name ?? l.soldier), s?.colour, true);
-    const outcome: Row = [seg(l.outcome.mark, l.outcome.mark === "✓" ? "ok" : "wn"), seg(` ${safeText(l.outcome.text)}`)];
-    return { row: columns(name, String(l.briefs), String(l.answers), peak, safeText(l.time), cost, outcome), block: block(name, l, peak, cost, outcome, inner) };
+    const t = (text: string) => shown(view, safeText(text));
+    const name = seg(t(s?.name ?? l.soldier), s?.colour, true);
+    const outcome: Row = [seg(l.outcome.mark, l.outcome.mark === "✓" ? "ok" : "wn"), seg(` ${t(l.outcome.text)}`)];
+    return { row: columns(name, String(l.briefs), String(l.answers), peak, t(l.time), cost, outcome), block: block(name, { ...l, time: t(l.time) }, peak, cost, outcome, inner) };
   });
-  const title: Row = [seg("✓", "ok"), seg(" war ledger", "ac", true), seg("  what each soldier did this run", "dm"), seg("  t summary", "fa")];
+  // The switch hint is kept: the descriptive text gives up cells before it does.
+  const hint = seg("  t summary", "fa");
+  const lead: Row = [seg("✓", "ok"), seg(" war ledger", "ac", true), seg("  what each soldier did this run", "dm")];
+  const title: Row = [...(rw(lead) + rw([hint]) <= view.width - 5 ? lead : fit(lead, Math.max(1, view.width - 5 - rw([hint])))), hint];
   // Too narrow for the columns: each soldier reflows onto lines instead of being clipped.
   const wide = [head, ...parts.map((p) => p.row)].every((r) => rw(r) <= inner);
   const narrow: Row = [seg("soldier".padEnd(9)), seg("time".padStart(6)), seg("cost".padStart(8)), seg("  "), seg("b/a peak")];

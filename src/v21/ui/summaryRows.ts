@@ -46,6 +46,8 @@ const MORE_ASCII: Record<string, string> = {
 };
 export const own = (rows: Row[], ascii: boolean): Row[] =>
   !ascii ? rows : rows.map((r) => r.map((s) => ({ ...s, text: toAscii(Array.from(s.text, (c) => MORE_ASCII[c] ?? c).join("")) })));
+/** Text as the screen will show it: in the ASCII profile each character is already its replacement, so wrapping measures what is drawn. */
+export const shown = (view: ArmyView, text: string): string => (view.ascii ? own([[{ text }]], true)[0][0].text : text);
 
 /** A drawer box of at most `height` rows, borders included; a short screen drops its last lines. */
 export function drawerBox(view: ArmyView, title: Row, body: Row[], height: number): Row[] {
@@ -54,7 +56,10 @@ export function drawerBox(view: ArmyView, title: Row, body: Row[], height: numbe
   const label: Row = [seg(" "), ...fit(title, Math.min(rw(title), w - 5)), seg(" ")];
   return own([
     [seg("╭─", "ok"), ...label, seg("─".repeat(w - 3 - rw(label)) + "╮", "ok")],
-    ...body.slice(0, height - 2).map((r) => [side, seg(" "), ...fit(r, w - 4), seg(" "), side]),
+    ...(body.length > height - 2 && height > 3
+      ? [...body.slice(0, height - 3), [seg(`… ${body.length - (height - 3)} more rows`, "dm")]]
+      : body.slice(0, height - 2)
+    ).map((r) => [side, seg(" "), ...fit(r, w - 4), seg(" "), side]),
     [seg("╰" + "─".repeat(w - 2) + "╯", "ok")],
   ], view.ascii);
 }
@@ -91,7 +96,11 @@ export function drawnRows(view: ArmyView, scene: TableScene, height: number, chr
   // The drawer keeps all its rows: when the board would leave it fewer, the tree stands in and the board gives up its rows first.
   const need = drawer(Infinity).length;
   const board = w >= BOARD_WIDTH && height >= BOARD_HEIGHT && view.soldiers.length <= SEATS && height - 1 - BOARD_DRAWER_AT >= need;
-  const base = tableRows(view, { ...scene, messages: [talk] }, board ? height : Math.min(height, BOARD_HEIGHT - 1));
+  // The tree folds first when it would leave the drawer fewer rows than it needs: the last soldiers collapse into one count.
+  const shownCount = board ? view.soldiers.length : Math.max(1, Math.min(view.soldiers.length, height - 5 - need));
+  const folded = view.soldiers.length - shownCount;
+  const treeView = folded ? { ...view, soldiers: view.soldiers.slice(0, shownCount) } : view;
+  const base = tableRows(treeView, { ...scene, messages: [talk] }, board ? height : Math.min(height, BOARD_HEIGHT - 1));
   const rows = [...base.slice(0, -1), ...Array.from({ length: height - base.length }, () => fit([], w)), base[base.length - 1]];
   const put = (at: number, next: Row[]) => next.forEach((r, i) => { if (at + i < height - 1) rows[at + i] = fit(r, w); });
   if (!board && chrome.unknown) {
@@ -106,7 +115,8 @@ export function drawnRows(view: ArmyView, scene: TableScene, height: number, chr
   put(0, own(chrome.top, view.ascii));
 
   // The tree is one row per soldier, so its drawer starts four rows below their count.
-  let at = view.soldiers.length + 4;
+  let at = shownCount + 4;
+  if (folded) put(shownCount + 3, own([[seg(` +${folded} more soldiers`, "dm")]], view.ascii));
   if (board) {
     const cw = Math.floor((w - 4) / 3), gap = seg(" ".repeat(Math.floor((w - 3 * cw) / 4)));
     const cards = (from: number, notch: "top" | "bottom"): Row[] => {
@@ -160,21 +170,26 @@ export function finishedRows(view: ArmyView, scene: TableScene, height: number, 
 
 export function summaryRows(view: ArmyView, scene: TableScene, sum: Summary, height: number): Row[] {
   const soldier = (id: string) => view.soldiers.find((s) => s.id === id);
-  const who = (id: string) => safeText(soldier(id)?.name ?? id);
-  const spent = [scene.briefs.sinceFirst && safeText(scene.briefs.sinceFirst), money(scene.briefs.costUsd)].filter(Boolean).join(" · ");
+  // Every value is converted to the output profile before it is measured, wrapped or padded.
+  const t = (text: string) => shown(view, safeText(text));
+  const who = (id: string) => t(soldier(id)?.name ?? id);
+  const spent = [scene.briefs.sinceFirst && t(scene.briefs.sinceFirst), money(scene.briefs.costUsd)].filter(Boolean).join(" · ");
   const inner = view.width - 4;
   // A label keeps its value: a long value wraps under its own label, a narrow row splits into one field per line.
   const field = (key: string, value: string): Row[] =>
-    wrapRow([seg(safeText(value))], Math.max(1, inner - 10)).map((r, i) => [seg(i ? " ".repeat(10) : key.padEnd(10), "dm"), ...r]);
+    wrapRow([seg(t(value).trim() || "—")], Math.max(1, inner - 10)).map((r, i) => [seg(i ? " ".repeat(10) : key.padEnd(10), "dm"), ...r]);
   const flow = (row: Row): Row[] => (rw(row) <= inner ? [row] : wrapRow(row, inner));
-  const one: Row = [...field("changes", sum.changes)[0], seg("        "), seg("tests  ", "dm"), seg(safeText(sum.tests)), seg("        "), seg("applied  ", "dm"), seg(safeText(sum.applied))];
-  const facts = rw(one) <= inner && field("changes", sum.changes).length === 1 ? [one]
-    : [...field("changes", sum.changes), ...field("tests", sum.tests), ...field("applied", sum.applied)];
-  const title: Row = [seg("✓", "ok"), seg(` summary from ${who(sum.from)}`, "ac", true), seg(` · ${safeText(sum.report)}`, "dm"), seg("  t ledger", "fa")];
+  const changes = field("changes", sum.changes), tests = field("tests", sum.tests), applied = field("applied", sum.applied);
+  const one: Row = [...changes[0], seg("        "), seg("tests  ", "dm"), seg(t(sum.tests).trim() || "—"), seg("        "), seg("applied  ", "dm"), seg(t(sum.applied).trim() || "—")];
+  const facts = changes.length + tests.length + applied.length === 3 && rw(one) <= inner ? [one] : [...changes, ...tests, ...applied];
+  // The switch hint is kept: the soldier and the report path give up cells before it does.
+  const hint = seg("  t ledger", "fa");
+  const lead: Row = [seg("✓", "ok"), seg(` summary from ${who(sum.from)}`, "ac", true), seg(` · ${t(sum.report)}`, "dm")];
+  const title: Row = [...(rw(lead) + rw([hint]) <= view.width - 5 ? lead : fit(lead, Math.max(1, view.width - 5 - rw([hint])))), hint];
   return finishedRows(view, scene, height, (room) => drawerBox(view, title, [
     ...field("answered", sum.answered),
     ...facts,
-    ...sum.worktrees.flatMap((t) => flow([seg(who(t.soldier), soldier(t.soldier)?.colour), seg(`  ${safeText(t.line)}`, "dm")])),
+    ...sum.worktrees.flatMap((tw) => flow([seg(who(tw.soldier), soldier(tw.soldier)?.colour), seg(`  ${t(tw.line)}`, "dm")])),
     ...flow([seg("✓ The shadows return.", "ok", true), seg(spent && `  ${spent}${money(scene.briefs.costUsd) ? " where the CLIs report a cost" : ""}`, "dm")]),
     ...flow([seg("nothing is running · /send <soldier> <message> to type to one", "dm")]),
   ], room));

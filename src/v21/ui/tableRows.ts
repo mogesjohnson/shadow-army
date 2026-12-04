@@ -1,6 +1,6 @@
 // The whole War Table screen as rows, exactly the view's width by `height`. No Ink, so the mod can reuse it.
 import stringWidth from "string-width";
-import { RANK, STATES, needs, safeText, toAscii, type ArmyView, type Briefs, type Message, type Soldier, type Tone } from "./model.js";
+import { RANK, STATES, needs, safeText, safeText as plainText, toAscii, type ArmyView, type Briefs, type Message, type Soldier, type Tone } from "./model.js";
 import { cardRows, type CardInfo } from "./cardRows.js";
 import { messageRows, monarchRows } from "./boardRows.js";
 import { lr, stripRow, type Row, type Seg } from "./layout.js";
@@ -131,6 +131,8 @@ function wrap(row: Row, w: number): Row[] {
 
 function decisionRows(view: ArmyView, scene: TableScene, p: PinnedCard, height: number, folded: boolean): Row[] {
   const w = view.width, list = asking(view);
+  // Plain ASCII converts text before it is measured and wrapped: a ZWJ emoji is 2 columns, but 5 "?" once converted.
+  const safeText = (t: string) => (view.ascii ? toAscii(plainText(t)) : plainText(t));
   const s = view.soldiers.find((x) => x.id === p.soldier);
   const name = safeText(s?.name ?? p.soldier);
   const next = list.find((x) => x.id !== p.soldier);
@@ -164,10 +166,15 @@ function decisionRows(view: ArmyView, scene: TableScene, p: PinnedCard, height: 
   if (full.length > room) {
     const prompt = wrap([seg(safeText(p.asks)), seg(" "), seg(safeText(p.question))], inner);
     const command = wrap([seg(safeText(p.command), "tx", true)], inner);
-    const choices = spread([]);
-    const avail = Math.max(0, room - choices.length);
     const cut = (rows: Row[], n: number, what: string, tone?: Tone): Row[] =>
       rows.length <= n ? rows : n ? [...rows.slice(0, n - 1), [seg(`… ${rows.length - n + 1} more ${what} lines`, tone)]] : [];
+    let choices = spread([]);
+    // Wrapped answers never take the last row from the question: each key keeps a line at least, the rest share what is left.
+    if (room - choices.length < 1 && room > options.length) {
+      const per = Math.max(1, Math.floor((room - 1) / options.length));
+      choices = options.flatMap((o) => cut(wrap(o, inner), per, "answer", "wn"));
+    }
+    const avail = Math.max(0, room - choices.length);
     const asked = cut(prompt, avail, "question", "dm");
     const shown = cut(command, Math.max(0, avail - asked.length), "command", "dm");
     body = [...asked, ...shown, ...choices, ...full.slice(wrap(ask, inner).length + choices.length)];
