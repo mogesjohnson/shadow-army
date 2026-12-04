@@ -670,6 +670,28 @@ export class HarnessHold {
     });
   }
 
+  /**
+   * Review 184 C1, PO-1's recovery: a snapshot or worktree this army registered whose working tree is missing, so
+   * removed outside `sa`, is unregistered: each exact registered tuple whose folder is found gone in the queue, with
+   * its trusted state, in one audited write. Then what is left is checked again, so anything else that differs still
+   * holds. The folder's own checkout is never forgotten. Undefined, with nothing scanned, when no such tree is gone.
+   */
+  forgetMissing(): Promise<HoldCheck | undefined> {
+    return this.op(async () => {
+      const gone = this.repos.filter((repo) => keyOf(repo) !== keyOf(this.options.repo) && typeOf(repo.workTree) === undefined);
+      if (!gone.length) return undefined;
+      const keys = new Set(gone.map(keyOf));
+      const rest = Object.fromEntries(Object.entries(this.trusted ?? {}).filter(([key]) => !keys.has(key)));
+      const reason = `${gone.map((repo) => this.label(repo.workTree)).join(", ")} removed outside Shadow Army, so unregistered`;
+      this.write(() => { // copies, so a failed write leaves them registered and held to retry (C23)
+        this.repos = this.repos.filter((repo) => !keys.has(keyOf(repo)));
+        this.removing = this.removing.filter((key) => !keys.has(key));
+        if (this.trusted) this.trusted = rest;
+      }, this.trusted ? [{ event: "trusted", hashes: flat(rest), reason }] : []);
+      return this.checkNow();
+    });
+  }
+
   /** The next use of the army tries again after a timeout (WSP-10): the release is audited (C37). */
   retry(): Promise<void> {
     return this.op(async () => {
