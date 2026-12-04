@@ -1481,6 +1481,25 @@ describe("M1b-26 PO-1 recovery of earlier offices' trees, turns and snapshots (f
     expect(readdirSync(v2(repo.dir, "snapshots"))).toEqual([]);
   });
 
+  it("keeps the tree record when a snapshot can't be removed at close, so a later start finishes it (WSP-11, PO-1)", async () => {
+    const repo = makeRepo(); repos.push(repo);
+    const first = await PostOffice.create({ cwd: repo.dir, credential, roster, processOps: fakeOps(new Map()), channelFactory: idle });
+    const opened = await first.open("scout");
+    // The owner edits the folder's git config while the office runs: the hold holds harness git, so the removal fails.
+    const config = join(repo.dir, ".git", "config"), before = await readFile(config, "utf8");
+    await writeFile(config, `${before}
+[sa-test]
+	note = 1
+`);
+    await first.close().catch(() => {});
+    expect([treeFiles(repo.dir), readdirSync(v2(repo.dir, "snapshots"))]).toEqual([[`${opened.session}.jsonl`], [`${opened.session}.json`]]);
+    await writeFile(config, before);
+    const second = await start(repo.dir, fakeOps(new Map([[process.pid, 2]])), []);
+    await second.open("scout");
+    expect(readdirSync(v2(repo.dir, "snapshots")).filter((name) => name.startsWith(opened.session))).toEqual([]);
+    expect(existsSync(opened.cwd)).toBe(false);
+  });
+
   it("reconnects after a containment failure only once the processes it named have stopped (PO-15)", async () => {
     const repo = makeRepo(); repos.push(repo);
     const alive = new Map<number, number>(), events: OfficeEvent[] = [], channels: ChannelOptions[] = [];

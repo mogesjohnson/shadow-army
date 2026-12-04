@@ -767,7 +767,6 @@ export class PostOffice {
         if (left === "unknown" || !ops || !(await this.downSoldiers.mayStart(key, this.processOps(ops, left)))) {
           throw new Error("native descendants were not confirmed stopped; end this caller and inspect them before starting another session");
         }
-        await this.removeTree(existing)?.catch(() => {});
       }
       if (existing.active) throw new Error("cannot reconnect while the previous turn is finalizing");
       await existing.channel?.close();
@@ -780,6 +779,7 @@ export class PostOffice {
         throw new Error(`the old snapshot ${existing.snapshot.path} could not be removed; reconnect or close ${key} to try again`);
       }
       if (existing.snapshot && existing.tainted) this.record({ soldier: key, type: "snapshot", data: { path: existing.snapshot.path, retained: true } }, existing);
+      if (existing.containmentFailed) await this.removeTree(existing)?.catch(() => {});
       // A fresh snapshot keeps partial work in the previous one, never silently repeats it.
       this.sessions.delete(key);
       existing = undefined;
@@ -918,7 +918,9 @@ export class PostOffice {
 
   /** PO-1: a turn's pending baseline needs its post office's identity at a later start, so the tree record stays with it. */
   private removeTree(session: Session): Promise<void> | undefined {
-    return existsSync(join(turnsDir(this.root), `${session.id}.json`)) ? undefined : session.tree?.remove();
+    // A snapshot whose record stays (kept, or its removal failed) is judged at a later start by the same office line.
+    const snapshotKept = session.snapshot && existsSync(join(snapshotsDir(this.root), `${basename(session.snapshot.path)}.json`));
+    return snapshotKept || existsSync(join(turnsDir(this.root), `${session.id}.json`)) ? undefined : session.tree?.remove();
   }
 
   /** WSP-11: a snapshot with its record: the path before it is made, its git folder and HEAD once it is, for a later start. */
@@ -1386,12 +1388,12 @@ export class PostOffice {
       this.record({ soldier: key, type: "containment_failed", data: { message: containmentFailedMessage(this.names.get(key) ?? key, failure ? { reason: failure } : { leftovers }) } }, session);
       throw new Error(`native descendants for ${key} were not confirmed stopped`);
     }
-    // PO-16: the tree has ended, so its entry goes, unless a turn's baseline is still pending (PO-1, C6): a later start
-    // judges that turn by this record's office line. A failed removal is logged; the next sweep finds an empty tree.
-    await this.removeTree(session)?.catch((error: unknown) => this.record({ soldier: key, type: "tree_record", data: { removed: false, reason: String(error) } }, session));
     await this.releaseWrite(session);
     // WSP-11: the snapshot goes with its session. A tainted one keeps the partial work its guard line names.
     const retained = !session.snapshot || session.tainted || !await this.dropSnapshot(session.snapshot, session);
+    // PO-16: the tree has ended, so its entry goes, unless a turn's baseline or the snapshot's record stays (PO-1, C6): a later
+    // start judges those by this record's office line. A failed removal is logged; the next sweep finds an empty tree.
+    await this.removeTree(session)?.catch((error: unknown) => this.record({ soldier: key, type: "tree_record", data: { removed: false, reason: String(error) } }, session));
     this.record({ soldier: key, type: "session_closed", data: { cwd: session.cwd, retained } }, session);
     // C19/C20: a gap no send claimed, or the close record's own, is reported with its soldier before the session goes.
     await this.settleLogs(session);
