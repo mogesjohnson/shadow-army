@@ -166,6 +166,29 @@ describe("the trust question", () => {
     expect(t.client.request).not.toHaveBeenCalled();
   });
 
+  it("reads a gone row's hash as the post office writes it: the last trusted hash, or empty when none was recorded (F9)", async () => {
+    const gone = (hash: string) => ({ kind: "file", name: "rules.md", state: "gone", hash });
+    const rows = (hash: string) => ({ trust: { card: "c-gone", rows: [{ kind: "file", name: "agent.md", state: "new", hash: HASH_A }, gone(hash)] } });
+    for (const hash of [HASH_B, ""]) expect(readTrustAnswer(rows(hash)), hash).toBeDefined();
+    // A new or changed row never goes without its hash, and a gone row's hash is not a partial one.
+    for (const state of ["new", "changed"]) expect(() => readTrustAnswer({ trust: { card: "c1", rows: [{ kind: "file", name: "agent.md", state, hash: "" }] } }), state).toThrow("malformed");
+    expect(() => readTrustAnswer(rows("abc"))).toThrow("malformed");
+    // The request carries the gone row's hash exactly as shown, empty included, in row order.
+    for (const hash of [HASH_B, ""]) {
+      const t = terminal("Trust these files\n");
+      await expect(askTrust(rows(hash) as TrustAnswer, t)).resolves.toEqual({ accepted: true });
+      expect(t.client.request).toHaveBeenCalledWith({ action: "trust", card: "c-gone", hashes: [HASH_A, hash] });
+      expect(t.printed()).toContain("gone    rules.md");
+    }
+  });
+
+  it("names only the five policy files and shows no empty text, as the mod reads a card (F9)", () => {
+    const file = (extra: object) => ({ kind: "file", name: "agent.md", state: "new", hash: HASH_A, ...extra });
+    expect(() => readTrustAnswer({ trust: { card: "c1", rows: [file({ name: "notes.md" })] } })).toThrow("malformed");
+    expect(() => readTrustAnswer({ trust: { card: "c1", rows: [file({ soldier: "" })] } })).toThrow("malformed");
+    expect(readTrustAnswer({ trust: { card: "c1", rows: [file({ soldier: "tank" })] } })).toBeDefined();
+  });
+
   it("stops waiting even when the trust request fails, and passes the failure on", async () => {
     const t = terminal("Trust these files\n");
     const waits: boolean[] = [];
