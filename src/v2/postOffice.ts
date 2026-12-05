@@ -254,6 +254,8 @@ interface Session {
   answering?: boolean;
   stopAsked?: Set<string>;
   refusedTasks?: Map<string, string>;
+  /** ARM-7 (#143 C6): the card a restart met; the next owner use gets it, never the old channel. */
+  trustWait?: TrustNeeded;
 }
 
 /** The owner's one-line notice for a CLI backing off before an API retry. */
@@ -928,6 +930,7 @@ export class PostOffice {
     if (!result.ok) throw new Error(`nothing was accepted: ${result.reason}`);
     if (this.card === shown) this.card = undefined;
     this.record({ type: "trust_accepted", data: { card: shown.id, hashes: shown.hashes } });
+    for (const session of this.sessions.values()) if (session.trustWait) this.restart(session, true);
     return { ok: true };
   }
 
@@ -1028,6 +1031,8 @@ export class PostOffice {
     const existing = this.sessions.get(key);
     if (existing) {
       await existing.restart;
+      // C6 (ARM-7): a restart waiting on the card tries again now, and a use it still can't serve gets that card.
+      if (existing.trustWait) { this.restart(existing, true); await existing.restart; if (existing.trustWait) throw existing.trustWait; }
       if (existing.down) throw new Error(`channel ${key} is down; reconnect explicitly`);
       // One process has one working directory, so a session's claims are fixed when it opens.
       const held = existing.write ? [...existing.write.claims].sort() : undefined;
@@ -1049,7 +1054,7 @@ export class PostOffice {
     // PO-1: no channel opens before the recovery of earlier post offices is done.
     await this.recover();
     // ARM-7: nothing opens, and no snapshot or worktree is made, while a policy file is untrusted.
-    await this.trusted();
+    const policy = await this.trusted();
     const spec = this.roster.soldiers.get(key);
     if (!spec) throw new Error(`unknown soldier ${key}`);
     if (spec.cli !== "claude") throw new Error(`${key}: ${spec.cli} live channels are not implemented in M1`);
@@ -1064,7 +1069,10 @@ export class PostOffice {
     }
     // Bad or overlapping claims throw here, naming the holder, before any process starts (WSP-2).
     // WSP-10: the worktree is made by harness git under the hold, and its identity is recorded as it is made.
-    const ws = claims?.length ? await openWriteSession({ cwd: this.root, soldier: key, claims, ttlMs: WRITE_LEASE_MS, git: this.sessionGit() }) : undefined;
+    // C2: the checkout's `.mcp.json` is checked before it is made, at the commit it will be made from.
+    const base = await this.headCommit();
+    await this.checkoutMcp(key, policy, base);
+    const ws = claims?.length ? await openWriteSession({ cwd: this.root, soldier: key, claims, ttlMs: WRITE_LEASE_MS, git: this.sessionGit(), baseRef: base }) : undefined;
     const id = `session-${randomUUID()}`;
     let snapshot: Snapshot | undefined, tree: TreeRecord | undefined;
     let wsRepo: GitRepo | undefined;
@@ -1079,8 +1087,12 @@ export class PostOffice {
       }
       // WSP-11: a soldier whose snapshot can't be made does not start, and never runs in the folder itself.
       if (!ws && !this.snapshots.ok) throw new Error(`${key} can't start: ${this.snapshots.reason}`);
-      if (!ws && this.snapshots.ok) { await this.unheld(); snapshot = await this.openRecorded(this.snapshots.root, id); }
-    } catch (error) { if (!this.keepsTree(id)) await tree?.remove().catch(() => {}); await ws?.release(); throw error; }
+      if (!ws && this.snapshots.ok) { await this.unheld(); snapshot = await this.openRecorded(this.snapshots.root, id, base); }
+      await this.checkedMcp(key, policy, ws ? ws.cwd : snapshot!.path);
+    } catch (error) {
+      if (snapshot) await this.dropSnapshot(snapshot);
+      if (!this.keepsTree(id)) await tree?.remove().catch(() => {}); await ws?.release(); throw error;
+    }
     const cwd = ws ? ws.cwd : snapshot!.path;
     const session: Session = { spec, id, cwd, instructions, ...(snapshot ? { snapshot } : {}), ...(tree ? { tree } : {}), generation: 0, restarts: 0, crashes: [], down: false, tainted: false, restartPending: false, ...(ws ? { write: { ws, repo: wsRepo!, claims: [...claims!] } } : {}) };
     // C3: other calls wait on the opening promise; the session is published only once its lease and channel exist.
@@ -1416,43 +1428,84 @@ export class PostOffice {
     if (this.backlogFull) session.channel.pause?.();
   }
 
-  private restart(session: Session): void {
+  /** `waited`: the restart already served its delay and waits on the trust card (C6); it goes straight to the fresh open. */
+  private restart(session: Session, waited = false): void {
     if (session.restart || this.closed || session.down || !session.restartPending) return;
     session.restart = (async () => {
-      await session.channel?.close();
-      if (this.closed || session.down) return;
-      const delays = this.options.restartDelaysMs ?? RESTART_DELAYS_MS;
-      if (session.crashes.length > delays.length) {
-        session.down = true;
-        this.record({ soldier: session.spec.key, type: "down", data: { reason: `${session.crashes.length} crashes within 10 minutes; reconnect explicitly` } }, session);
-        return;
+      if (!waited) {
+        await session.channel?.close();
+        if (this.closed || session.down) return;
+        const delays = this.options.restartDelaysMs ?? RESTART_DELAYS_MS;
+        if (session.crashes.length > delays.length) {
+          session.down = true;
+          this.record({ soldier: session.spec.key, type: "down", data: { reason: `${session.crashes.length} crashes within 10 minutes; reconnect explicitly` } }, session);
+          return;
+        }
+        // PO-1: wait 1, 5, then 30 seconds before each restart; closing the session ends the wait.
+        await new Promise<void>((resolve) => {
+          const timer = setTimeout(resolve, delays[session.crashes.length - 1] ?? 0);
+          session.wake = () => { clearTimeout(timer); resolve(); };
+        });
+        session.wake = undefined;
+        if (this.closed || session.down) return;
+        session.restarts = session.crashes.length;
       }
-      // PO-1: wait 1, 5, then 30 seconds before each restart; closing the session ends the wait.
-      await new Promise<void>((resolve) => {
-        const timer = setTimeout(resolve, delays[session.crashes.length - 1] ?? 0);
-        session.wake = () => { clearTimeout(timer); resolve(); };
-      });
-      session.wake = undefined;
-      if (this.closed || session.down) return;
-      session.restarts = session.crashes.length;
-      // WSP-11: a fresh session gets a fresh snapshot; the old one's writes were reported when its turn's guard closed.
-      if (session.snapshot && this.snapshots.ok) {
-        if (!await this.dropSnapshot(session.snapshot, session)) throw new Error(`the old snapshot ${session.snapshot.path} could not be removed; reconnect explicitly`);
-        // Removed, so no longer this session's: a failed open below leaves nothing for reconnect to remove again.
-        session.snapshot = undefined;
-        await this.unheld();
-        session.snapshot = await this.openRecorded(this.snapshots.root, `${session.id}-r${session.restarts}`);
-        session.cwd = session.snapshot.path;
+      session.trustWait = undefined;
+      try { await this.reopen(session); } catch (error) {
+        if (!(error instanceof TrustNeeded)) throw error;
+        // C6: the card itself is kept for the next owner use; nothing of the old generation serves it.
+        session.trustWait = error;
+        const key = session.spec.key;
+        this.record({ soldier: key, type: "trust_wait", data: { line: `${this.names.get(key) ?? key} not restarted: ${TRUST_WAIT}` } }, session);
       }
-      this.start(session);
-      this.record({ soldier: session.spec.key, type: "restarted", data: { attempt: session.restarts, replayed: false } }, session);
     })().catch((error: unknown) => {
       session.down = true;
       this.record({ soldier: session.spec.key, type: "down", data: { reason: String(error) } }, session);
     }).finally(() => {
       session.restart = undefined;
-      if (session.restartPending && !session.active && !session.down && !this.closed) this.restart(session);
+      if (session.restartPending && !session.trustWait && !session.active && !session.down && !this.closed) this.restart(session);
     });
+  }
+
+  /**
+   * A restart is a fresh open (PO-1, ARM-7): the trust gate, then the roster as accepted now decides again whether the
+   * soldier may open and write (#143 C3), then the new checkout's `.mcp.json` is checked (C2). The old snapshot goes
+   * first, so none stays open while the card waits; revoked write access releases the claims and leaves it down.
+   */
+  private async reopen(session: Session): Promise<void> {
+    const key = session.spec.key;
+    // WSP-11: a fresh session gets a fresh snapshot; the old one's writes were reported when its turn's guard closed.
+    if (session.snapshot && this.snapshots.ok) {
+      if (!await this.dropSnapshot(session.snapshot, session)) throw new Error(`the old snapshot ${session.snapshot.path} could not be removed; reconnect explicitly`);
+      // Removed, so no longer this session's: a failed open below leaves nothing for reconnect to remove again.
+      session.snapshot = undefined;
+    }
+    const policy = await this.trusted();
+    const spec = this.roster.soldiers.get(key);
+    const refused = !spec ? `${key} is no longer in the roster`
+      : spec.cli !== "claude" ? `${key}: ${spec.cli} live channels are not implemented in M1`
+      : session.write && (!spec.write || !spec.roles.includes("build")) ? `${key} cannot write any more: claims need the build role and write access in the roster` : undefined;
+    if (refused) { await this.releaseWrite(session); throw new Error(`${refused}; reconnect`); }
+    if (session.write && !(await this.renewLease(session))) throw new Error("the claims lease was lost, so the files may have changed hands; reconnect to start fresh");
+    session.spec = spec!;
+    session.instructions = buildStandingInstructions(this.roster, spec!, { readOnly: !session.write, names: this.names });
+    if (session.write) await this.checkedMcp(key, policy, session.cwd);
+    else {
+      if (!this.snapshots.ok) throw new Error(`${key} can't start: ${this.snapshots.reason}`);
+      const base = await this.headCommit();
+      await this.checkoutMcp(key, policy, base);
+      await this.unheld();
+      session.snapshot = await this.openRecorded(this.snapshots.root, `${session.id}-r${session.restarts}`, base);
+      session.cwd = session.snapshot.path;
+      try { await this.checkedMcp(key, policy, session.cwd); } catch (error) {
+        if (await this.dropSnapshot(session.snapshot, session)) session.snapshot = undefined;
+        throw error;
+      }
+    }
+    // C3: shutdown is checked again just before the start.
+    if (this.closed || session.down) return;
+    this.start(session);
+    this.record({ soldier: key, type: "restarted", data: { attempt: session.restarts, replayed: false } }, session);
   }
 
   async send(key: string, text: string, options: TurnOptions = {}): Promise<TurnResult> {
