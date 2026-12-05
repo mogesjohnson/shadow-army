@@ -3,8 +3,9 @@ import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
 import { validateSnapshotRoot } from "./snapshot.js";
-import { aclFacts, platformInspect, readAcls, windowsInspector, type AclFolder, type AclReader } from "./winAcl.js";
-import { windowsOnly } from "./windowsOnly.testutil.js";
+import { aclFacts, aclFailure, platformInspect, readAcls, readAclsAsync, windowsInspector, type AclFolder, type AclReader } from "./winAcl.js";
+// Get-Acl exists on Windows alone; `windowsOnly` (containment) also runs on Linux, where there is no PowerShell.
+const windowsOnly = it.runIf(process.platform === "win32");
 
 const USER = "S-1-5-21-1-2-3-1001", OTHER = "S-1-5-21-1-2-3-1002", AUTHENTICATED = "S-1-5-11";
 const home = realpathSync(mkdtempSync(join(tmpdir(), "sa-acl-home-")));
@@ -63,18 +64,45 @@ describe("Windows snapshot root owner and ACL (review 15 C2, WSP-11)", () => {
   }, 30_000);
 });
 
-describe("trust store paths' owner and ACL (#143 C5)", () => {
+describe("trust store paths' owner and ACL (#143 C5, review 227 C1)", () => {
   const paths = ["C:/Users/u", "C:/Users/u/.shadow-army/trust/abc.json"];
-  it("gives each path's facts in order, judging every path for others' writes and adds", () => {
-    expect(aclFacts(paths, reader())).toEqual([{ owner: "owner", writableByOthers: false }, { owner: "owner", writableByOthers: false }]);
+  it("gives each path's facts in order, judging every path for others' writes and adds", async () => {
+    expect(await aclFacts(paths, reader())).toEqual([{ owner: "owner", writableByOthers: false }, { owner: "owner", writableByOthers: false }]);
     // WriteData on the record (0x2) lets another user change it; on a folder above, it would let them add entries.
     const writable = reader((p) => (p === paths[1] ? { rules: [{ sid: AUTHENTICATED, allow: true, rights: 0x2, inheritOnly: false }] } : {}));
-    expect(aclFacts(paths, writable)[1]).toEqual({ owner: "owner", writableByOthers: true });
-    expect(aclFacts(paths, reader((p) => (p === paths[0] ? { owner: OTHER } : {})))[0].owner).toBe("other");
+    expect((await aclFacts(paths, writable))[1]).toEqual({ owner: "owner", writableByOthers: true });
+    expect((await aclFacts(paths, reader((p) => (p === paths[0] ? { owner: OTHER } : {}))))[0].owner).toBe("other");
   });
-  it("throws when a path isn't read or the read is malformed", () => {
-    expect(() => aclFacts(paths, (asked) => ({ user: USER, folders: reader()(asked.slice(0, 1)).folders }))).toThrow(/were not read/);
-    expect(() => aclFacts(paths, () => ({ user: "", folders: [] }))).toThrow(/could not be read/);
-    expect(() => aclFacts(paths, () => { throw new Error("Get-Acl failed"); })).toThrow("Get-Acl failed");
+  it("throws when a path isn't read or the read is malformed", async () => {
+    await expect(aclFacts(paths, (asked) => ({ user: USER, folders: reader()(asked.slice(0, 1)).folders }))).rejects.toThrow(/were not read/);
+    await expect(aclFacts(paths, () => ({ user: "", folders: [] }))).rejects.toThrow(/could not be read/);
+    await expect(aclFacts(paths, () => { throw new Error("Get-Acl failed"); })).rejects.toThrow("Get-Acl failed");
   });
+  it("awaits a reader that answers later, and fails closed on its late failure", async () => {
+    const late = async (asked: string[]) => { await new Promise((resolve) => setTimeout(resolve, 5)); return reader()(asked); };
+    expect(await aclFacts(paths, late)).toHaveLength(2);
+    await expect(aclFacts(paths, async () => { throw new Error("late failure"); })).rejects.toThrow("late failure");
+  });
+});
+
+describe("PowerShell's error text (review 227 C1)", () => {
+  it("keeps the text of a CLIXML error and drops its markup", () => {
+    const clixml = '#< CLIXML\r\n<Objs Version="1.1.0.1"><S S="Error">Get-Acl : Cannot find path _x0027_C:\\gone_x0027_._x000D__x000A_</S><S S="Error">At line:1 &lt;stdin&gt;_x000D__x000A_</S></Objs>';
+    expect(aclFailure(clixml)).toBe("Get-Acl : Cannot find path 'C:\\gone'. At line:1 <stdin>");
+    expect(aclFailure("plain text\n")).toBe("plain text");
+    expect(aclFailure("")).toBe("");
+    expect(aclFailure("x".repeat(400)).length).toBe(303);
+  });
+
+  windowsOnly("reads the real ACLs without blocking, and a failure names PowerShell's error", async () => {
+    const fresh = mkdtempSync(join(homedir(), ".sa-test-acl-"));
+    try {
+      const read = await readAclsAsync([fresh]);
+      expect(read.user).toMatch(/^S-1-5-/);
+      expect(await aclFacts([fresh])).toEqual([{ owner: "owner", writableByOthers: false }]);
+      const missing = join(fresh, "gone");
+      await expect(readAclsAsync([missing])).rejects.toThrow(/^Get-Acl failed: .*gone/);
+      expect(() => readAcls([missing])).toThrow(/^Get-Acl failed: .*gone/);
+    } finally { rmSync(fresh, { recursive: true, force: true }); }
+  }, 60_000);
 });
