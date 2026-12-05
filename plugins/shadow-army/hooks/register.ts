@@ -3,6 +3,7 @@ import type {
 } from "claude-code";
 import type { TurnResult } from "../../../src/v2/channel.js";
 import { sanitize } from "../../../src/v2/sanitize.js";
+import { isTrustRow, trustHashes, type TrustRow } from "../../../src/v2/trustRows.js";
 
 interface Runtime {
   session: string;
@@ -912,32 +913,14 @@ async function repoRoot($: EngineInterface, cwd: string): Promise<string> {
  * instead of their result and starts nothing (#143); `trust` naming the card's identity with exactly its file hashes
  * accepts them (#143 C4), so an answer to a card that was replaced meanwhile is refused.
  */
-type TrustRow =
-  | { kind: "file"; name: string; state: "new" | "changed" | "gone"; hash: string; soldier?: string }
-  | { kind: "soldier"; name: string; cli: string; model: string; autonomy: string }
-  | { kind: "server"; file: string; name: string; target: string };
 /** What the folder's card ended with: `accepted`, or the line to return with nothing started. */
 type CardOutcome = { accepted: true } | { accepted: false; reason: string; failed?: string };
 /** One card the owner was shown, by identity; `settled` once its answer is in. */
 type Card = { outcome: Promise<CardOutcome>; settled: boolean };
-/** ARM-7's five policy files, as `src/v2/trust.ts` names them (#143). */
-const POLICY_FILES = new Set(["shadow.config.json", "orchestratorDelegate.md", "agent.md", "rules.md", ".mcp.json"]);
 const TRUST_QUESTION = "Trust this folder's Shadow Army files?";
 const TRUST_NOT_NOW = "Not now";
 const TRUST_ACCEPT = "Trust these files";
 const TRUST_WAIT = "the army waits for you to trust this folder's Shadow Army files";
-
-const isText = (value: unknown): value is string => typeof value === "string";
-function isTrustRow(value: unknown): value is TrustRow {
-  const row = value as Record<string, unknown> | null;
-  if (!row || typeof row !== "object") return false;
-  // A file row names one of the five policy files with its full hash; a gone file may have no last-trusted hash.
-  if (row.kind === "file") return isText(row.name) && POLICY_FILES.has(row.name) && isText(row.hash) && /^([a-f0-9]{64})?$/.test(row.hash)
-    && (row.state === "new" || row.state === "changed" || row.state === "gone") && (row.hash !== "" || row.state === "gone")
-    && (row.soldier === undefined || isText(row.soldier));
-  if (row.kind === "soldier") return isText(row.name) && isText(row.cli) && isText(row.model) && isText(row.autonomy);
-  return row.kind === "server" && isText(row.file) && isText(row.name) && isText(row.target);
-}
 
 /** The card's identity and rows when `result` is a trust answer, else `undefined`. A malformed answer throws: nothing is shown or accepted on a guess. */
 function trustCard(result: unknown): { card: string; rows: TrustRow[] } | undefined {
@@ -966,7 +949,7 @@ async function showCard($: EngineInterface, runtime: Runtime, { card, rows }: { 
   catch { return { accepted: false, reason: `Nothing started: ${TRUST_WAIT} (the dialog was dismissed or could not open).` }; }
   if (answer !== TRUST_ACCEPT) return { accepted: false, reason: `Nothing started: ${TRUST_WAIT}.` };
   if (runtime.closing) return { accepted: false, reason: "Nothing started: the army ended while the question was open; nothing was accepted." };
-  const hashes = rows.flatMap((row) => row.kind === "file" ? [row.hash] : []);
+  const hashes = trustHashes(rows);
   let result: unknown;
   try { result = await post($, runtime, { action: "trust", card, hashes }); }
   catch (error) {
