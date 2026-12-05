@@ -62,6 +62,13 @@ describe("army and soldier states", () => {
     s = run([{ soldier: "iron", type: "down", data: { reason: "3 crashes within 10 minutes" } }], s);
     expect(stateOfId(s, "iron")).toMatchObject({ state: "down", task: "3 crashes within 10 minutes" });
   });
+  it("review 250 C4: an army() snapshot reporting the soldier down drops its trust line for the reason", () => {
+    let s = run([opened("iron"), { soldier: "iron", type: "trust_wait", data: { line: "waiting for you to trust this folder" } }]);
+    s = withArmy(s, [{ key: "iron", name: "iron", cli: "claude", model: "m", state: "down" }]);
+    const x = stateOfId(s, "iron");
+    expect(x.state).toBe("down");
+    expect(x.task).not.toContain("trust");
+  });
   it("shows prep, cold and start nowhere: stateOf has no event for them", () => {
     expect(stateOf({ id: "a", name: "A", cli: "c", model: "m", life: "idle", tokens: 0, task: "" }, false)).toBe("idle");
   });
