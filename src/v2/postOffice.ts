@@ -863,12 +863,12 @@ export class PostOffice {
     return { home: this.options.trustHome ?? homedir(), log: (line: string) => this.record({ type: "trust_record", data: { line } }) };
   }
 
-  /** ARM-7: the record is named for the common git directory as harness git prints it, lower-cased on Windows. */
+  /** ARM-7: the record is named for the common git directory as harness git prints it, lower-cased on Windows. A failed read is not cached. */
   private repoKey(): Promise<string> {
     return this.commonDir ??= this.officeGit.run(["rev-parse", "--path-format=absolute", "--git-common-dir"], "other").then((out) => {
       if (out.code !== 0) { this.commonDir = undefined; throw new Error(`the repository's common git directory can't be read: ${out.stderr.trim()}`); }
       return normalizeCommonDir(out.stdout.trim());
-    });
+    }).catch((error: unknown) => { this.commonDir = undefined; throw error; });
   }
 
   /**

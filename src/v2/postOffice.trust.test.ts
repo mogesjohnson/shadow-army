@@ -148,4 +148,13 @@ describe("the trust gate (ARM-7)", () => {
     expect(String((t.events.find((event) => event.type === "down")!.data as { reason: string }).reason)).toContain("cannot write any more");
     expect(t.started).toHaveLength(1);
   });
+
+  it("reads the common git directory again after a failed read, instead of caching the failure", async () => {
+    const t = await folder();
+    const git = (t.office as unknown as { officeGit: { run: (...args: unknown[]) => Promise<unknown> } }).officeGit;
+    const run = git.run;
+    git.run = async () => { git.run = run; throw new Error("held"); };
+    await expect(t.office.armyTrusted()).rejects.toThrow("held");
+    await card(t.office.armyTrusted());
+  });
 });

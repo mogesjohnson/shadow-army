@@ -181,7 +181,7 @@ describe("M1 authenticated loopback command server", () => {
     expect(rounds.map((result) => [result.status, result.write?.inScope])).toEqual([["completed", ["src/a.ts"]], ["completed", ["src/a.ts"]]]);
     expect(rounds[0]!.applied).toEqual(["src/a.ts"]);
     expect(await readFile(join(repo.dir, "src/a.ts"), "utf8")).toBe("turn 1\n");
-  }, 30_000);
+  }, 60_000); // 26-27 s before the gate on Windows; each gate adds the trust store's ACL check (review 227 C1).
 
   it("ARM-7: army, open and send answer with the card; trust accepts only the card shown, by its identity (#143 C4)", async () => {
     const files = { "README.md": "x\n", "shadow.config.json": JSON.stringify({ soldiers: { scout: { cli: "claude", model: "synthetic", autonomy: "auto" } } }),
@@ -228,7 +228,7 @@ describe("M1 authenticated loopback command server", () => {
     const readOnly = await command(server, { action: "send", soldier: "tank", text: "look" });
     expect(readOnly.status).toBe(200);
     expect(((await readOnly.json()) as { result: SendResponse }).result.write).toBeUndefined();
-  }, 30_000);
+  }, 60_000); // as C1 above: near 30 s before the gate.
 
   it("C6: a rejected claimed open or send does not mark the soldier a writer; a read-only send still works", async () => {
     const { server } = await builder(["src/a.ts"]);
