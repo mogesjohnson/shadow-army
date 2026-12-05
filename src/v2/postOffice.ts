@@ -51,7 +51,7 @@ export function rosterFromFiles(files: readonly PolicyFileRead[]): { roster: Ros
   const text = (name: PolicyFile) => { const file = files.find((one) => one.name === name); return file ? file.bytes.toString("utf8") : shipped(name); };
   const configText = text("shadow.config.json");
   let rules;
-  try { rules = { all: text("rules.md").replace(/^﻿?\s*#[^\n#][^\n]*\n/, "").trim(), perSoldier: parseAgentRules(text("agent.md")) }; } catch (error) {
+  try { rules = { all: text("rules.md").replace(/^\uFEFF?\s*#[^\n#][^\n]*\n/, "").trim(), perSoldier: parseAgentRules(text("agent.md")) }; } catch (error) {
     if (error instanceof RulesError) throw new RosterError(error.message);
     throw error;
   }

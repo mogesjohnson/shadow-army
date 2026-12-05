@@ -1,5 +1,6 @@
 import { connect, createServer, type Socket } from "node:net";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { makeRoster } from "../core/roster.testutil.js";
 import { afterEach, describe, expect, it } from "vitest";
@@ -180,6 +181,28 @@ describe("M1 authenticated loopback command server", () => {
     expect(rounds.map((result) => [result.status, result.write?.inScope])).toEqual([["completed", ["src/a.ts"]], ["completed", ["src/a.ts"]]]);
     expect(rounds[0]!.applied).toEqual(["src/a.ts"]);
     expect(await readFile(join(repo.dir, "src/a.ts"), "utf8")).toBe("turn 1\n");
+  }, 30_000);
+
+  it("ARM-7: army, open and send answer with the card; trust accepts only the card shown, by its identity (#143 C4)", async () => {
+    const files = { "README.md": "x\n", "shadow.config.json": JSON.stringify({ soldiers: { scout: { cli: "claude", model: "synthetic", autonomy: "auto" } } }),
+      "orchestratorDelegate.md": "---\nsoldiers:\n  scout:\n    roles: [review]\n    write: false\n---\nguide\n", "agent.md": "" };
+    const repo = makeRepo(files); repos.push(repo);
+    const trustHome = await mkdtemp(join(homedir(), ".sa-test-trust-home-"));
+    try {
+      const server = await startOfficeServer({ cwd: repo.dir, credential, channelFactory: factory, live: true, startTimeOf: stamps, trustHome }); servers.push(server);
+      const answer = async (value: Record<string, unknown>) => ((await (await command(server, value)).json()) as { result: { trust: { card: string; rows: Array<{ kind: string; hash?: string }> } } }).result.trust;
+      const shown = await answer({ action: "army" });
+      expect(shown.rows.filter((row) => row.kind === "file")).toHaveLength(3);
+      expect((await answer({ action: "open", soldier: "scout" })).card).toBe(shown.card);
+      expect((await answer({ action: "send", soldier: "scout", text: "hi" })).card).toBe(shown.card);
+      const hashes = shown.rows.flatMap((row) => row.kind === "file" ? [row.hash] : []);
+      const stale = await command(server, { action: "trust", card: "an-older-card", hashes });
+      expect(stale.status).toBe(400);
+      expect(((await stale.json()) as { error: string }).error).toContain("no longer the one waiting");
+      expect((await command(server, { action: "trust", card: shown.card, hashes })).status).toBe(200);
+      const army = ((await (await command(server, { action: "army" })).json()) as { result: Array<{ key: string; autonomy: string }> }).result;
+      expect(army.map((soldier) => [soldier.key, soldier.autonomy])).toEqual([["scout", "auto"]]);
+    } finally { await rm(trustHome, { recursive: true, force: true }); }
   }, 30_000);
 
   it("C1: a read-only session a turn already used is not replaced by a claimed send", async () => {
