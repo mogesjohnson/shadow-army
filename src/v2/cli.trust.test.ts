@@ -4,11 +4,11 @@ import { describe, expect, it, vi } from "vitest";
 import { askTrust, escaped, readTrustAnswer, renderTrustRows, requestWithTrust, type TrustAnswer } from "./cli.js";
 
 // Limits of this file (V9): the question is driven with fake streams and a fake post-office client.
-// The post office answers no trust card on main yet (T5), and no test uses a real TTY or macOS.
+// The post office side is tested in postOffice.trust.test.ts; no test here uses a real TTY or macOS.
 
 const HASH_A = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90";
 const HASH_B = "0f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c4b5a69788796a5b4c3d2e1f0";
-const card = (hashA = HASH_A): TrustAnswer => ({ trust: { rows: [
+const card = (hashA = HASH_A, id = `card-${hashA.slice(0, 4)}`): TrustAnswer => ({ trust: { card: id, rows: [
   { kind: "file", name: "shadow.config.json", state: "new", hash: hashA },
   { kind: "file", name: "agent.md", state: "changed", hash: HASH_B },
   { kind: "soldier", name: "Kaisel", cli: "claude", model: "opus", autonomy: "full" },
@@ -43,7 +43,7 @@ describe("the trust question", () => {
     const t = terminal("Trust these files\n");
     await expect(askTrust(card(), t)).resolves.toEqual({ accepted: true });
     expect(t.client.request).toHaveBeenCalledTimes(1);
-    expect(t.client.request).toHaveBeenCalledWith({ action: "trust", hashes: [HASH_A, HASH_B] });
+    expect(t.client.request).toHaveBeenCalledWith({ action: "trust", card: "card-a1b2", hashes: [HASH_A, HASH_B] });
   });
 
   it("accepts the answer typed with a Windows line ending", async () => {
@@ -81,7 +81,7 @@ describe("the trust question", () => {
 
   it("shows escape and bidirectional controls as placeholders in the rows and the reason", async () => {
     const t = terminal("bad\u001b[2J\u{202e}\n");
-    const hostile: TrustAnswer = { trust: { rows: [
+    const hostile: TrustAnswer = { trust: { card: "c1", rows: [
       { kind: "file", name: "agent.md", state: "new", hash: HASH_A },
       { kind: "soldier", name: "Ka\u001bisel", cli: "claude", model: "opu\u{202e}s\nfake", autonomy: "full" },
       { kind: "server", file: ".mcp.json", name: "x\u0007", target: "\u{2066}cmd\u{2069}" },
@@ -123,21 +123,23 @@ describe("the trust question", () => {
   });
 
   it("never accepts from an answer that the post office sent with a bad row", () => {
-    expect(() => readTrustAnswer({ trust: { rows: [{ kind: "file", name: "agent.md", state: "trusted", hash: HASH_A }] } })).toThrow("malformed");
-    expect(() => readTrustAnswer({ trust: { rows: [] } })).toThrow("malformed");
+    expect(() => readTrustAnswer({ trust: { card: "c1", rows: [{ kind: "file", name: "agent.md", state: "trusted", hash: HASH_A }] } })).toThrow("malformed");
+    expect(() => readTrustAnswer({ trust: { card: "c1", rows: [] } })).toThrow("malformed");
     expect(() => readTrustAnswer({ trust: "yes" })).toThrow("malformed");
+    // #143 C4: a card with no identity, or one that isn't a short plain id, is never shown, so nothing can accept it.
+    for (const id of [undefined, "", 7, "a b", "x".repeat(65)]) expect(() => readTrustAnswer({ trust: { card: id, rows: card().trust.rows } }), String(id)).toThrow("malformed");
     // C4: a card needs at least one file row, and every file hash is a full lower-case SHA-256.
     const server = { kind: "server", file: ".mcp.json", name: "files", target: "npx files-server" };
     const soldier = { kind: "soldier", name: "Kaisel", cli: "claude", model: "opus", autonomy: "full" };
     const file = (hash: unknown, extra: object = {}) => ({ kind: "file", name: "agent.md", state: "new", hash, ...extra });
-    expect(() => readTrustAnswer({ trust: { rows: [server, soldier] } })).toThrow("malformed");
+    expect(() => readTrustAnswer({ trust: { card: "c1", rows: [server, soldier] } })).toThrow("malformed");
     for (const hash of ["abc", HASH_A.slice(1), `${HASH_A}0`, HASH_A.toUpperCase(), `${"g".repeat(64)}`, "", 5, undefined]) {
-      expect(() => readTrustAnswer({ trust: { rows: [file(hash)] } }), String(hash)).toThrow("malformed");
+      expect(() => readTrustAnswer({ trust: { card: "c1", rows: [file(hash)] } }), String(hash)).toThrow("malformed");
     }
-    expect(() => readTrustAnswer({ trust: { rows: [file(HASH_A, { name: "" })] } })).toThrow("malformed");
-    expect(() => readTrustAnswer({ trust: { rows: [file(HASH_A), { ...server, target: "" }] } })).toThrow("malformed");
-    expect(() => readTrustAnswer({ trust: { rows: [file(HASH_A), { ...soldier, model: 3 }] } })).toThrow("malformed");
-    expect(readTrustAnswer({ trust: { rows: [file(HASH_A), server, soldier] } })).toBeDefined();
+    expect(() => readTrustAnswer({ trust: { card: "c1", rows: [file(HASH_A, { name: "" })] } })).toThrow("malformed");
+    expect(() => readTrustAnswer({ trust: { card: "c1", rows: [file(HASH_A), { ...server, target: "" }] } })).toThrow("malformed");
+    expect(() => readTrustAnswer({ trust: { card: "c1", rows: [file(HASH_A), { ...soldier, model: 3 }] } })).toThrow("malformed");
+    expect(readTrustAnswer({ trust: { card: "c1", rows: [file(HASH_A), server, soldier] } })).toBeDefined();
     expect(readTrustAnswer({ status: "completed" })).toBeUndefined();
     expect(readTrustAnswer(undefined)).toBeUndefined();
   });
@@ -180,7 +182,7 @@ describe("a command that gets the trust answer", () => {
     await expect(requestWithTrust({ action: "open", soldier: "scout" }, t)).resolves.toEqual({ done: true, result: { opened: true } });
     expect(t.client.request.mock.calls.map(([command]) => command)).toEqual([
       { action: "open", soldier: "scout" },
-      { action: "trust", hashes: [HASH_A, HASH_B] },
+      { action: "trust", card: "card-a1b2", hashes: [HASH_A, HASH_B] },
       { action: "open", soldier: "scout" },
     ]);
   });
@@ -199,7 +201,7 @@ describe("a command that gets the trust answer", () => {
     t.client.request.mockResolvedValueOnce(card()).mockResolvedValueOnce({}).mockResolvedValueOnce(card(newer)).mockResolvedValueOnce({}).mockResolvedValueOnce({ ok: 1 });
     await expect(requestWithTrust({ action: "open", soldier: "scout" }, t)).resolves.toEqual({ done: true, result: { ok: 1 } });
     expect(t.printed()).toContain("999999999999");
-    expect(t.client.request).toHaveBeenCalledWith({ action: "trust", hashes: [newer, HASH_B] });
+    expect(t.client.request).toHaveBeenCalledWith({ action: "trust", card: "card-9999", hashes: [newer, HASH_B] });
   });
 
   it("gives up after five cards that each go stale, but repeats the command after the fifth accepted card (C5)", async () => {

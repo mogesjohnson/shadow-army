@@ -1,6 +1,6 @@
 import * as fsPromises from "node:fs/promises";
 import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { git } from "../workspace/git.js";
@@ -11,7 +11,8 @@ import { windowsOnly } from "./windowsOnly.testutil.js";
 import type { ChannelOptions, NativeChannel } from "./channel.js";
 import { ClaudeChannel } from "./claude.js";
 import { buildStandingInstructions, estimateInstructionTokens, MAX_INSTRUCTION_TOKENS } from "./instructions.js";
-import { PostOffice, type OfficeEvent } from "./postOffice.js";
+import { PostOffice, TrustNeeded, type OfficeEvent } from "./postOffice.js";
+import { accept, gitCommonDir, readPolicyFiles } from "./trust.js";
 import { credential, roster, until } from "./fixture-main.testutil.js";
 import { offices, repos, breakLogs, sessionLogFailures, useOfficeHooks } from "./postOffice.testutil.js";
 
@@ -386,8 +387,19 @@ describe("shadow names and the size refusal through the office (ARM-3, SI-3; Cod
     repos.push(repo);
     return repo;
   }
+  // ARM-7: the folder's own files are accepted first, in a trust home of the test's own, so the gate lets them through.
+  const homes: string[] = [];
+  afterEach(async () => { await Promise.all(homes.splice(0).map((home) => rm(home, { recursive: true, force: true }))); });
+  const slashKey = (dir: string) => { const out = resolve(dir).replace(/\\/g, "/"); return process.platform === "linux" ? out : out.toLowerCase(); };
+  const trustedHome = async (dir: string) => {
+    const home = await mkdtemp(join(homedir(), ".sa-test-trust-home-")); homes.push(home);
+    const current = await readPolicyFiles(dir);
+    const shown = current.map(({ name, hash }) => ({ name, hash, status: "new" as const }));
+    expect((await accept({ home }, { commonDir: await gitCommonDir(dir), worktree: slashKey(dir), shown, current: shown })).ok).toBe(true);
+    return home;
+  };
   const create = async (options: Omit<Parameters<typeof PostOffice.create>[0], "credential">) => {
-    const office = await PostOffice.create({ credential, channelFactory: stub, ...options });
+    const office = await PostOffice.create({ credential, channelFactory: stub, trustHome: await trustedHome(options.cwd), ...options });
     offices.push(office);
     return office;
   };
@@ -395,7 +407,7 @@ describe("shadow names and the size refusal through the office (ARM-3, SI-3; Cod
   it("shows a configured shadow name in army and in the standing instructions of every soldier", async () => {
     const repo = folder({ scout: "Ember" });
     const office = await create({ cwd: repo.dir });
-    const army = office.army() as Array<{ key: string; name: string }>;
+    const army = await office.armyTrusted() as Array<{ key: string; name: string }>;
     expect(army.map((s) => [s.key, s.name])).toEqual([["scout", "Ember"], ["tank", "tank"]]);
     await office.open("tank");
     expect(started[0]!.instructions).toContain("You are tank (tank), model m2");
@@ -405,9 +417,21 @@ describe("shadow names and the size refusal through the office (ARM-3, SI-3; Cod
     expect(started[1]!.instructions).not.toContain("You are scout");
   });
 
-  it("refuses startup when two names clash in any case, or a name is another soldier's key", async () => {
-    await expect(PostOffice.create({ cwd: folder({ scout: "Same", tank: "SAME" }).dir, credential, channelFactory: stub })).rejects.toThrow(/taken by both "scout" and "tank"|taken by both "tank" and "scout"/);
-    await expect(PostOffice.create({ cwd: folder({ scout: "TANK" }).dir, credential, channelFactory: stub })).rejects.toThrow(/key of soldier "tank"/);
+  it("refuses to open, once the files are trusted, when two names clash in any case, or a name is another soldier's key", async () => {
+    await expect((await create({ cwd: folder({ scout: "Same", tank: "SAME" }).dir })).open("scout")).rejects.toThrow(/taken by both "scout" and "tank"|taken by both "tank" and "scout"/);
+    await expect((await create({ cwd: folder({ scout: "TANK" }).dir })).armyTrusted()).rejects.toThrow(/key of soldier "tank"/);
+    expect(started).toHaveLength(0);
+  });
+
+  it("starts with an untrusted roster, and answers its first use with the trust card instead of loading it (ARM-7)", async () => {
+    const repo = folder({ scout: "Same", tank: "SAME" });
+    const home = await mkdtemp(join(homedir(), ".sa-test-trust-home-")); homes.push(home);
+    const office = await create({ cwd: repo.dir, trustHome: home });
+    expect(office.army()).toEqual([]);
+    const error = await office.open("scout").then(() => undefined, (e: unknown) => e);
+    expect(error).toBeInstanceOf(TrustNeeded);
+    expect((error as TrustNeeded).answer.trust.rows.map((row) => row.kind === "file" && row.name)).toEqual(["shadow.config.json", "orchestratorDelegate.md", "agent.md"]);
+    expect(started).toHaveLength(0);
   });
 
   it("takes the names of a supplied roster from `names`, and refuses a clash there too", async () => {
