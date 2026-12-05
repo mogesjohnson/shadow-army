@@ -3,7 +3,7 @@ import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
 import { validateSnapshotRoot } from "./snapshot.js";
-import { platformInspect, readAcls, windowsInspector, type AclFolder, type AclReader } from "./winAcl.js";
+import { aclFacts, platformInspect, readAcls, windowsInspector, type AclFolder, type AclReader } from "./winAcl.js";
 import { windowsOnly } from "./windowsOnly.testutil.js";
 
 const USER = "S-1-5-21-1-2-3-1001", OTHER = "S-1-5-21-1-2-3-1002", AUTHENTICATED = "S-1-5-11";
@@ -61,4 +61,20 @@ describe("Windows snapshot root owner and ACL (review 15 C2, WSP-11)", () => {
       expect(windowsInspector()(fresh)).toEqual({ owner: "owner", writableByOthers: false });
     } finally { rmSync(fresh, { recursive: true, force: true }); }
   }, 30_000);
+});
+
+describe("trust store paths' owner and ACL (#143 C5)", () => {
+  const paths = ["C:/Users/u", "C:/Users/u/.shadow-army/trust/abc.json"];
+  it("gives each path's facts in order, judging every path for others' writes and adds", () => {
+    expect(aclFacts(paths, reader())).toEqual([{ owner: "owner", writableByOthers: false }, { owner: "owner", writableByOthers: false }]);
+    // WriteData on the record (0x2) lets another user change it; on a folder above, it would let them add entries.
+    const writable = reader((p) => (p === paths[1] ? { rules: [{ sid: AUTHENTICATED, allow: true, rights: 0x2, inheritOnly: false }] } : {}));
+    expect(aclFacts(paths, writable)[1]).toEqual({ owner: "owner", writableByOthers: true });
+    expect(aclFacts(paths, reader((p) => (p === paths[0] ? { owner: OTHER } : {})))[0].owner).toBe("other");
+  });
+  it("throws when a path isn't read or the read is malformed", () => {
+    expect(() => aclFacts(paths, (asked) => ({ user: USER, folders: reader()(asked.slice(0, 1)).folders }))).toThrow(/were not read/);
+    expect(() => aclFacts(paths, () => ({ user: "", folders: [] }))).toThrow(/could not be read/);
+    expect(() => aclFacts(paths, () => { throw new Error("Get-Acl failed"); })).toThrow("Get-Acl failed");
+  });
 });
