@@ -882,12 +882,25 @@ describe("the mod's trust dialog (ARM-7, M1-AC13)", () => {
     expect(state).toMatchObject({ accepted: [[A, B, ""]], opened: 1, sent: 1 });
   });
 
+  it("sends a gone row's last trusted hash as shown, the same as `sa live` does (F9)", async () => {
+    const rows = ROWS.map((row: any) => row.state === "gone" ? { ...row, hash: C } : row);
+    const { state, respond } = office(undefined, rows);
+    const { send, logs } = await mod(respond, { answer: "Trust these files", ownOpen: true });
+    expect(await send(run)).toMatch(/Shadow Army · Tank · completed/);
+    expect(logs).toContain(`Shadow Army · trust · gone · rules.md · ${"c".repeat(12)}`);
+    expect(state.accepted).toEqual([[A, B, C]]);
+  });
+
   it.each([
     ["no rows", { trust: { card: "c1" } }], ["empty rows", { trust: { card: "c1", rows: [] } }], ["a null card", { trust: null }],
     ["no card identity", { trust: { rows: ROWS } }], ["a card identity that is not a plain id", { trust: { card: "a b", rows: ROWS } }],
     ["a short hash", { trust: { card: "c1", rows: [{ kind: "file", name: "agent.md", state: "new", hash: "abc" }] } }],
     ["a file that is not a policy file", { trust: { card: "c1", rows: [{ kind: "file", name: "evil.json", state: "new", hash: A }] } }],
     ["no file row", { trust: { card: "c1", rows: [ROWS[3]] } }],
+    // F9: the rows `sa live` refuses, the mod refuses too: one definition in src/v2/trustRows.ts.
+    ["a soldier with no model", { trust: { card: "c1", rows: [ROWS[0], { kind: "soldier", name: "Kaisel", cli: "claude", model: "", autonomy: "full" }] } }],
+    ["a server with no target", { trust: { card: "c1", rows: [ROWS[0], { kind: "server", file: ".mcp.json", name: "docs", target: "" }] } }],
+    ["a file row naming an empty soldier", { trust: { card: "c1", rows: [{ ...ROWS[0], soldier: "" }] } }],
   ])("shows and accepts nothing on a trust answer with %s", async (_name, answer) => {
     const accepted: unknown[] = [];
     const { send, asks } = await mod((c) => { if (c.action === "trust") accepted.push(c); return c.action === "open" ? answer : {}; }, { ownOpen: true });

@@ -1,7 +1,8 @@
 import { once } from "node:events";
 import { PassThrough, Writable } from "node:stream";
 import { describe, expect, it, vi } from "vitest";
-import { askTrust, escaped, readTrustAnswer, renderTrustRows, requestWithTrust, type TrustAnswer } from "./cli.js";
+import { readFileSync } from "node:fs";
+import { askTrust, escaped, readTrustAnswer, renderTrustRows, requestWithTrust, STALE_CARD, type TrustAnswer } from "./cli.js";
 
 // Limits of this file (V9): the question is driven with fake streams and a fake post-office client.
 // The post office side is tested in postOffice.trust.test.ts; no test here uses a real TTY or macOS.
@@ -166,6 +167,29 @@ describe("the trust question", () => {
     expect(t.client.request).not.toHaveBeenCalled();
   });
 
+  it("reads a gone row's hash as the post office writes it: the last trusted hash, or empty when none was recorded (F9)", async () => {
+    const gone = (hash: string) => ({ kind: "file", name: "rules.md", state: "gone", hash });
+    const rows = (hash: string) => ({ trust: { card: "c-gone", rows: [{ kind: "file", name: "agent.md", state: "new", hash: HASH_A }, gone(hash)] } });
+    for (const hash of [HASH_B, ""]) expect(readTrustAnswer(rows(hash)), hash).toBeDefined();
+    // A new or changed row never goes without its hash, and a gone row's hash is not a partial one.
+    for (const state of ["new", "changed"]) expect(() => readTrustAnswer({ trust: { card: "c1", rows: [{ kind: "file", name: "agent.md", state, hash: "" }] } }), state).toThrow("malformed");
+    expect(() => readTrustAnswer(rows("abc"))).toThrow("malformed");
+    // The request carries the gone row's hash exactly as shown, empty included, in row order.
+    for (const hash of [HASH_B, ""]) {
+      const t = terminal("Trust these files\n");
+      await expect(askTrust(rows(hash) as TrustAnswer, t)).resolves.toEqual({ accepted: true });
+      expect(t.client.request).toHaveBeenCalledWith({ action: "trust", card: "c-gone", hashes: [HASH_A, hash] });
+      expect(t.printed()).toContain("gone    rules.md");
+    }
+  });
+
+  it("names only the five policy files and shows no empty text, as the mod reads a card (F9)", () => {
+    const file = (extra: object) => ({ kind: "file", name: "agent.md", state: "new", hash: HASH_A, ...extra });
+    expect(() => readTrustAnswer({ trust: { card: "c1", rows: [file({ name: "notes.md" })] } })).toThrow("malformed");
+    expect(() => readTrustAnswer({ trust: { card: "c1", rows: [file({ soldier: "" })] } })).toThrow("malformed");
+    expect(readTrustAnswer({ trust: { card: "c1", rows: [file({ soldier: "tank" })] } })).toBeDefined();
+  });
+
   it("stops waiting even when the trust request fails, and passes the failure on", async () => {
     const t = terminal("Trust these files\n");
     const waits: boolean[] = [];
@@ -202,6 +226,97 @@ describe("a command that gets the trust answer", () => {
     await expect(requestWithTrust({ action: "open", soldier: "scout" }, t)).resolves.toEqual({ done: true, result: { ok: 1 } });
     expect(t.printed()).toContain("999999999999");
     expect(t.client.request).toHaveBeenCalledWith({ action: "trust", card: "card-9999", hashes: [newer, HASH_B] });
+  });
+
+  // The post office's own words for a card that was replaced, and for hashes that are not the card's (postOffice.ts trust()).
+  const STALE = "that trust card is no longer the one waiting; nothing was accepted. Repeat the command to see the current card";
+  const OTHER_HASHES = "the hashes are not the ones the trust card showed; nothing was accepted";
+  const task = { action: "send", soldier: "scout", text: "write the tests" };
+
+  it.each([STALE, OTHER_HASHES])("keeps the task when the post office refuses a stale card, and sends it once the fresh card is answered (F8): %s", async (refusal) => {
+    const t = terminal("Trust these files\nTrust these files\n");
+    const newer = "9".repeat(64);
+    t.client.request.mockResolvedValueOnce(card()).mockRejectedValueOnce(new Error(refusal)).mockResolvedValueOnce(card(newer))
+      .mockResolvedValueOnce({}).mockResolvedValueOnce({ status: "completed" });
+    await expect(requestWithTrust(task, t)).resolves.toEqual({ done: true, result: { status: "completed" } });
+    expect(t.client.request.mock.calls.map(([command]) => command)).toEqual([
+      task, { action: "trust", card: "card-a1b2", hashes: [HASH_A, HASH_B] },
+      task, { action: "trust", card: "card-9999", hashes: [newer, HASH_B] }, task,
+    ]);
+    // Both cards were shown and each needed its own typed answer; the second was not accepted on the first one's.
+    expect(t.printed().split("Trust this folder's Shadow Army files?").length - 1).toBe(2);
+    expect(t.printed()).toContain("replaced");
+  });
+
+  it("does not accept the fresh card from the answer given to the stale one (F8)", async () => {
+    const t = terminal("Trust these files\nNot now\n");
+    t.client.request.mockResolvedValueOnce(card()).mockRejectedValueOnce(new Error(STALE)).mockResolvedValueOnce(card("9".repeat(64)));
+    const outcome = await requestWithTrust(task, t);
+    expect(outcome).toMatchObject({ done: false });
+    expect(t.client.request.mock.calls.map(([command]) => command.action)).toEqual(["send", "trust", "send"]);
+  });
+
+  it("stops and says the task was not sent when the post office refuses the same card again (F8)", async () => {
+    const t = terminal("Trust these files\n".repeat(3));
+    t.client.request.mockImplementation(async (command) => { if (command.action === "trust") throw new Error(STALE); return card(); });
+    const outcome = await requestWithTrust(task, t);
+    expect(outcome).toMatchObject({ done: false, reason: expect.stringMatching(/Nothing was started.*not sent/s) });
+    expect(t.client.request.mock.calls.filter(([command]) => command.action === "trust")).toHaveLength(1);
+  });
+
+  it("gives up with the task unsent after five refused cards, each a new one (F8)", async () => {
+    const t = terminal("Trust these files\n".repeat(7));
+    let n = 0;
+    t.client.request.mockImplementation(async (command) => { if (command.action === "trust") throw new Error(STALE); return card((++n).toString(16).repeat(64).slice(0, 64)); });
+    const outcome = await requestWithTrust(task, t);
+    expect(outcome).toMatchObject({ done: false, reason: expect.stringContaining("Nothing was started") });
+    expect(t.client.request.mock.calls.filter(([command]) => command.action === "send")).toHaveLength(6);
+  });
+
+  it("does not show the fresh card once interrupted after a stale refusal (F8)", async () => {
+    const t = terminal("Trust these files\n");
+    const abort = new AbortController();
+    t.client.request.mockImplementation(async (command) => { if (command.action === "trust") { abort.abort(); throw new Error(STALE); } return card(); });
+    const outcome = await requestWithTrust(task, { ...t, signal: abort.signal });
+    expect(outcome).toMatchObject({ done: false, reason: expect.stringContaining("interrupted") });
+    expect(t.client.request.mock.calls.map(([command]) => command.action)).toEqual(["send", "trust"]);
+  });
+
+  it("matches the two refusals the post office's trust() throws, read from its source (F8)", () => {
+    const source = readFileSync(new URL("./postOffice.ts", import.meta.url), "utf8");
+    for (const refusal of [STALE, OTHER_HASHES]) {
+      expect(source, refusal).toContain(refusal.split(";")[0]);
+      expect(refusal).toMatch(STALE_CARD);
+    }
+  });
+
+  it("passes the failure on when the repeated command cannot reach the post office after a stale refusal (F8)", async () => {
+    const t = terminal("Trust these files\n".repeat(2));
+    t.client.request.mockResolvedValueOnce(card()).mockRejectedValueOnce(new Error(STALE)).mockRejectedValueOnce(new Error("post office ended: exit 1"));
+    await expect(requestWithTrust(task, t)).rejects.toThrow("post office ended");
+    expect(t.client.request.mock.calls.map(([command]) => command.action)).toEqual(["send", "trust", "send"]);
+  });
+
+  it("asks no card and sends no trust request when Ctrl+C lands while the repeated command is in flight (F8)", async () => {
+    const t = terminal("Trust these files\n".repeat(2));
+    const abort = new AbortController();
+    let sends = 0;
+    t.client.request.mockImplementation(async (command) => {
+      if (command.action === "trust") throw new Error(STALE);
+      if (++sends === 2) abort.abort();
+      return card(sends === 1 ? HASH_A : "9".repeat(64));
+    });
+    const outcome = await requestWithTrust(task, { ...t, signal: abort.signal });
+    expect(outcome).toMatchObject({ done: false });
+    expect(t.client.request.mock.calls.filter(([command]) => command.action === "trust")).toHaveLength(1);
+    expect(t.printed().split("Trust this folder's Shadow Army files?").length - 1).toBe(2);
+  });
+
+  it("passes any other failure of the trust request on, instead of asking again (F8)", async () => {
+    const t = terminal("Trust these files\n".repeat(2));
+    t.client.request.mockResolvedValueOnce(card()).mockRejectedValueOnce(new Error("the trust record can't be written: EACCES"));
+    await expect(requestWithTrust(task, t)).rejects.toThrow("EACCES");
+    expect(t.client.request).toHaveBeenCalledTimes(2);
   });
 
   it("gives up after five cards that each go stale, but repeats the command after the fifth accepted card (C5)", async () => {
