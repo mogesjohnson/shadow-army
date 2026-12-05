@@ -56,6 +56,12 @@ describe("army and soldier states", () => {
     s = run([{ soldier: "iron", type: "restarted", data: { attempt: 1 } }], s);
     expect(stateOfId(s, "iron").state).toBe("idle");
   });
+  it("a later down replaces the trust line with its reason; the trust note clips at 60", () => {
+    let s = run([opened("iron"), { soldier: "iron", type: "trust_wait", data: { line: "x".repeat(100) } }]);
+    expect(stateOfId(s, "iron").task).toHaveLength(60);
+    s = run([{ soldier: "iron", type: "down", data: { reason: "3 crashes within 10 minutes" } }], s);
+    expect(stateOfId(s, "iron")).toMatchObject({ state: "down", task: "3 crashes within 10 minutes" });
+  });
   it("shows prep, cold and start nowhere: stateOf has no event for them", () => {
     expect(stateOf({ id: "a", name: "A", cli: "c", model: "m", life: "idle", tokens: 0, task: "" }, false)).toBe("idle");
   });
