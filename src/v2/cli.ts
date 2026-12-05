@@ -104,18 +104,35 @@ export async function askTrust(answer: TrustAnswer, io: TrustIo): Promise<TrustD
   } finally { io.onWait?.(false); }
 }
 
-/** Sends `command`; while the post office answers with a trust card, asks, and repeats the command once the owner accepts. After the last card's accepted answer the command is repeated too; a card after that is not shown, because nothing could follow it. */
+/** The post office's own refusals of a trust request whose card is not the one waiting: the card was replaced, or its hashes are not the card's. Neither accepted anything (postOffice.ts `trust`). */
+const STALE_CARD = /no longer the one waiting|hashes are not the ones the trust card showed/;
+const cardKey = ({ trust: { card, rows } }: TrustAnswer): string => `${card}|${trustHashes(rows).join()}`;
+
+/**
+ * Sends `command`; while the post office answers with a trust card, asks, and repeats the command once the owner accepts. After the last card's accepted answer the command is repeated too; a card after that is not shown, because nothing could follow it.
+ * A card the post office refuses as stale (F8) does not drop the command: it is sent again, answered with the fresh card, and runs once the owner trusts that one, with its own typed answer.
+ * The same card refused again stops, with the command said to be unsent.
+ */
 export async function requestWithTrust<T>(command: Record<string, unknown>, io: TrustIo): Promise<{ done: true; result: T } | { done: false; reason: string }> {
+  let refused: string | undefined;
   for (let round = 0; round <= MAX_TRUST_ROUNDS; round++) {
     if (io.signal?.aborted) return { done: false, reason: "Nothing was started: it was interrupted. The army waits for you to trust this folder's Shadow Army files." };
     const result = await io.client.request(command);
     const answer = readTrustAnswer(result);
     if (!answer) return { done: true, result: result as T };
     if (round === MAX_TRUST_ROUNDS) break;
-    const decision = await askTrust(answer, io);
+    if (refused === cardKey(answer)) return { done: false, reason: "Nothing was started: the post office refused this card as stale again, so your command was not sent. Run it again." };
+    let decision: TrustDecision;
+    try { decision = await askTrust(answer, io); }
+    catch (error) {
+      if (!STALE_CARD.test(error instanceof Error ? error.message : String(error))) throw error;
+      refused = cardKey(answer);
+      io.output.write("\nThat card was replaced while you answered; nothing was accepted. Showing the current one; your command is kept and runs once you trust it.\n");
+      continue;
+    }
     if (!decision.accepted) return { done: false, reason: decision.reason };
   }
-  return { done: false, reason: "Nothing was started: the folder's files changed again after each answer. Run it again once they are settled." };
+  return { done: false, reason: "Nothing was started: the folder's files changed again after each answer, so your command was not sent. Run it again once they are settled." };
 }
 
 export function renderLiveResult(result: TurnResult): string {
