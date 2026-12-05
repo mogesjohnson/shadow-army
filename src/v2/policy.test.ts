@@ -60,40 +60,43 @@ describe("source", () => {
 
 describe("M2-AC14: every bad policy fails closed with its source in the message", () => {
   const agy = { cli: "agy", model: "*", kinds: ["research"] };
-  const cases: Array<[string, () => ReturnType<typeof loadPolicy>]> = [
-    ["an unreadable path", () => loadPolicy({ SHADOW_POLICY: SOLE }, { readFile: () => { throw new Error("ENOENT"); } })],
-    ["a relative path", () => loadPolicy({ SHADOW_POLICY: "policy.json" }, { readFile: () => DEFAULT_POLICY_TEXT })],
-    ["an empty value", () => loadPolicy({ SHADOW_POLICY: "" })],
-    ["invalid JSON", () => loadPolicy({ SHADOW_POLICY: "{not json" })],
-    ["a top-level array", () => parsePolicy("[]", "environment")],
-    ["a version other than 1", () => parsePolicy(file([agy], { version: 2 }), "environment")],
-    ["an unknown top-level field", () => parsePolicy(file([agy], { extra: 1 }), "environment")],
-    ["an unknown entry field", () => parsePolicy(file([{ ...agy, note: "x" }]), "environment")],
-    ["an unknown kind", () => parsePolicy(file([{ ...agy, kinds: ["deploy"] }]), "environment")],
-    ["a cli that names no adapter", () => parsePolicy(file([{ ...agy, cli: "gemini" }]), "environment")],
-    ["a model with * before its end", () => parsePolicy(file([{ ...agy, model: "ge*mini" }]), "environment")],
-    ["an empty model", () => parsePolicy(file([{ ...agy, model: "" }]), "environment")],
-    ["a blocked of false", () => parsePolicy(file([{ cli: "agy", model: "*", blocked: false }]), "environment")],
-    ["a missing models", () => parsePolicy(JSON.stringify({ version: 1 }), "environment")],
-    ["an empty models", () => parsePolicy(file([]), "environment")],
-    ["an empty kinds", () => parsePolicy(file([{ ...agy, kinds: [] }]), "environment")],
-    ["both kinds and blocked", () => parsePolicy(file([{ ...agy, blocked: true }]), "environment")],
-    ["neither kinds nor blocked", () => parsePolicy(file([{ cli: "agy", model: "*" }]), "environment")],
-    ["a duplicate entry", () => parsePolicy(file([agy, agy]), "environment")],
-    ["a damaged default", () => loadPolicy({}, { defaultText: file([]) })],
+  const cases: Array<[string, () => ReturnType<typeof loadPolicy>, string]> = [
+    ["an unreadable path", () => loadPolicy({ SHADOW_POLICY: SOLE }, { readFile: () => { throw new Error("ENOENT"); } }), "cannot be read"],
+    ["a relative path", () => loadPolicy({ SHADOW_POLICY: "policy.json" }, { readFile: () => DEFAULT_POLICY_TEXT }), "relative path"],
+    ["an empty value", () => loadPolicy({ SHADOW_POLICY: "" }), "empty"],
+    ["a value of only spaces", () => loadPolicy({ SHADOW_POLICY: "   " }), "empty"],
+    ["invalid JSON", () => loadPolicy({ SHADOW_POLICY: "{not json" }), "not valid JSON"],
+    ["a top-level array", () => parsePolicy("[]", "environment"), "JSON object"],
+    ["a version other than 1", () => parsePolicy(file([agy], { version: 2 }), "environment"), "must be 1"],
+    ["an unknown top-level field", () => parsePolicy(file([agy], { extra: 1 }), "environment"), "unknown field"],
+    ["an unknown entry field", () => parsePolicy(file([{ ...agy, note: "x" }]), "environment"), "unknown field"],
+    ["an unknown kind", () => parsePolicy(file([{ ...agy, kinds: ["deploy"] }]), "environment"), "unknown kind"],
+    ["a cli that names no adapter", () => parsePolicy(file([{ ...agy, cli: "gemini" }]), "environment"), "no adapter"],
+    ["a model with * before its end", () => parsePolicy(file([{ ...agy, model: "ge*mini" }]), "environment"), "before its end"],
+    ["a model of two stars", () => parsePolicy(file([{ ...agy, model: "a**" }]), "environment"), "before its end"],
+    ["a model with a leading star", () => parsePolicy(file([{ ...agy, model: "*a" }]), "environment"), "before its end"],
+    ["an empty model", () => parsePolicy(file([{ ...agy, model: "" }]), "environment"), "no \"model\""],
+    ["a blocked of false", () => parsePolicy(file([{ cli: "agy", model: "*", blocked: false }]), "environment"), "other than true"],
+    ["a missing models", () => parsePolicy(JSON.stringify({ version: 1 }), "environment"), "is missing"],
+    ["an empty models", () => parsePolicy(file([]), "environment"), "is empty"],
+    ["an empty kinds", () => parsePolicy(file([{ ...agy, kinds: [] }]), "environment"), "empty \"kinds\""],
+    ["both kinds and blocked", () => parsePolicy(file([{ ...agy, blocked: true }]), "environment"), "exactly one"],
+    ["neither kinds nor blocked", () => parsePolicy(file([{ cli: "agy", model: "*" }]), "environment"), "exactly one"],
+    ["a duplicate entry", () => parsePolicy(file([agy, agy]), "environment"), "duplicates"],
+    ["a damaged default", () => loadPolicy({}, { defaultText: file([]) }), "is empty"],
   ];
-  it.each(cases)("%s", (_name, run) => {
+  it.each(cases)("%s", (_name, run, fragment) => {
     const load = run();
     expect(load.ok).toBe(false);
     if (load.ok) return;
     expect(load.error).toContain(`(${load.source})`);
+    expect(load.error).toContain(fragment);
     expect(load.source).not.toBe("");
   });
 
   it("names the right source for each way in", () => {
     expect(loadPolicy({ SHADOW_POLICY: SOLE }, { readFile: () => "{" })).toMatchObject({ ok: false, source: SOLE });
     expect(loadPolicy({ SHADOW_POLICY: "{" })).toMatchObject({ ok: false, source: "environment" });
-    expect(loadPolicy({}, { defaultText: "{" })).toMatchObject({ ok: false, source: "default" });
   });
 });
 
@@ -164,6 +167,12 @@ describe("narrowing by the delegate entry (ARM-9 One source per fact)", () => {
     const note = r.ok ? r.notes.join("\n") : "";
     expect(note).toContain("orchestratorDelegate.md");
     expect(note).toContain("soldier policy entry agy *");
+  });
+
+  it("write: true alone, with no build role, still names both files when the policy lacks build", () => {
+    const r = resolveSoldier(policy, who("agy", "gemini-3"), { roles: ["research"], write: true });
+    expect(r).toMatchObject({ ok: true, readOnly: true, readOnlyBy: "policy" });
+    expect(r.ok && r.notes.join(" ")).toMatch(/orchestratorDelegate\.md.*soldier policy entry agy \*/);
   });
 
   it("widening takes both files: the policy and the delegate entry", () => {

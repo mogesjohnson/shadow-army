@@ -22,8 +22,7 @@ export type PolicyLoad =
 export const DEFAULT_POLICY_TEXT = JSON.stringify({
   version: 1,
   models: [
-    { cli: "claude", model: "*", kinds: ["build", "review", "research", "test"] },
-    { cli: "codex", model: "*", kinds: ["build", "review", "research", "test"] },
+    ...["claude", "codex"].map((cli) => ({ cli, model: "*", kinds: KINDS })),
     { cli: "grok", model: "*", kinds: ["build", "research", "test"] },
     { cli: "agy", model: "*", kinds: ["review", "research", "test"] },
   ],
@@ -149,11 +148,7 @@ export function matchSoldier(policy: Policy, cli: string, model?: string): Match
 }
 
 /** A soldier's `orchestratorDelegate.md` entry: it can only narrow the policy. */
-export interface DelegateEntry {
-  readonly roles: readonly string[];
-  readonly forbidden?: readonly string[];
-  readonly write: boolean;
-}
+export interface DelegateEntry { readonly roles: readonly string[]; readonly forbidden?: readonly string[]; readonly write: boolean }
 
 export type Resolved =
   | {
@@ -187,7 +182,8 @@ export function resolveSoldier(
   const notes: string[] = [];
   const source = describeEntry(match.entry);
   for (const kind of KINDS) {
-    if (delegateAllows(kind) && !match.kinds.includes(kind)) {
+    const allows = kind === "build" ? delegate.write && !forbidden.has(kind) : delegateAllows(kind);
+    if (allows && !match.kinds.includes(kind)) {
       notes.push(`${soldier.key}: orchestratorDelegate.md allows ${kind}, but the ${source} doesn't, so the policy holds and it takes no ${kind}`);
     }
   }
@@ -197,5 +193,5 @@ export function resolveSoldier(
     notes.push(`${soldier.key}: the ${source} gives it build, but orchestratorDelegate.md says ${why}, so it is read-only`);
   }
   const readOnly = !kinds.includes("build");
-  return { ok: true, entry: match.entry, kinds, readOnly, readOnlyBy: !readOnly ? undefined : policyBuilds ? "delegate" : "policy", notes };
+  return { ok: true, entry: match.entry, kinds, readOnly, readOnlyBy: readOnly ? (policyBuilds ? "delegate" : "policy") : undefined, notes };
 }
