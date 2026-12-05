@@ -106,6 +106,15 @@ describe("PO-7: soldiers' output pauses while the event backlog is full", () => 
     expect(probes[1]!.calls).toEqual(["pause", "resume", "close"]);
   });
 
+  it("a stop reads the stopped turn's end while the backlog stays full", async () => {
+    const { office, probes } = await makeOffice();
+    await office.open("scout");
+    office.backlog(true);
+    await office.interrupt("scout");
+    office.backlog(true);
+    expect(calls(probes[0])).toEqual(["pause", "resume"]);
+  });
+
   it("closing while paused closes every channel and pauses none again", async () => {
     const { office, probes } = await makeOffice();
     await office.open("scout");

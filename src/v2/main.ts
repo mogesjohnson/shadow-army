@@ -92,7 +92,7 @@ export async function runPostOffice(settings: Partial<Omit<ServerOptions, "crede
       onShutdown: () => { void stop(); },
     });
     // PO-7: a backlog that filled while the office was starting had no office to tell; apply it now (a repeat does nothing).
-    if (events.full) office.office.backlog(true);
+    if (events.full) { office.office.logRecord({ type: "events_backlog", full: true }); office.office.backlog(true); }
     // PO-7's watch: the starter ends, or its pid now names another process, and the shutdown starts with that reason.
     if (!ended) watch = (io.watch ?? watchStarter)({ pid: starter, startTime: starterStartTime, startTimeOf, onEnded: () => { void stop("the process that started it ended"); } });
     if (ended) await office.close();

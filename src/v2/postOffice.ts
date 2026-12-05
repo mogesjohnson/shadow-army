@@ -1523,6 +1523,9 @@ export class PostOffice {
     if (session.active) session.stopRequested = true;
     // PO-8: a turn held for background work ends now; its line says the work was not stopped.
     if (session.holding) session.settle?.();
+    // PO-7: a stopped turn's end must be read, or claude's 30 s stop timer takes the paused channel for a crash. That one
+    // channel reads on while the backlog stays full; the next drain resumes the rest.
+    if (this.backlogFull) session.channel?.resume?.();
     await session.channel?.interrupt();
   }
 
