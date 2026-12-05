@@ -4,6 +4,16 @@ Big changes and architecture questions. Only the orchestrator writes this file (
 
 The owner pre-approved the orchestrator's recommendations on 2026-11-23. Each entry says whether the work went ahead on its recommendation or waits for the owner. Newest first.
 
+## S-12 Show soldier reports the way Claude Code shows a session's message (2026-12-05, the owner to orch-96)
+
+The owner asked whether Shadow Army could use Claude Code's own cross-session messages (`SendMessage`, shown as "Message from @w458-m2-s6-spike: ... (ctrl+o to expand)").
+
+- **Not as the channel:** only Claude Code has that inbox (codex, grok and agy do not), and a message sent straight between sessions would skip the post office's log, claims and guard. Briefs and reports keep crossing through the post office (MSG-1, HOST-10).
+- **Yes as the look:** in the mod's screens (M5, and the v2.1 feed in M7), show each soldier's report or message to the Monarch as one line, "Message from @<soldier>: <first line>", expandable to the whole text with the same key Claude Code uses (ctrl+o), using the mod's own surfaces.
+- **Recommended:** adopt it as a design note for M5's screens; no spec change before M5 starts.
+- **Can be undone:** yes, inside the repository.
+- **Status:** approved by the owner, 2026-12-05 ("yes add"). Waits for M5.
+
 ## S-11 A claude background task that never reports (2026-12-04, w383-fix183 for orch-89)
 
 From review 215 C3 on #183. PO-8 holds a turn until each background task reports, "at the latest at the CLI's own time limit for background work". claude's background shells have no such limit, so a task that never reports (`npm run dev`, a watcher) holds the turn until the owner stops it. A stopped task stays open, because `stop_task` isn't wired yet, so every later turn holds again and is interrupted with "nothing is applied" until the CLI restarts.
