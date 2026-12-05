@@ -5,7 +5,7 @@ import { dirname, join } from "node:path";
 import { PassThrough } from "node:stream";
 import { afterEach, describe, expect, it } from "vitest";
 import { HarnessGit, HarnessGitHeld, HarnessGitTimeout, LIMIT_MS } from "./harness.js";
-import { changedFiles, HarnessHold, withConfig, type GitRepo, type GitRunner, type HoldEvent } from "./hold.js";
+import { changedFiles, HarnessHold, readState, withConfig, type GitRepo, type GitRunner, type HoldEvent } from "./hold.js";
 import { addSubmodule, createFakeClock, createHostileRepo, plainGit, plantChange, type HostileRepo } from "./hostileRepo.testutil.js";
 
 const folders: string[] = [];
@@ -1243,5 +1243,55 @@ describe("a check reads files, not git, while what git read is unchanged", () =>
       expect(await hold.check()).toMatchObject({ held: true });
       expect(calls.some((call) => call.startsWith("config --list"))).toBe(true);
     }
+  }, 60_000);
+});
+
+describe("a check spawns git only where the index or a shared file needs it (w432)", () => {
+  /** A hold with reuse on, its scan's `ls-files` calls counted. */
+  function listing() {
+    const ctx = setup(), listed: string[] = [];
+    const hold = ctx.open((_, runner) => ({ run: (args, ...rest) => { if (args[0] === "ls-files") listed.push(args.join(" ")); return runner.run(args, ...rest); } }), true);
+    return { ...ctx, hold, listed };
+  }
+
+  it("runs no ls-files for an index with no gitlink, and still follows one added later", async () => {
+    const { repo, hold, listed } = listing();
+    expect(await hold.start()).toEqual({ held: false });
+    expect(await hold.check()).toEqual({ held: false });
+    expect(listed).toEqual([]);
+    const folder = addSubmodule(repo, "sub");
+    const added = await hold.check();
+    expect(added.held && added.files).toContain("sub/.git/config");
+    expect(listed.length).toBeGreaterThan(0);
+    await hold.accept();
+    appendFileSync(join(folder, ".git", "config"), filter);
+    expect(await hold.check()).toMatchObject({ held: true, files: ["sub/.git/config"] });
+  }, 60_000);
+
+  it("goes to git for a split index, whose entries are in another file", async () => {
+    const { repo, hold, listed } = listing();
+    const folder = addSubmodule(repo, "sub");
+    plainGit(repo, repo.root, "update-index", "--split-index");
+    expect(readFileSync(join(repo.gitDir, "index")).includes(Buffer.from([0, 0, 0xe0, 0]))).toBe(false); // the gitlink is in the shared file
+    await hold.start();
+    expect(listed.length).toBeGreaterThan(0);
+    appendFileSync(join(folder, ".git", "config"), filter);
+    expect(await hold.check()).toMatchObject({ held: true, files: ["sub/.git/config"] });
+  }, 60_000);
+
+  it("reads a file two repositories share once per check, and again at the next check", async () => {
+    const { base, repo, main } = setup();
+    const tree = join(base, "tree");
+    plainGit(repo, repo.root, "-c", "core.hooksPath=/nowhere", "worktree", "add", "-q", "--detach", tree);
+    const worktree: GitRepo = { gitDir: join(repo.gitDir, "worktrees", "tree"), workTree: tree, commonDir: repo.gitDir };
+    const env = { ...process.env, GIT_CONFIG_GLOBAL: repo.globalConfig, GIT_CONFIG_NOSYSTEM: "1" };
+    const gitFor = (where: GitRepo) => new HarnessGit({ repo: where, hooksDir: join(base, "empty-hooks"), env });
+    mkdirSync(join(base, "empty-hooks"), { recursive: true });
+    const files = new Map<string, string>(), hook = join(repo.gitDir, "hooks", "pre-commit");
+    const first = await readState(main, main, gitFor, undefined, { env, files });
+    expect(files.get(hook)).toBe(first.state[".git/hooks/pre-commit"]);
+    writeFileSync(hook, "#!/bin/sh\nexit 0\n"); // changed within the check: the same check keeps one view of it
+    expect((await readState(main, worktree, gitFor, undefined, { env, files })).state[".git/hooks/pre-commit"]).toBe(first.state[".git/hooks/pre-commit"]);
+    expect((await readState(main, worktree, gitFor, undefined, { env })).state[".git/hooks/pre-commit"]).not.toBe(first.state[".git/hooks/pre-commit"]);
   }, 60_000);
 });

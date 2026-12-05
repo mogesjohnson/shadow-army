@@ -45,7 +45,10 @@ export interface HarnessHoldOptions {
   log?: (event: HoldEvent) => Promise<void> | void;
   /** The environment `gitFor`'s git runs with (default `process.env`): it names the global and system config files. */
   env?: NodeJS.ProcessEnv;
-  /** Reuse the scan's git output while what it read is unchanged (default true). Off only where a test fails the scan's own git. */
+  /**
+   * Reuse the scan's git output while what it read is unchanged, and read an index with no gitlink instead of listing
+   * it (default true). Off only where a test fails the scan's own git.
+   */
   reuse?: boolean;
   /** The scan's bounds: entries in one repository's metadata, its submodules' included, and bytes in one file. */
   limits?: { entries?: number; bytes?: number };
@@ -215,6 +218,23 @@ function split(bytes: Buffer): Buffer[] {
   return out;
 }
 
+const GITLINK = Buffer.from([0, 0, 0xe0, 0]);
+
+/**
+ * True only when `repo`'s index can hold no gitlink, read from its own bytes, so the scan needn't spawn
+ * `git ls-files` for it (WSP-10). Every entry of index versions 2-4 stores its mode as four big-endian bytes, a
+ * gitlink's (160000) as 00 00 e0 00, so bytes with no such run hold none. A split index ("link") keeps entries in
+ * another file and a sparse one ("sdir") folds them into folders: those, and anything unexpected (no index, another
+ * version, past the byte bound, GIT_INDEX_FILE set), go to git as before.
+ */
+function noGitlinks(env: NodeJS.ProcessEnv, repo: GitRepo, maxBytes: number): boolean {
+  if (env.GIT_INDEX_FILE !== undefined) return false;
+  let bytes: Buffer;
+  try { bytes = readRegular(join(repo.gitDir, "index"), maxBytes); } catch { return false; }
+  if (bytes.length < 12 || bytes.toString("latin1", 0, 4) !== "DIRC" || ![2, 3, 4].includes(bytes.readUInt32BE(4))) return false;
+  return !bytes.includes(GITLINK) && !bytes.includes("link") && !bytes.includes("sdir");
+}
+
 /** What `path` is, without following a link; undefined when it is missing. */
 function typeOf(path: string): "file" | "folder" | "link" | "other" | undefined {
   try {
@@ -226,6 +246,13 @@ function typeOf(path: string): "file" | "folder" | "link" | "other" | undefined 
   }
 }
 
+/**
+ * `env`: the environment the scan's git runs with. `files`: one check's hashes by path, shared by every repository
+ * it scans, so what they share (the common folder's hooks and info) is read once per check; a new check starts with
+ * none. `index`: gitlinks are looked for in the index's own bytes first (`noGitlinks`); off where `reuse` is.
+ */
+export interface ScanOptions { env?: NodeJS.ProcessEnv; files?: Map<string, string>; index?: boolean }
+
 /** One repository's walk: everything git reads there, its checked-out submodules' included, at any depth. */
 class Scan {
   readonly state: TrustedState = {};
@@ -236,8 +263,11 @@ class Scan {
   private readonly seen = new Set<string>();
   private readonly limits: typeof LIMITS;
 
-  constructor(private readonly main: GitRepo, private readonly gitFor: HarnessHoldOptions["gitFor"], limits: HarnessHoldOptions["limits"] = {}) {
+  private readonly files: Map<string, string>;
+  constructor(private readonly main: GitRepo, private readonly gitFor: HarnessHoldOptions["gitFor"], limits: HarnessHoldOptions["limits"] = {},
+    private readonly options: ScanOptions = {}) {
     this.limits = { ...LIMITS, ...limits };
+    this.files = options.files ?? new Map();
   }
 
   where(path: string) {
@@ -259,12 +289,15 @@ class Scan {
 
   /** A file's hash, or a link's target and its file's hash. Anything else can't be inspected. */
   private hashFile(path: string, label = this.where(path)) {
+    const known = this.files.get(path);
+    if (known !== undefined) { this.state[label] = known; return; }
     const type = typeOf(path);
     if (type === undefined) return;
     if (type === "folder" || type === "other") throw new Uninspectable(path, "not a regular file");
     let target = "";
     if (type === "link") { try { target = `link:${readlinkSync(path)}\0`; } catch (error) { throw new Uninspectable(path, (error as Error).message); } }
     this.state[label] = sha(Buffer.concat([Buffer.from(target), readRegular(path, this.limits.bytes)]));
+    this.files.set(path, this.state[label]);
   }
 
   private hashFolder(folder: string) {
@@ -328,6 +361,7 @@ class Scan {
 
   /** Each gitlink in the index whose folder is checked out, followed. */
   private async submodules(git: GitRunner, repo: GitRepo) {
+    if (this.options.index && noGitlinks(this.options.env ?? process.env, repo, this.limits.bytes)) return;
     const listed = await git.run(["ls-files", "--stage", "-z"]);
     if (listed.code !== 0) throw new Uninspectable(join(repo.gitDir, "index"), `git ls-files failed: ${listed.stderr.trim()}`);
     const paths = new Set<string>();
@@ -370,8 +404,8 @@ class Scan {
 }
 
 /** What git reads for `repo`, labelled from `main`'s working tree, and the submodule names a guard command must not let `ignore` hide. */
-export async function readState(main: GitRepo, repo: GitRepo, gitFor: HarnessHoldOptions["gitFor"], limits?: HarnessHoldOptions["limits"]) {
-  const scan = new Scan(main, gitFor, limits);
+export async function readState(main: GitRepo, repo: GitRepo, gitFor: HarnessHoldOptions["gitFor"], limits?: HarnessHoldOptions["limits"], options?: ScanOptions) {
+  const scan = new Scan(main, gitFor, limits, options);
   try { await scan.walk(repo); } catch (error) {
     if (!(error instanceof Uninspectable)) throw error;
     return { state: scan.state, names: [...scan.names].sort(), problems: [scan.where(error.path)], fatal: true };
@@ -537,7 +571,7 @@ export class HarnessHold {
     this.write(() => { this.checking = true; }, [{ event: "inspecting" }]);
     let state: TrustedState = {};
     if (!baseline) {
-      const scan = await readState(this.options.repo, repo, this.scanGit, this.options.limits);
+      const scan = await readState(this.options.repo, repo, this.scanGit, this.options.limits, { env: this.options.env, index: this.options.reuse !== false });
       if (scan.problems.length) throw new Uninspectable(scan.problems.join(", "), "the repository can't be trusted");
       // The pointers the scan read are the ones checked against the tuple, not ones swapped in or added meanwhile (C15, C19).
       const moved = this.drift(pointers, scan.state);
@@ -812,7 +846,7 @@ export class HarnessHold {
 
   /** Every covered repository's state, or the first thing that can't be inspected. */
   private async read(): Promise<{ state: Record<string, TrustedState>; problems: string[]; fatal: boolean }> {
-    const state: Record<string, TrustedState> = {}, names = new Set<string>(), problems = new Set<string>();
+    const state: Record<string, TrustedState> = {}, names = new Set<string>(), problems = new Set<string>(), files = new Map<string, string>();
     let fatal = false;
     for (const repo of this.repos) {
       // Every tuple's pointers, at startup, each check and an accept too, before any baseline is set from the scan (C20).
@@ -832,7 +866,7 @@ export class HarnessHold {
         state[keyOf(repo)] = this.trusted?.[keyOf(repo)] ?? {};
         continue;
       }
-      const read = await readState(this.options.repo, repo, this.scanGit, this.options.limits);
+      const read = await readState(this.options.repo, repo, this.scanGit, this.options.limits, { env: this.options.env, files, index: this.options.reuse !== false });
       for (const label of pointers ? this.drift(pointers, read.state) : []) problems.add(label);
       state[keyOf(repo)] = read.state;
       for (const name of read.names) names.add(name);
