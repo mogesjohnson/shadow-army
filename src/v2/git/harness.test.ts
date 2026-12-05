@@ -284,13 +284,17 @@ describe("each attempt's own sweep entry, gone only once its tree is (C34, C35, 
 describe("the attribute source a caller may give (F4)", () => {
   it("puts --attr-source among the global options, keeps the subcommand's own flags, and refuses any other leading option", () => {
     const base = { hooksDir: "/empty", kind: "guard" as const };
-    const built = buildGitArgs(["--attr-source=abc123", "diff", "HEAD"], base).args;
-    expect(built.indexOf("--attr-source=abc123")).toBeLessThan(built.indexOf("diff"));
+    const oid = "a".repeat(40), built = buildGitArgs([`--attr-source=${oid}`, "diff", "HEAD"], base).args;
+    expect(built.indexOf(`--attr-source=${oid}`)).toBeLessThan(built.indexOf("diff"));
+    expect(buildGitArgs([`--attr-source=${"0123456789ABCDEF".repeat(4)}`, "diff"], base).args).toContain(`--attr-source=${"0123456789ABCDEF".repeat(4)}`);
     expect(built.slice(built.indexOf("diff"))).toEqual(["diff", "--no-ext-diff", "--no-textconv", "--ignore-submodules=none", "HEAD"]);
-    for (const first of ["-c", "--exec-path=/x", "--attr-source=--help", "--config-env=core.hooksPath=X"]) {
+    // C2: a ref, a short name, a wrong length, a trailing character or a non-hex digit is no object name.
+    for (const first of ["-c", "--exec-path=/x", "--attr-source=--help", "--config-env=core.hooksPath=X", "--attr-source=HEAD", "--attr-source=main", "--attr-source=abc123",
+      `--attr-source=${"a".repeat(39)}`, `--attr-source=${"a".repeat(41)}`, `--attr-source=${"a".repeat(63)}`, `--attr-source=${"a".repeat(65)}`,
+      `--attr-source=${"g".repeat(40)}`, `--attr-source=${"a".repeat(40)}\n`, `--attr-source=${"a".repeat(40)}:path`, `--attr-source=${"a".repeat(40)}~1`, "--attr-source="]) {
       expect(() => buildGitArgs([first, "status"], base), first).toThrow("isn't an option a caller may give");
     }
-    expect(() => buildGitArgs(["--attr-source=HEAD"], base)).toThrow("needs a subcommand");
+    expect(() => buildGitArgs([`--attr-source=${"a".repeat(40)}`], base)).toThrow("needs a subcommand");
   });
 
   it("reads a file with checkout's conversions from the commit's attributes, not the folder's uncommitted ones", async () => {
@@ -307,6 +311,7 @@ describe("the attribute source a caller may give (F4)", () => {
     const harness = new HarnessGit({ repo: { gitDir: join(work, ".git"), workTree: work, commonDir: join(work, ".git") }, hooksDir: base, env });
     const read = async (args: string[]) => { const out = await harness.run(args); expect(out.code, out.stderr).toBe(0); return out.bytes!.toString("latin1"); };
     expect(await read(["cat-file", "--filters", "HEAD:.mcp.json"])).toBe("{\r\n}\r\n"); // the folder's attributes: not the checkout's bytes
-    expect(await read(["--attr-source=HEAD", "cat-file", "--filters", "HEAD:.mcp.json"])).toBe("{\n}\n");
+    const commit = git("rev-parse", "HEAD").toString().trim();
+    expect(await read([`--attr-source=${commit}`, "cat-file", "--filters", "HEAD:.mcp.json"])).toBe("{\n}\n");
   }, 60_000);
 });

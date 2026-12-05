@@ -218,25 +218,55 @@ function split(bytes: Buffer): Buffer[] {
   return out;
 }
 
-const GITLINK = Buffer.from([0, 0, 0xe0, 0]);
-
 /**
- * True only when `repo`'s index can hold no gitlink, read from its own bytes, so the scan needn't spawn
- * `git ls-files` for it (WSP-10). Every entry of index versions 2-4 stores its mode as four big-endian bytes, a
- * gitlink's (160000) as 00 00 e0 00, so bytes with no such run hold none. A split index ("link") keeps entries in
- * another file and a sparse one ("sdir") folds them into folders: those, and anything unexpected (no index, another
- * version, past the byte bound, GIT_INDEX_FILE set, a trailer that isn't the SHA-1 or SHA-256 of the rest, so a
- * truncated or damaged index git would refuse), go to git as before.
+ * True only when `bytes`, an index file, can hold no gitlink, read by parsing it, so the scan needn't spawn
+ * `git ls-files` for it (WSP-10). Entries of versions 2-4 keep their mode at a fixed offset (a gitlink's is 160000);
+ * what follows them is extensions, each a signature, a size and data. A split index ("link") keeps entries in
+ * another file and a sparse one ("sdir") folds them into folders, so either goes to git, as does anything unexpected:
+ * another version, a trailer that isn't the SHA-1 or SHA-256 of the rest (a truncated or damaged index git would
+ * refuse), or an entry or extension that doesn't parse. A path name that merely holds "link" is no reason to go.
  */
-function noGitlinks(env: NodeJS.ProcessEnv, repo: GitRepo, maxBytes: number): boolean {
-  if (Object.keys(env).some((name) => name.toUpperCase() === "GIT_INDEX_FILE")) return false;
-  let bytes: Buffer;
-  try { bytes = readRegular(join(repo.gitDir, "index"), maxBytes); } catch { return false; }
-  if (bytes.length < 12 || bytes.toString("latin1", 0, 4) !== "DIRC" || ![2, 3, 4].includes(bytes.readUInt32BE(4))) return false;
+export function indexHoldsNoGitlink(bytes: Buffer): boolean {
+  if (bytes.length < 12 || bytes.toString("latin1", 0, 4) !== "DIRC") return false;
+  const version = bytes.readUInt32BE(4);
+  if (![2, 3, 4].includes(version)) return false;
   const sealed = (algorithm: string, size: number) => bytes.length >= 12 + size
     && createHash(algorithm).update(bytes.subarray(0, bytes.length - size)).digest().equals(bytes.subarray(bytes.length - size));
-  if (!sealed("sha1", 20) && !sealed("sha256", 32)) return false;
-  return !bytes.includes(GITLINK) && !bytes.includes("link") && !bytes.includes("sdir");
+  const hash = sealed("sha1", 20) ? 20 : sealed("sha256", 32) ? 32 : 0;
+  if (!hash) return false;
+  const end = bytes.length - hash, fixed = 40 + hash + 2;
+  let at = 12;
+  for (let left = bytes.readUInt32BE(8); left > 0; left--) {
+    if (at + fixed > end) return false;
+    if ((bytes.readUInt32BE(at + 24) & 0o170000) === 0o160000) return false;
+    let name = at + fixed;
+    if (bytes.readUInt16BE(name - 2) & 0x4000) { if (version === 2) return false; name += 2; }
+    if (version === 4) {
+      // A varint (how much of the last path to drop) and the rest of the path; no padding.
+      let byte: number;
+      do { if (name >= end) return false; byte = bytes[name++]!; } while (byte & 0x80);
+    }
+    const nul = bytes.indexOf(0, name);
+    if (nul < 0 || nul >= end) return false;
+    const next = version === 4 ? nul + 1 : at + ((name - at + (nul - name) + 8) & ~7);
+    if (next > end) return false;
+    for (let pad = nul + 1; pad < next; pad++) if (bytes[pad] !== 0) return false;
+    at = next;
+  }
+  while (at < end) {
+    if (at + 8 > end) return false;
+    const signature = bytes.toString("latin1", at, at + 4);
+    // One starting outside A-Z is required: git refuses an index with one it doesn't know, and "link" and "sdir" are two.
+    if (signature === "link" || signature === "sdir" || !/^[A-Z]/.test(signature)) return false;
+    at += 8 + bytes.readUInt32BE(at + 4);
+  }
+  return at === end;
+}
+
+/** `indexHoldsNoGitlink` for `repo`'s own index; false for no index, one past the byte bound, or GIT_INDEX_FILE set. */
+function noGitlinks(env: NodeJS.ProcessEnv, repo: GitRepo, maxBytes: number): boolean {
+  if (Object.keys(env).some((name) => name.toUpperCase() === "GIT_INDEX_FILE")) return false;
+  try { return indexHoldsNoGitlink(readRegular(join(repo.gitDir, "index"), maxBytes)); } catch { return false; }
 }
 
 /** What `path` is, without following a link; undefined when it is missing. */

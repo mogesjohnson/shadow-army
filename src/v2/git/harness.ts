@@ -179,7 +179,7 @@ const HOOK_EVENTS = ["applypatch-msg", "pre-applypatch", "post-applypatch", "pre
   "commit-msg", "post-commit", "pre-rebase", "post-checkout", "post-merge", "pre-push", "pre-auto-gc", "post-rewrite", "post-index-change",
   "reference-transaction", "push-to-checkout", "fsmonitor-watchman", "pre-receive", "update", "post-receive", "post-update"];
 
-/** Command-line overrides, so a hostile repository's config runs nothing. `args[0]` is the subcommand, or `--attr-source=<tree-ish>` before it. */
+/** Command-line overrides, so a hostile repository's config runs nothing. `args[0]` is the subcommand, or `--attr-source=<full hex object name>` before it. */
 export function buildGitArgs(args: string[], options: { hooksDir: string; hookNames?: string[]; kind: HarnessKind }) {
   const env: Record<string, string> = {};
   const head = ["--no-pager", "--no-optional-locks"];
@@ -198,8 +198,10 @@ export function buildGitArgs(args: string[], options: { hooksDir: string; hookNa
   // The one global option a caller may give, before the subcommand: the tree attributes are read from (Git 2.41+,
   // F4), so a read with checkout's conversions matches the checkout and not the folder's uncommitted .gitattributes.
   // An older git refuses it and the call fails. Any other leading option is refused: it could undo an override above.
+  // Only a full object name (40 or 64 hex digits) is taken: a ref or a short name could resolve to something else
+  // by the time git reads it, or name a branch the repository's own refs can move.
   const [first = "", ...after] = args;
-  const global = /^--attr-source=[^-]/.test(first);
+  const global = /^--attr-source=(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})$/.test(first);
   if (global) head.push(first);
   const [subcommand = "", ...rest] = global ? after : args;
   if (global && !subcommand) throw new Error("harness git: --attr-source needs a subcommand after it");
