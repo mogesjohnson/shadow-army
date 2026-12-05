@@ -17,7 +17,7 @@ This file is self-contained: do not read older handoffs. Read the memory `orches
 
 ## Running
 
-- **w442-finish-cleanup** (Sonnet medium): brief `w442-finish-cleanup.md`; `src/v21/live/finish.ts` shows the apply cleanup failure as a warning (review 244 C1). Stacked on #206 (`claude/63-po-cleanup-attr`). On its report: review file 245, reviewer, then retarget to main once #206 merges (V14).
+- None. **w442-finish-cleanup reported** `#207:287b751` (`src/v21/live/finish.ts` + test: "⚠ cleanup left behind", tail "applied, ⚠ cleanup failed"; review 244 C1; draft, base #206 `claude/63-po-cleanup-attr`). Close its tab, then review file 245 and a reviewer; retarget #207 to main once #206 merges (V14).
 
 ## Queue
 
