@@ -280,3 +280,32 @@ describe("each attempt's own sweep entry, gone only once its tree is (C34, C35, 
     } finally { if (zone === undefined) delete process.env.TZ; else process.env.TZ = zone; }
   });
 });
+
+describe("the attribute source a caller may give (F4)", () => {
+  it("puts --attr-source among the global options, keeps the subcommand's own flags, and refuses any other leading option", () => {
+    const base = { hooksDir: "/empty", kind: "guard" as const };
+    const built = buildGitArgs(["--attr-source=abc123", "diff", "HEAD"], base).args;
+    expect(built.indexOf("--attr-source=abc123")).toBeLessThan(built.indexOf("diff"));
+    expect(built.slice(built.indexOf("diff"))).toEqual(["diff", "--no-ext-diff", "--no-textconv", "--ignore-submodules=none", "HEAD"]);
+    for (const first of ["-c", "--exec-path=/x", "--attr-source=--help", "--config-env=core.hooksPath=X"]) {
+      expect(() => buildGitArgs([first, "status"], base), first).toThrow("isn't an option a caller may give");
+    }
+  });
+
+  it("reads a file with checkout's conversions from the commit's attributes, not the folder's uncommitted ones", async () => {
+    const base = temp(), work = join(base, "work");
+    mkdirSync(work);
+    const env = { ...process.env, GIT_CONFIG_GLOBAL: join(base, "global"), GIT_CONFIG_NOSYSTEM: "1" };
+    writeFileSync(env.GIT_CONFIG_GLOBAL, "");
+    const git = (...args: string[]) => execFileSync("git", args, { cwd: work, env, stdio: "pipe" });
+    git("init", "-q"); git("config", "user.name", "t"); git("config", "user.email", "t@example.com"); git("config", "core.autocrlf", "true");
+    writeFileSync(join(work, ".gitattributes"), ".mcp.json -text\n");
+    writeFileSync(join(work, ".mcp.json"), "{\n}\n");
+    git("add", "."); git("commit", "-q", "-m", "first");
+    writeFileSync(join(work, ".gitattributes"), "# uncommitted: the -text line dropped\n");
+    const harness = new HarnessGit({ repo: { gitDir: join(work, ".git"), workTree: work, commonDir: join(work, ".git") }, hooksDir: base, env });
+    const read = async (args: string[]) => { const out = await harness.run(args); expect(out.code, out.stderr).toBe(0); return out.bytes!.toString("latin1"); };
+    expect(await read(["cat-file", "--filters", "HEAD:.mcp.json"])).toBe("{\r\n}\r\n"); // the folder's attributes: not the checkout's bytes
+    expect(await read(["--attr-source=HEAD", "cat-file", "--filters", "HEAD:.mcp.json"])).toBe("{\n}\n");
+  }, 60_000);
+});

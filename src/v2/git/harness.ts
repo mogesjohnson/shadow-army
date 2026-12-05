@@ -179,7 +179,7 @@ const HOOK_EVENTS = ["applypatch-msg", "pre-applypatch", "post-applypatch", "pre
   "commit-msg", "post-commit", "pre-rebase", "post-checkout", "post-merge", "pre-push", "pre-auto-gc", "post-rewrite", "post-index-change",
   "reference-transaction", "push-to-checkout", "fsmonitor-watchman", "pre-receive", "update", "post-receive", "post-update"];
 
-/** Command-line overrides, so a hostile repository's config runs nothing. `args[0]` is the subcommand. */
+/** Command-line overrides, so a hostile repository's config runs nothing. `args[0]` is the subcommand, or `--attr-source=<tree-ish>` before it. */
 export function buildGitArgs(args: string[], options: { hooksDir: string; hookNames?: string[]; kind: HarnessKind }) {
   const env: Record<string, string> = {};
   const head = ["--no-pager", "--no-optional-locks"];
@@ -195,7 +195,14 @@ export function buildGitArgs(args: string[], options: { hooksDir: string; hookNa
   for (const name of options.hookNames ?? []) set(`hook.${name}.enabled`, "false");
   for (const [key, value] of [["core.fsmonitor", ""], ["core.useReplaceRefs", "false"], ["commit.gpgSign", "false"], ["tag.gpgSign", "false"],
     ["push.gpgSign", "false"], ["log.showSignature", "false"], ["credential.interactive", "false"], ["worktree.useRelativePaths", "false"]] as const) set(key, value);
-  const [subcommand = "", ...rest] = args;
+  // The one global option a caller may give, before the subcommand: the tree attributes are read from (Git 2.41+,
+  // F4), so a read with checkout's conversions matches the checkout and not the folder's uncommitted .gitattributes.
+  // An older git refuses it and the call fails. Any other leading option is refused: it could undo an override above.
+  const [first = "", ...after] = args;
+  const global = /^--attr-source=[^-]/.test(first);
+  if (global) head.push(first);
+  const [subcommand = "", ...rest] = global ? after : args;
+  if (subcommand.startsWith("-")) throw new Error(`harness git: ${subcommand} isn't an option a caller may give`);
   const extra: string[] = [];
   if (["diff", "log", "show"].includes(subcommand)) extra.push("--no-ext-diff", "--no-textconv");
   if (subcommand === "commit") extra.push("--no-verify");
