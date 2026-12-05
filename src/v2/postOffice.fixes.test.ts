@@ -1,4 +1,4 @@
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -9,6 +9,10 @@ import { PostOffice, type OfficeEvent } from "./postOffice.js";
 import { credential, until } from "./fixture-main.testutil.js";
 import { Locks } from "../workspace/locks.js";
 import type { ApplyResult } from "../workspace/apply.js";
+import { HarnessGit } from "./git/harness.js";
+import type { GitFactory } from "./snapshot.js";
+import type { SweepOps } from "./contain/sweep.js";
+import type { ManagedProcess } from "./contain/windows.js";
 
 // C4: a hook that runs right after an apply, before the office reads the folder again. #94 C14/C15: `map` rewrites its outcome.
 const hooks = vi.hoisted(() => ({ afterApply: undefined as undefined | (() => void), map: undefined as undefined | ((out: ApplyResult) => ApplyResult) }));
@@ -37,12 +41,35 @@ const roster = makeRoster({
 type Step = (cwd: string) => Promise<TurnResult["status"]>;
 const put = async (dir: string, name: string, body: string) => { await mkdir(dirname(join(dir, name)), { recursive: true }); await writeFile(join(dir, name), body); };
 
+/**
+ * Why W12-1 and W12-3 sat at the 30 s limit (w424): on Windows each harness git command starts behind
+ * `shadow-supervisor.exe guard` (about 350 ms) and a turn runs about 25 of them, with the hold's own scan around each,
+ * and the real process ops compile a PowerShell `Add-Type` (about 800 ms) per tree read. These tests are about the lease,
+ * the guard and the apply, not containment (which has its own tests), so git runs as a plain child and the process ops
+ * and the snapshot-root ACL check are fake. What is left is the hold's scan per git command (production).
+ */
+const plainGit: GitFactory = (repo) => new HarnessGit({ repo, hooksDir: join(repo.workTree, ".shadow", "v2", "hooks"), spawn: async (options) => {
+  const child = spawn(options.file, options.args ?? [], { cwd: options.cwd, env: options.env, stdio: ["pipe", "pipe", "pipe"], windowsHide: true });
+  await new Promise<void>((done, fail) => { child.once("spawn", done); child.once("error", fail); });
+  child.stdin.on("error", () => {});
+  const exited = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((done) => child.once("exit", (code, signal) => done({ code, signal })));
+  return { pid: child.pid!, stdin: child.stdin, stdout: child.stdout, stderr: child.stderr, exited, droppedPath: [],
+    close: async () => { child.kill(); await exited; } } as unknown as ManagedProcess;
+} });
+/** No processes and nothing to sweep: no soldier here starts a native CLI. */
+const noProcesses: SweepOps = { platform: "linux", trust: null, probe: async (pid) => (pid === process.pid ? 1 : "absent"), commandOf: async (pid) => `fake ${pid}`,
+  endIdentity: async () => "ended", wait: async () => {}, now: () => 0 };
+/** The snapshot root's owner check, answered without the Windows ACL read (about 640 ms). */
+const ownerFolder = () => ({ owner: "owner" as const, writableByOthers: false });
+/** The three seams every office in this file is made with. */
+const quick = { gitFactory: plainGit, processOps: noProcesses, inspect: ownerFolder };
+
 /** ARM-7: each office's own trust home, with no store, so the gate never reads the real one or pays its ACL check. */
 const home = (dir: string) => `${dir}-home`;
 /** Each soldier's channel runs its next scripted step per turn (the w12 probes' shape). */
 async function office(steps: Record<string, Step[]>, onEvent?: (event: OfficeEvent) => void) {
   const repo = makeRepo({ "README.md": "hello\n", "src/a.ts": "a\n", "src/b.ts": "b\n" }); repos.push(repo);
-  const o = await PostOffice.create({ cwd: repo.dir, credential, roster, onEvent, trustHome: home(repo.dir), channelFactory: (options: ChannelOptions): NativeChannel => {
+  const o = await PostOffice.create({ cwd: repo.dir, credential, roster, onEvent, trustHome: home(repo.dir), ...quick, channelFactory: (options: ChannelOptions): NativeChannel => {
     const key = options.cwd.includes("medic") ? "medic" : "tank";
     return { async send() { return { status: await steps[key]!.shift()!(options.cwd), text: "done", refusal: false }; },
       async interrupt() {}, async respondApproval() {}, async close() {} };
@@ -247,7 +274,7 @@ describe("post office fixes from the M1a pre-review", () => {
     vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
     const repo = makeRepo({ "README.md": "hello\n", "src/a.ts": "a\n" }); repos.push(repo);
     let fail = true;
-    const o = await PostOffice.create({ cwd: repo.dir, credential, roster, trustHome: home(repo.dir), channelFactory: (): NativeChannel => {
+    const o = await PostOffice.create({ cwd: repo.dir, credential, roster, trustHome: home(repo.dir), ...quick, channelFactory: (): NativeChannel => {
       if (fail) throw new Error("factory failed");
       return { async send() { return { status: "completed", text: "done", refusal: false }; }, async interrupt() {}, async respondApproval() {}, async close() {} };
     } }); offices.push(o);
@@ -313,7 +340,7 @@ describe("W11-3: crash restarts (PO-1)", () => {
     const repo = makeRepo(); repos.push(repo);
     const channels: ChannelOptions[] = [];
     const events: (OfficeEvent & { at: number })[] = [];
-    const o = await PostOffice.create({ cwd: repo.dir, credential, trustHome: home(repo.dir), roster: makeRoster({ scout: { cli: "claude", model: "synthetic", roles: ["review"], write: false } }),
+    const o = await PostOffice.create({ cwd: repo.dir, credential, trustHome: home(repo.dir), ...quick, roster: makeRoster({ scout: { cli: "claude", model: "synthetic", roles: ["review"], write: false } }),
       restartDelaysMs: delays, onEvent: (event) => events.push({ ...event, at: performance.now() }), channelFactory: (options): NativeChannel => {
         channels.push(options);
         return { async send(text) { return { status: "completed", text, refusal: false }; }, async interrupt() {}, async respondApproval() {}, async close() {} };
