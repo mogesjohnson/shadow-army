@@ -59,7 +59,11 @@ export async function runPostOffice(settings: Partial<Omit<ServerOptions, "crede
   // lease starts the shutdown. The loss is logged once (before the office exists there is no log to write it to).
   const events = eventWriter(output.stream, {
     onLost: (error) => office?.office.logRecord({ type: "events_lost", reason: (error as NodeJS.ErrnoException).code ?? String(error) }),
-    onBacklog: (full) => office?.office.logRecord({ type: "events_backlog", full }),
+    onBacklog: (full) => {
+      office?.office.logRecord({ type: "events_backlog", full });
+      // PO-7: a full backlog stops the soldiers' output through the post office; a drained one reads it on.
+      office?.office.backlog(full);
+    },
   });
   process.stderr.on("error", () => { errorsLost = true; });
   process.once("SIGINT", () => { void stop(); });
@@ -87,6 +91,8 @@ export async function runPostOffice(settings: Partial<Omit<ServerOptions, "crede
       onEvent: (event) => events.write(`${JSON.stringify(event)}\n`),
       onShutdown: () => { void stop(); },
     });
+    // PO-7: a backlog that filled while the office was starting had no office to tell; apply it now (a repeat does nothing).
+    if (events.full) office.office.backlog(true);
     // PO-7's watch: the starter ends, or its pid now names another process, and the shutdown starts with that reason.
     if (!ended) watch = (io.watch ?? watchStarter)({ pid: starter, startTime: starterStartTime, startTimeOf, onEnded: () => { void stop("the process that started it ended"); } });
     if (ended) await office.close();
