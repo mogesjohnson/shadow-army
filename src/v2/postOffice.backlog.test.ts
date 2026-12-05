@@ -240,4 +240,30 @@ describe("PO-8: the owner's stop line names each background task claude did not 
     const result = await turn.result;
     expect([result.status, result.error?.message]).toEqual(["interrupted", "the turn was stopped, and claude stopped background task t3 (stop_task); nothing is applied"]);
   });
+
+  it("pauses again at the turn's end after a late stop that resumed to read a refused task's answer (review 235 C1)", async () => {
+    const repo = makeRepo(); repos.push(repo);
+    const events: OfficeEvent[] = [], seen: string[] = [];
+    let late: Promise<void> | undefined;
+    const made = await PostOffice.create({ cwd: repo.dir, credential, roster, backgroundPollMs: 10,
+      // The second stop lands after the held turn ended, while its guard and audit still run.
+      onEvent: (event) => { events.push(event); if (event.type === "guard") late = made.interrupt("scout"); },
+      channelFactory: (options) => ({ async send(text: string) {
+        raw(options, { subtype: "task_started", task_id: "t2" });
+        return { status: "completed" as const, text, refusal: false };
+      }, async interrupt() {
+        options.onEvent({ type: "error", data: { kind: "other", message: "Claude did not stop background task t2 (refused)", task: "t2" } });
+      }, async respondApproval() {}, async close() {}, pause() { seen.push("pause"); }, resume() { seen.push("resume"); } }) });
+    offices.push(made);
+    await made.open("scout");
+    made.backlog(true);
+    const result = made.send("scout", "run t2");
+    await until(() => events.some((event) => event.type === "background_work"));
+    await made.interrupt("scout");
+    expect((await result).status).toBe("interrupted");
+    await late;
+    // The late stop resumed the channel to read the stop_task answer; the turn's end pauses it again while the backlog is full.
+    expect(seen.at(-2)).toBe("resume");
+    expect(seen.at(-1)).toBe("pause");
+  });
 });

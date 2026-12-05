@@ -1073,14 +1073,14 @@ export class PostOffice {
     await this.recover();
     // ARM-7: nothing opens, and no snapshot or worktree is made, while a policy file is untrusted.
     const policy = await this.trusted();
-    const spec = this.roster.soldiers.get(key);
+    const spec = policy.roster.soldiers.get(key);
     if (!spec) throw new Error(`unknown soldier ${key}`);
     if (spec.cli !== "claude") throw new Error(`${key}: ${spec.cli} live channels are not implemented in M1`);
     // Hard rule: writes need the build role and a soldier the roster lets write. Nothing starts otherwise.
     if (claims?.length && (!spec.write || !spec.roles.includes("build"))) throw new Error(`${key} cannot write: claims need the build role and write access in the roster`);
     // SI-3: the size refusal comes first, so nothing is allocated for a soldier that cannot open, and the log keeps the count and section.
     let instructions: string;
-    try { instructions = buildStandingInstructions(this.roster, spec, { readOnly: !claims?.length, names: this.names }); }
+    try { instructions = buildStandingInstructions(policy.roster, spec, { readOnly: !claims?.length, names: policy.names }); }
     catch (error) {
       if (error instanceof InstructionsTooLargeError) this.record({ soldier: key, type: "refused", data: { reason: "standing instructions too large", estimate: error.estimate, limit: MAX_INSTRUCTION_TOKENS, section: `## ${key}`, message: error.message } });
       throw error;
@@ -1476,9 +1476,11 @@ export class PostOffice {
         const key = session.spec.key;
         this.record({ soldier: key, type: "trust_wait", data: { line: `${this.names.get(key) ?? key} not restarted: ${TRUST_WAIT}` } }, session);
       }
-    })().catch((error: unknown) => {
+    })().catch(async (error: unknown) => {
       session.down = true;
       this.record({ soldier: session.spec.key, type: "down", data: { reason: String(error) } }, session);
+      // F3: a restart that fails after the gate (a revoked role, a lost lease, instructions too large) frees its claims.
+      await this.releaseWrite(session).catch(() => {});
     }).finally(() => {
       session.restart = undefined;
       if (session.restartPending && !session.trustWait && !session.active && !session.down && !this.closed) this.restart(session);
@@ -1499,14 +1501,15 @@ export class PostOffice {
       session.snapshot = undefined;
     }
     const policy = await this.trusted();
-    const spec = this.roster.soldiers.get(key);
+    // F2: the roster this gate accepted, not the shared one, which another open's gate may replace during the awaits below.
+    const spec = policy.roster.soldiers.get(key);
     const refused = !spec ? `${key} is no longer in the roster`
       : spec.cli !== "claude" ? `${key}: ${spec.cli} live channels are not implemented in M1`
       : session.write && (!spec.write || !spec.roles.includes("build")) ? `${key} cannot write any more: claims need the build role and write access in the roster` : undefined;
-    if (refused) { await this.releaseWrite(session); throw new Error(`${refused}; reconnect`); }
+    if (refused) throw new Error(`${refused}; reconnect`);
     if (session.write && !(await this.renewLease(session))) throw new Error("the claims lease was lost, so the files may have changed hands; reconnect to start fresh");
     session.spec = spec!;
-    session.instructions = buildStandingInstructions(this.roster, spec!, { readOnly: !session.write, names: this.names });
+    session.instructions = buildStandingInstructions(policy.roster, spec!, { readOnly: !session.write, names: policy.names });
     if (session.write) await this.checkedMcp(key, policy, session.cwd);
     else {
       if (!this.snapshots.ok) throw new Error(`${key} can't start: ${this.snapshots.reason}`);
@@ -1803,7 +1806,9 @@ export class PostOffice {
     if (session.active) {
       session.stopRequested = session.answering = true;
       // Review 226 C1: a stop that lands after the stopped end was read (containment, write finalize still running) has none to wait for.
-      if (!session.stopRead) session.stopping = true;
+      // Review 235 C1: a late stop with a background task still open resumes the channel below to read the stop_task answer,
+      // so it sets the flag too, and the turn's end pauses the channel again.
+      if (!session.stopRead || session.tasks?.size) session.stopping = true;
       // Review 220: the tasks the channel's stop covers (claude's stop_task); one it did not stop is reported before it returns.
       session.stopAsked = new Set(session.tasks);
       session.refusedTasks?.clear();

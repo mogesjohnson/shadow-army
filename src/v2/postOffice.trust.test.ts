@@ -181,4 +181,36 @@ describe("the trust gate (ARM-7)", () => {
     await expect(t.office.armyTrusted()).rejects.toThrow("held");
     await card(t.office.armyTrusted());
   });
+
+  it("restarts from the roster its own gate accepted, though another gate replaced the shared one meanwhile (F2)", async () => {
+    const t = await folder({ "shadow.config.json": config(), "orchestratorDelegate.md": DELEGATE, "agent.md": "" });
+    const first = await card(t.office.open("scout"));
+    await t.office.trust(first.card, fileHashes(first));
+    await t.office.open("scout");
+    const inner = t.office as unknown as { trusted: () => Promise<unknown>; roster: unknown };
+    const gate = inner.trusted.bind(t.office);
+    // Another open's gate, run while this restart awaits, leaves a roster without scout in the shared field.
+    inner.trusted = async () => { const policy = await gate(); inner.roster = { monarch: { default: "" }, soldiers: new Map(), guide: "", rules: { all: "", perSoldier: new Map() } }; return policy; };
+    t.started[0]!.onEvent({ type: "closed", data: {} });
+    await until(() => t.started.length === 2 || t.events.some((event) => event.type === "down"));
+    expect(t.events.filter((event) => event.type === "down")).toEqual([]);
+    expect(t.started).toHaveLength(2);
+  });
+
+  it("frees a restarted writer's claims when its restart fails after the gate (F3)", async () => {
+    const t = await folder({ "shadow.config.json": config(), "orchestratorDelegate.md": DELEGATE, "agent.md": "" });
+    const first = await card(t.office.open("tank"));
+    await t.office.trust(first.card, fileHashes(first));
+    await t.office.open("tank", { claims: ["src/**"] });
+    const inner = t.office as unknown as { renewLease: () => Promise<boolean>; sessions: Map<string, { write?: { ws: { release(): Promise<void> } } }> };
+    const ws = inner.sessions.get("tank")!.write!.ws, release = ws.release.bind(ws);
+    let released = 0;
+    ws.release = async () => { released++; await release(); };
+    inner.renewLease = async () => false;
+    t.started[0]!.onEvent({ type: "closed", data: {} });
+    await until(() => t.events.some((event) => event.type === "down"));
+    expect(String((t.events.find((event) => event.type === "down")!.data as { reason: string }).reason)).toContain("lease was lost");
+    await until(() => released > 0);
+    expect(t.started).toHaveLength(1);
+  });
 });
