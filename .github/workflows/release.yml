@@ -1,10 +1,13 @@
 name: Release
 
-# Dry run: start this by hand (Actions > Release > Run workflow). It builds the package twice, compares the
-# two builds, checks licenses and advisories (scripts/check-release.mjs, PO-20, M1-AC21) and uploads the
-# result as a workflow artifact. It publishes nothing: the publish job runs only for a pushed `v*` tag.
-# Not tested: macOS (on hold; the package carries no macOS helper yet). Actions are billing-blocked on this
-# private repo, so this file has been checked by review and a YAML parse only.
+# Dry run: start this by hand (Actions > Release > Run workflow). Each system's containment helper is built on a
+# runner of that system (the Windows DLL needs Windows and the .NET SDK, the Linux helpers need their own CPU), then
+# one job puts them together, builds the package twice, compares the two builds, checks licenses and advisories
+# (scripts/check-release.mjs, PO-20, M1-AC21) and uploads the result as a workflow artifact. It publishes nothing:
+# the publish job runs only for a pushed `v*` tag.
+# Not tested: macOS (on hold; the package carries no macOS helper yet, so write-checksums runs without --all and
+# the helper step below checks the four shipped files that exist). Actions were billing-blocked when this was
+# written, so this file has been checked by review and a YAML parse only.
 on:
   push:
     tags: ["v*"]
@@ -18,9 +21,33 @@ permissions:
   contents: read
 
 jobs:
+  helper:
+    name: helper ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: linux-x64, os: ubuntu-24.04, build: "node scripts/build-native.mjs", path: native/linux-x64/sa-contain }
+          - { name: linux-arm64, os: ubuntu-24.04-arm, build: "node scripts/build-native.mjs", path: native/linux-arm64/sa-contain }
+          - { name: windows, os: windows-2025, build: "node scripts/build-native-windows.mjs", path: dist/native/windows/SaContain.dll }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: ${{ matrix.build }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: helper-${{ matrix.name }}
+          path: ${{ matrix.path }}
+          if-no-files-found: error
+
   check:
     name: release check
-    runs-on: ubuntu-latest
+    needs: helper
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
@@ -30,14 +57,32 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npx tsc --noEmit
+      # Each artifact holds one file under its own name; they go back to the paths the package ships them at.
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: helper-*
+          path: helpers
+      - name: Place the helpers
+        run: |
+          mkdir -p native/linux-x64 native/linux-arm64 native/windows
+          cp helpers/helper-linux-x64/sa-contain native/linux-x64/sa-contain
+          cp helpers/helper-linux-arm64/sa-contain native/linux-arm64/sa-contain
+          cp helpers/helper-windows/SaContain.dll native/windows/SaContain.dll
+          chmod +x native/linux-x64/sa-contain native/linux-arm64/sa-contain
+          for f in native/linux-x64/sa-contain native/linux-arm64/sa-contain native/windows/SaContain.dll native/windows/sa-contain.ps1; do
+            test -s "$f" || { echo "missing shipped file $f"; exit 1; }
+          done
       # npm audit exits non-zero when it finds advisories; the check reads the report itself and decides.
       - name: Audit report
         run: npm audit --json > "$RUNNER_TEMP/audit.json" || true
       # The command runs twice, each time with SA_RELEASE_OUT set to a fresh folder; the two folders must match.
+      # `npm run build` is not used: it would rebuild the helper of this runner's own system over the one placed
+      # above. tsc, the checksums of the placed helpers and the bundle are the same steps without it. The
+      # Windows launcher builds only on Windows and is skipped here.
       - name: Reproducibility, licenses and advisories
         run: >
           node scripts/check-release.mjs --out "$RUNNER_TEMP/release" --audit "$RUNNER_TEMP/audit.json"
-          -- sh -c 'npm run build && npm pack --pack-destination "$SA_RELEASE_OUT"'
+          -- sh -c 'npx tsc && node scripts/write-checksums.mjs && node scripts/bundle.mjs && npm pack --pack-destination "$SA_RELEASE_OUT"'
       - uses: actions/upload-artifact@v4
         with:
           name: release-check
@@ -51,7 +96,7 @@ jobs:
     name: publish release
     needs: check
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
       contents: write
@@ -62,18 +107,26 @@ jobs:
         with:
           name: release-check
           path: release
+      # The tag must name the version the package was built with (package.json's version is in the tarball's name).
+      - name: Tag matches the package version
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          test -f "release/build-1/shadow-army-${TAG#v}.tgz" || { echo "no tarball for ${TAG}: $(ls release/build-1)"; exit 1; }
+          test "$(ls release/build-1/*.tgz | wc -l)" = 1
       - name: Build provenance attestation
         uses: actions/attest-build-provenance@v2
         with:
           subject-path: |
             release/build-1/*.tgz
             release/build-1/SHA256SUMS
-      - name: Create the GitHub release
+      # A draft: the owner publishes it after looking at it, so a stray tag never makes a public release.
+      - name: Create the GitHub release (draft)
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
           REPO: ${{ github.repository }}
         run: >
-          gh release create "$TAG" --repo "$REPO" --verify-tag --title "$TAG"
+          gh release create "$TAG" --repo "$REPO" --verify-tag --draft --title "$TAG"
           --notes-file release/release-notes-dependencies.md
           release/build-1/*.tgz release/build-1/SHA256SUMS
