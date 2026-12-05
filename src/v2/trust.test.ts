@@ -6,7 +6,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import {
   accept, gitCommonDir, isAccepted, MAX_ATTEMPTS, mcpServers, normalizeCommonDir, observe, readPolicyFiles, readRecord, recordPath, sha256,
   TrustStoreUnsafe, untrustedFiles,
-  type StoreInspector, type TrustDeps,
+  isPrivateGroup, type AccountDb, type StoreInspector, type TrustDeps,
 } from "./trust.js";
 
 const dirs: string[] = [];
@@ -401,5 +401,99 @@ describe("the store's owner, ACL and link checks (#143 C5)", () => {
     try { await refused(d, folder, /another user can write .*\.shadow-army;/); } finally { await chmod(join(d.home, ".shadow-army"), 0o700); }
     await chmod(record, 0o666);
     await refused(d, folder, /another user can write .*\.json;/);
+  });
+
+  describe("the check is asynchronous and runs once per gate (review 227 C1)", () => {
+    /** An inspector that answers later, clean, and records every path it was asked about. */
+    function counting() {
+      const asked: string[] = [];
+      const inspect: StoreInspector = async (paths) => {
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        asked.push(...paths);
+        return paths.map(() => ({ owner: "owner" as const, writableByOthers: false }));
+      };
+      return { asked, inspect, times: (path: string) => asked.filter((p) => p === path).length };
+    }
+
+    it("awaits an inspector that answers later, and still refuses on its late answer", async () => {
+      const { d, folder } = await trusted();
+      const late: StoreInspector = async (paths) => { await new Promise((resolve) => setTimeout(resolve, 5)); return paths.map(() => ({ owner: "other" as const, writableByOthers: false })); };
+      await refused({ ...d, inspect: late }, folder, /another user owns/);
+      const failing: StoreInspector = async () => { throw new Error("Get-Acl failed"); };
+      await refused({ ...d, inspect: failing }, folder, /can't be checked \(Get-Acl failed\)/);
+    });
+
+    it("checks each store path once within an acceptance, not once per step", async () => {
+      const { d, folder, record } = await trusted();
+      const probe = counting();
+      await writeFile(join(folder, "agent.md"), "changed");
+      const next = await readPolicyFiles(folder);
+      expect((await accept({ ...d, inspect: probe.inspect }, { commonDir: "/r/.git", worktree: folder, shown: untrustedFiles(null, folder, next), current: next })).ok).toBe(true);
+      expect(probe.times(d.home)).toBe(1);
+      expect(probe.times(join(d.home, ".shadow-army", "trust"))).toBe(1);
+      expect(probe.times(record)).toBe(1);
+    });
+
+    it("checks a path again when it changed during the gate, and never reuses a failure", async () => {
+      const { d, folder, record } = await trusted();
+      const probe = counting();
+      const current = await readPolicyFiles(folder);
+      // A rival rewrites the record while this acceptance waits to commit, so the acceptance retries and reads it anew.
+      const rival = async (attempt: number) => { if (attempt === 1) await writeFile(record, (await readFile(record, "utf8")).replace(/\n$/, " \n")); };
+      const result = await accept({ ...d, inspect: probe.inspect, beforeCommit: rival }, { commonDir: "/r/.git", worktree: folder, shown: [{ name: "agent.md", status: "changed", hash: sha256("zz") }], current });
+      expect(result.ok).toBe(true);
+      expect(probe.times(record)).toBe(2);
+      expect(probe.times(d.home)).toBe(1);
+      // Another gate shares nothing with it: a failure leaves no pass behind.
+      const bad: StoreInspector = (paths) => paths.map(() => ({ owner: "owner" as const, writableByOthers: true }));
+      await refused({ ...d, inspect: bad }, folder, /another user can write/);
+      expect((await readRecord({ ...d, inspect: probe.inspect }, "/r/.git"))?.accepted["agent.md"]).toContain(sha256("zz"));
+    });
+  });
+
+  describe("a group-writable store of the owner's private group (review 227 C2)", () => {
+    const passwd = "root:x:0:0::/root:/bin/sh\nme:x:1000:1000::/home/me:/bin/sh\nother:x:1001:1001::/home/other:/bin/sh\n";
+    const db = (group: string, extra = ""): AccountDb => ({ passwd: passwd + extra, group: `root:x:0:\nme:x:1000:${group}\nstaff:x:50:me,other\n` });
+
+    it("judges a private group as the user's primary group, with no other account in it", () => {
+      expect(isPrivateGroup(db(""), 1000, 1000)).toBe(true);
+      expect(isPrivateGroup(db("me"), 1000, 1000)).toBe(true);
+      expect(isPrivateGroup(db("me,other"), 1000, 1000)).toBe(false); // another member
+      expect(isPrivateGroup(db("", "pal:x:1002:1000::/home/pal:/bin/sh\n"), 1000, 1000)).toBe(false); // another account's primary group
+      expect(isPrivateGroup(db(""), 1000, 50)).toBe(false); // a group that is not the primary one
+      expect(isPrivateGroup(db(""), 1000, 0)).toBe(false);
+      expect(isPrivateGroup(db(""), 1005, 1005)).toBe(false); // a user the database doesn't list
+      expect(isPrivateGroup({ passwd: "", group: "" }, 1000, 1000)).toBe(false);
+    });
+
+    /** A store whose own gid and uid this machine's real files give; `accounts` describes them as `group` says. */
+    async function groupWritable(mode: number) {
+      const { d, folder } = await trusted();
+      const uid = process.getuid?.() ?? 0, gid = (await stat(d.home)).gid;
+      const accounts = (members: string, extra = ""): TrustDeps["accounts"] => async () => ({
+        passwd: `me:x:${uid}:${gid}::/home/me:/bin/sh\n${extra}`, group: `me:x:${gid}:${members}\n`,
+      });
+      const real: TrustDeps = { ...d, inspect: undefined, platform: "linux" };
+      for (const path of [d.home, join(d.home, ".shadow-army"), join(d.home, ".shadow-army", "trust"), recordPath(d.home, "/r/.git")]) await chmod(path, mode);
+      return { d: real, folder, accounts };
+    }
+
+    it.skipIf(process.platform === "win32" || process.getuid?.() === 0)("accepts group write by the owner's private group, and refuses it otherwise", async () => {
+      const { d, folder, accounts } = await groupWritable(0o770);
+      expect(await readRecord({ ...d, accounts: accounts("") }, "/r/.git")).not.toBeNull();
+      expect(await readRecord({ ...d, accounts: accounts("me") }, "/r/.git")).not.toBeNull();
+      await refused({ ...d, accounts: accounts("me,other") }, folder, /another user can write/);
+      await refused({ ...d, accounts: accounts("", "pal:x:1999:" + (await stat(d.home)).gid + "::/h:/bin/sh\n") }, folder, /another user can write/);
+      await refused({ ...d, accounts: async () => null }, folder, /another user can write/);
+      await refused({ ...d, accounts: async () => { throw new Error("no passwd"); } }, folder, /can't be checked \(no passwd\)/);
+    });
+
+    it.skipIf(process.platform === "win32" || process.getuid?.() === 0)("refuses other write whatever the group, and a group that is not the owner's own", async () => {
+      const { d, folder, accounts } = await groupWritable(0o772);
+      await refused({ ...d, accounts: accounts("") }, folder, /another user can write/);
+      const other = await groupWritable(0o770);
+      const uid = process.getuid?.() ?? 0;
+      await refused({ ...other.d, accounts: async () => ({ passwd: `me:x:${uid}:${uid + 7777}::/h:/bin/sh\n`, group: "" }) }, other.folder, /another user can write/);
+    });
   });
 });
