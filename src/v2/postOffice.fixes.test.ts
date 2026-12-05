@@ -37,10 +37,12 @@ const roster = makeRoster({
 type Step = (cwd: string) => Promise<TurnResult["status"]>;
 const put = async (dir: string, name: string, body: string) => { await mkdir(dirname(join(dir, name)), { recursive: true }); await writeFile(join(dir, name), body); };
 
+/** ARM-7: each office's own trust home, with no store, so the gate never reads the real one or pays its ACL check. */
+const home = (dir: string) => `${dir}-home`;
 /** Each soldier's channel runs its next scripted step per turn (the w12 probes' shape). */
 async function office(steps: Record<string, Step[]>, onEvent?: (event: OfficeEvent) => void) {
   const repo = makeRepo({ "README.md": "hello\n", "src/a.ts": "a\n", "src/b.ts": "b\n" }); repos.push(repo);
-  const o = await PostOffice.create({ cwd: repo.dir, credential, roster, onEvent, channelFactory: (options: ChannelOptions): NativeChannel => {
+  const o = await PostOffice.create({ cwd: repo.dir, credential, roster, onEvent, trustHome: home(repo.dir), channelFactory: (options: ChannelOptions): NativeChannel => {
     const key = options.cwd.includes("medic") ? "medic" : "tank";
     return { async send() { return { status: await steps[key]!.shift()!(options.cwd), text: "done", refusal: false }; },
       async interrupt() {}, async respondApproval() {}, async close() {} };
@@ -245,7 +247,7 @@ describe("post office fixes from the M1a pre-review", () => {
     vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
     const repo = makeRepo({ "README.md": "hello\n", "src/a.ts": "a\n" }); repos.push(repo);
     let fail = true;
-    const o = await PostOffice.create({ cwd: repo.dir, credential, roster, channelFactory: (): NativeChannel => {
+    const o = await PostOffice.create({ cwd: repo.dir, credential, roster, trustHome: home(repo.dir), channelFactory: (): NativeChannel => {
       if (fail) throw new Error("factory failed");
       return { async send() { return { status: "completed", text: "done", refusal: false }; }, async interrupt() {}, async respondApproval() {}, async close() {} };
     } }); offices.push(o);
@@ -311,7 +313,7 @@ describe("W11-3: crash restarts (PO-1)", () => {
     const repo = makeRepo(); repos.push(repo);
     const channels: ChannelOptions[] = [];
     const events: (OfficeEvent & { at: number })[] = [];
-    const o = await PostOffice.create({ cwd: repo.dir, credential, roster: makeRoster({ scout: { cli: "claude", model: "synthetic", roles: ["review"], write: false } }),
+    const o = await PostOffice.create({ cwd: repo.dir, credential, trustHome: home(repo.dir), roster: makeRoster({ scout: { cli: "claude", model: "synthetic", roles: ["review"], write: false } }),
       restartDelaysMs: delays, onEvent: (event) => events.push({ ...event, at: performance.now() }), channelFactory: (options): NativeChannel => {
         channels.push(options);
         return { async send(text) { return { status: "completed", text, refusal: false }; }, async interrupt() {}, async respondApproval() {}, async close() {} };
