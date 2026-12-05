@@ -211,6 +211,10 @@ export class ClaudeChannel implements NativeChannel {
   private readonly ready: Promise<void>;
   private readonly controls = new Map<string, { resolve: (frame: Frame) => void; reject: (error: Error) => void; timer: NodeJS.Timeout }>();
   private readonly approvals = new Set<string>();
+  /** PO-8: background tasks from `task_started` until their `task_notification`; ids already ended; ids with a `stop_task` pending. */
+  private readonly tasks = new Set<string>();
+  private readonly endedTasks = new Set<string>();
+  private readonly stoppingTasks = new Set<string>();
   private readonly decoder = new StringDecoder("utf8");
   private buffer = "";
   private current?: PendingTurn;
@@ -430,6 +434,11 @@ export class ClaudeChannel implements NativeChannel {
     }
     const turn = this.current;
     if (frame.type === "system" && frame.subtype === "init") { this.init(frame); return; }
+    if (frame.type === "system" && typeof frame.task_id === "string") {
+      // A notification before its start (out of order) keeps that start from opening the task.
+      if (frame.subtype === "task_started" && !this.endedTasks.has(frame.task_id)) this.tasks.add(frame.task_id);
+      if (frame.subtype === "task_notification") { this.endedTasks.add(frame.task_id); this.tasks.delete(frame.task_id); this.stoppingTasks.delete(frame.task_id); }
+    }
     if (frame.type === "system" && frame.subtype === "api_retry") {
       // CH-2: the CLI is backing off. A notice, not an error; the turn goes on.
       this.emit("retry", { attempt: number(frame.attempt), maxRetries: number(frame.max_retries), retryDelayMs: number(frame.retry_delay_ms), errorStatus: frame.error_status, error: frame.error } satisfies RetryNotice);
@@ -725,14 +734,34 @@ export class ClaudeChannel implements NativeChannel {
 
   async interrupt(): Promise<void> {
     await this.ready;
+    if (this.closed) return;
+    // PO-8, MSG-9: the native interrupt ends only the turn, and a turn held for its background work has ended already.
+    this.stopTasks();
     const turn = this.current;
-    if (!turn || this.closed || turn.stopped) return;
+    if (!turn || turn.stopped) return;
     turn.stopped = true;
     // The native interrupt cancels its requests; dropping local ids prevents stale owner answers.
     this.approvals.clear();
     this.stopTimer = setTimeout(() => { void this.failTransport("Claude did not end the turn within 30 seconds of stop"); }, this.options.interruptTimeoutMs ?? 30_000);
     this.stopTimer.unref();
     await this.write({ type: "control_request", request_id: randomUUID(), request: { subtype: "interrupt" } });
+  }
+
+  /**
+   * PO-8: claude's own `stop_task` for each open background task; its `task_notification` is its end, and the session
+   * stays open. A refused or unanswered request is reported naming the task, which stays open; the next stop asks again.
+   */
+  private stopTasks(): void {
+    for (const id of this.tasks) {
+      if (this.stoppingTasks.has(id)) continue;
+      this.stoppingTasks.add(id);
+      void this.control({ subtype: "stop_task", task_id: id }).catch((error: unknown) => {
+        this.stoppingTasks.delete(id);
+        // It ended on its own meanwhile, or the CLI's process is gone and took it along.
+        if (this.closed || !this.tasks.has(id)) return;
+        this.emit("error", { kind: "other", message: `Claude did not stop background task ${id} (${error instanceof Error ? error.message : String(error)}); it is still running` } satisfies NativeError);
+      });
+    }
   }
 
   async respondApproval(requestId: string, response: unknown): Promise<void> {
