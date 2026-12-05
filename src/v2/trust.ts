@@ -46,13 +46,49 @@ export class TrustStoreUnsafe extends Error {
 const realIo = { link, readFile, rename, rm, writeFile };
 type TrustIo = typeof realIo;
 
+/** The one hash format the store writes: `sha256()`'s lower-case hex digest. Anything else in a record is not a hash it made. */
+const HASH = /^[0-9a-f]{64}$/;
+const isHash = (value: unknown): value is string => typeof value === "string" && HASH.test(value);
+
+// Hashes are read loosely and sorted by `readAccepted` and `readWorktrees` afterwards, so one hand-edited entry costs only itself: a record
+// is not thrown away whole for it, and no entry that isn't a real hash is ever kept as consent.
 const recordSchema = z.object({
   version: z.literal(1),
   commonDir: z.string(),
-  accepted: z.record(z.string(), z.array(z.string())),
-  worktrees: z.record(z.string(), z.record(z.string(), z.string())),
+  accepted: z.record(z.string(), z.unknown()),
+  worktrees: z.record(z.string(), z.unknown()),
 });
-export type TrustRecord = z.infer<typeof recordSchema>;
+type Hashes<T> = { value: T; dropped: number };
+/** `accepted` as the store writes it: policy file name to a list of hashes. A non-list value, or a non-hash in a list, is dropped. */
+function readAccepted(value: Record<string, unknown>): Hashes<Record<string, string[]>> {
+  let dropped = 0;
+  const entries = Object.entries(value).map(([name, list]): [string, string[]] => {
+    const items = Array.isArray(list) ? list : [];
+    const kept = items.filter(isHash);
+    dropped += (Array.isArray(list) ? items.length : 1) - kept.length;
+    return [name, kept];
+  });
+  return { value: Object.fromEntries(entries.filter(([, kept]) => kept.length > 0)), dropped };
+}
+/** `worktrees` as the store writes it: working tree to its last-trusted hash per file. A non-hash is dropped (a file's absence asks nothing: it runs no code). */
+function readWorktrees(value: Record<string, unknown>): Hashes<Record<string, Record<string, string>>> {
+  let dropped = 0;
+  const trees: [string, Record<string, string>][] = [];
+  for (const [tree, list] of Object.entries(value)) {
+    if (list === null || typeof list !== "object" || Array.isArray(list)) { dropped++; continue; }
+    const files = Object.entries(list);
+    const kept = files.filter((file): file is [string, string] => isHash(file[1]));
+    dropped += files.length - kept.length;
+    trees.push([tree, Object.fromEntries(kept)]);
+  }
+  return { value: Object.fromEntries(trees), dropped };
+}
+export interface TrustRecord {
+  version: 1;
+  commonDir: string;
+  accepted: Record<string, string[]>;
+  worktrees: Record<string, Record<string, string>>;
+}
 
 export const MAX_ATTEMPTS = 5;
 export function sha256(bytes: Buffer | string): string {
@@ -241,7 +277,12 @@ async function load(deps: TrustDeps, commonDir: string, gate: Gate): Promise<Loa
     note(deps, `trust record ${path} can't be parsed; it counts as none`);
     return { record: null, raw };
   }
-  return { record: result.data, raw };
+  const accepted = readAccepted(result.data.accepted);
+  const worktrees = readWorktrees(result.data.worktrees);
+  if (accepted.dropped + worktrees.dropped > 0) {
+    note(deps, `trust record ${path} holds ${accepted.dropped + worktrees.dropped} entries that are not sha-256 hashes; they count as untrusted`);
+  }
+  return { record: { version: 1, commonDir: result.data.commonDir, accepted: accepted.value, worktrees: worktrees.value }, raw };
 }
 
 /** The record, or null when there is none or it can't be read or parsed. Throws TrustStoreUnsafe when the store fails its checks. */
