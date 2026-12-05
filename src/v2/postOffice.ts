@@ -12,6 +12,7 @@ import { Locks } from "../workspace/locks.js";
 import { ensureShadowRoot, openWriteSession, type SessionGit, type WriteSession } from "../workspace/session.js";
 import { HarnessGit, HarnessGitHeld, type GitResult } from "./git/harness.js";
 import { HarnessHold, type GitRepo } from "./git/hold.js";
+import { requireGit } from "./git/version.js";
 import { beginTurn, discardWrites, findWrites, FOLDER_FILE, openSnapshot, realish, removeInside, snapshotSubfolder, validateSnapshotRoot, within, type FolderFacts, type GitFactory, type RunGit, type Snapshot, type TurnStart } from "./snapshot.js";
 import { platformInspect } from "./winAcl.js";
 import type { ChannelEvent, ChannelFactory, NativeChannel, RetryNotice, TurnResult, WriteOutcome } from "./channel.js";
@@ -609,6 +610,8 @@ export class PostOffice {
   /** The office before PO-1's recovery: it changes nothing an earlier post office left, so a caller that loses the folder lock touched none of it. */
   static async prepare(options: OfficeOptions): Promise<PostOffice> {
     if (!/^[a-f0-9]{64}$/i.test(options.credential)) throw new Error("post office requires a credential of 32 random bytes");
+    // Review 244 C2: an older git fails once at start, naming both versions, not later at each soldier.
+    if (!options.gitFactory) await requireGit(MIN_GIT_ATTR_SOURCE);
     const found = findRepo(options.cwd);
     // WSP-10: an empty hooks folder Shadow Army keeps; PATH may not name the folder or the snapshots.
     const hooksDir = join(found.workTree, ".shadow", "v2", "hooks");
