@@ -36,8 +36,10 @@ export const TRUST_WAIT = "the army waits for you to trust this folder's Shadow 
 export class TrustNeeded extends Error {
   constructor(readonly answer: TrustAnswer) { super(`nothing was started: ${TRUST_WAIT}`); }
 }
+/** F6: a restart's gate that could not run (the trust store unreadable, unsafe or busy): held for the next use, never down. */
+class GateFailed extends Error {}
 /** The card as shown (C4): its identity, rows and the hashes an acceptance must name, fixed when it is made. */
-interface TrustCard { id: string; print: string; shown: Untrusted[]; current: { name: PolicyFile; hash: string }[]; hashes: string[]; rows: TrustRow[] }
+interface TrustCard { id: string; print: string; folder: boolean; shown: Untrusted[]; current: { name: PolicyFile; hash: string }[]; hashes: string[]; rows: TrustRow[] }
 /** A gate's outcome: the record and the bytes it checked, and the roster parsed from those same bytes (C1). */
 interface Trusted { commonDir: string; record: TrustRecord | null; files: PolicyFileRead[]; roster: Roster; names: ReadonlyMap<string, string> }
 
@@ -73,6 +75,11 @@ function aboveSupervised(bytes: Buffer): TrustRow[] {
   if (!soldiers || typeof soldiers !== "object") return [];
   return Object.entries(soldiers as Record<string, { cli?: unknown; model?: unknown; autonomy?: unknown } | null>).flatMap(([key, one]) =>
     one?.autonomy !== undefined && one.autonomy !== "supervised" ? [{ kind: "soldier" as const, name: shadowName(key), cli: String(one.cli), model: String(one.model), autonomy: String(one.autonomy) }] : []);
+}
+/** F10: the most rows of one kind (soldiers, servers) a card lists; the last place says how many more the file holds. */
+const CARD_ROWS = 20;
+function capped<T extends TrustRow>(rows: T[], more: (count: number) => T): T[] {
+  return rows.length > CARD_ROWS ? [...rows.slice(0, CARD_ROWS - 1), more(rows.length - CARD_ROWS + 1)] : rows;
 }
 const EMPTY_ROSTER: Roster = { monarch: { default: "" }, soldiers: new Map(), guide: "", rules: { all: "", perSoldier: new Map() } };
 
@@ -256,8 +263,8 @@ interface Session {
   answering?: boolean;
   stopAsked?: Set<string>;
   refusedTasks?: Map<string, string>;
-  /** ARM-7 (#143 C6): the card a restart met; the next owner use gets it, never the old channel. */
-  trustWait?: TrustNeeded;
+  /** ARM-7 (#143 C6): the card a restart met, or (F6) why its gate could not run; the next owner use tries again or gets it. */
+  trustWait?: TrustNeeded | GateFailed;
 }
 
 /** The owner's one-line notice for a CLI backing off before an API retry. */
@@ -377,6 +384,8 @@ export class PostOffice {
   private card?: TrustCard;
   /** Review 231 C1: every soldier that has met the current card, in the order they did; the card event names them all. */
   private cardSoldiers: string[] = [];
+  /** F5: counts acceptances, so a restart whose gate ran across one tries again instead of waiting on the card it met. */
+  private accepts = 0;
   private commonDir?: Promise<string>;
   private readonly logs: SessionLogs;
   private readonly sessions = new Map<string, Session>();
@@ -891,6 +900,10 @@ export class PostOffice {
     });
     const untrusted = untrustedFiles(record, worktree, files);
     if (untrusted.length) throw this.raiseCard(record, untrusted, files);
+    // F7: a card whose gate now passes accepts nothing more: the folder's once its files are accepted (or put back), a
+    // checkout's `.mcp.json` once its bytes were accepted elsewhere.
+    const card = this.card;
+    if (card && (card.folder || card.shown.every((file) => !!file.hash && isAccepted(record, file.name, file.hash)))) { this.card = undefined; this.cardSoldiers = []; }
     const loaded = this.options.roster ? { roster: this.roster, names: this.names } : rosterFromFiles(files);
     const listed = record?.worktrees[worktree] ?? {};
     if (files.some((file) => listed[file.name] !== file.hash)) {
@@ -913,14 +926,19 @@ export class PostOffice {
     const rows: TrustRow[] = shown.map((file) => ({ kind: "file", name: file.name, state: file.status, hash: file.hash ?? "" }));
     const bytesOf = (name: PolicyFile) => shown.some((file) => file.name === name && file.status !== "gone") ? current.find((file) => file.name === name)?.bytes : undefined;
     const config = soldier ? undefined : bytesOf("shadow.config.json");
-    if (config) rows.push(...aboveSupervised(config));
+    // F10: every server stays counted, but the card lists at most CARD_ROWS of each kind, `full` soldiers and remote servers
+    // first so the cap never hides them before others, and a secret in a command line or URL is redacted.
+    const first = <T>(list: T[], up: (one: T) => boolean) => [...list.filter(up), ...list.filter((one) => !up(one))];
+    if (config) rows.push(...capped(first(aboveSupervised(config), (row) => row.kind === "soldier" && row.autonomy === "full"), (count) => ({ kind: "soldier", name: `+${count} more`, cli: "-", model: "-", autonomy: "see shadow.config.json" })));
     const servers = mcp ?? bytesOf(".mcp.json");
-    if (servers) rows.push(...mcpServers(servers).map((server) => ({ kind: "server" as const, file: ".mcp.json", name: server.name, target: server.target })));
+    const clean = (text: string) => String(redact(text, this.secrets));
+    if (servers) rows.push(...capped(first(mcpServers(servers), (server) => /^[a-z][a-z0-9+.-]*:\/\//i.test(server.target)).map((server) => ({ kind: "server" as const, file: ".mcp.json", name: clean(server.name), target: clean(server.target) })),
+      (count) => ({ kind: "server", file: ".mcp.json", name: `+${count} more`, target: "see .mcp.json; its hash covers them" })));
     const fixed = { shown, current: current.map(({ name, hash }) => ({ name, hash })), hashes: rows.flatMap((row) => row.kind === "file" ? [row.hash] : []), rows };
     const print = JSON.stringify(fixed);
     const named = (list: TrustRow[]) => soldier ? list.map((row) => row.kind === "file" ? { ...row, soldier } : row) : list;
     const fresh = this.card?.print !== print;
-    if (fresh) { this.card = Object.freeze({ id: randomUUID(), print, ...fixed }); this.cardSoldiers = []; }
+    if (fresh) { this.card = Object.freeze({ id: randomUUID(), print, folder: !soldier, ...fixed }); this.cardSoldiers = []; }
     const shownCard = this.card!;
     const joined = !!soldier && !this.cardSoldiers.includes(soldier);
     if (joined) this.cardSoldiers.push(soldier);
@@ -947,6 +965,7 @@ export class PostOffice {
     const result = await accept(this.trustDeps(), { commonDir: await this.repoKey(), worktree: slashKey(this.root), shown: shown.shown, current: shown.current });
     if (!result.ok) throw new Error(`nothing was accepted: ${result.reason}`);
     if (this.card === shown) this.card = undefined;
+    this.accepts++;
     this.record({ type: "trust_accepted", data: { card: shown.id, hashes: shown.hashes } });
     for (const session of this.sessions.values()) if (session.trustWait) this.restart(session, true);
     return { ok: true };
@@ -1073,14 +1092,14 @@ export class PostOffice {
     await this.recover();
     // ARM-7: nothing opens, and no snapshot or worktree is made, while a policy file is untrusted.
     const policy = await this.trusted();
-    const spec = this.roster.soldiers.get(key);
+    const spec = policy.roster.soldiers.get(key);
     if (!spec) throw new Error(`unknown soldier ${key}`);
     if (spec.cli !== "claude") throw new Error(`${key}: ${spec.cli} live channels are not implemented in M1`);
     // Hard rule: writes need the build role and a soldier the roster lets write. Nothing starts otherwise.
     if (claims?.length && (!spec.write || !spec.roles.includes("build"))) throw new Error(`${key} cannot write: claims need the build role and write access in the roster`);
     // SI-3: the size refusal comes first, so nothing is allocated for a soldier that cannot open, and the log keeps the count and section.
     let instructions: string;
-    try { instructions = buildStandingInstructions(this.roster, spec, { readOnly: !claims?.length, names: this.names }); }
+    try { instructions = buildStandingInstructions(policy.roster, spec, { readOnly: !claims?.length, names: policy.names }); }
     catch (error) {
       if (error instanceof InstructionsTooLargeError) this.record({ soldier: key, type: "refused", data: { reason: "standing instructions too large", estimate: error.estimate, limit: MAX_INSTRUCTION_TOKENS, section: `## ${key}`, message: error.message } });
       throw error;
@@ -1469,16 +1488,24 @@ export class PostOffice {
         session.restarts = session.crashes.length;
       }
       session.trustWait = undefined;
-      try { await this.reopen(session); } catch (error) {
-        if (!(error instanceof TrustNeeded)) throw error;
-        // C6: the card itself is kept for the next owner use; nothing of the old generation serves it.
-        session.trustWait = error;
-        const key = session.spec.key;
-        this.record({ soldier: key, type: "trust_wait", data: { line: `${this.names.get(key) ?? key} not restarted: ${TRUST_WAIT}` } }, session);
+      for (;;) {
+        const accepts = this.accepts;
+        try { await this.reopen(session); } catch (error) {
+          if (!(error instanceof TrustNeeded) && !(error instanceof GateFailed)) throw error;
+          // F5: an acceptance made while this gate ran may cover the card it met, and no trust() call will restart it again.
+          if (error instanceof TrustNeeded && accepts !== this.accepts && !this.closed && !session.down) continue;
+          // C6: the card itself is kept for the next owner use; nothing of the old generation serves it. F6: so is a gate that failed.
+          session.trustWait = error;
+          const key = session.spec.key, why = error instanceof TrustNeeded ? TRUST_WAIT : `${error.message}; the next use tries again`;
+          this.record({ soldier: key, type: "trust_wait", data: { line: `${this.names.get(key) ?? key} not restarted: ${why}` } }, session);
+        }
+        break;
       }
-    })().catch((error: unknown) => {
+    })().catch(async (error: unknown) => {
       session.down = true;
       this.record({ soldier: session.spec.key, type: "down", data: { reason: String(error) } }, session);
+      // F3: a restart that fails after the gate (a revoked role, a lost lease, instructions too large) frees its claims.
+      await this.releaseWrite(session).catch(() => {});
     }).finally(() => {
       session.restart = undefined;
       if (session.restartPending && !session.trustWait && !session.active && !session.down && !this.closed) this.restart(session);
@@ -1498,15 +1525,18 @@ export class PostOffice {
       // Removed, so no longer this session's: a failed open below leaves nothing for reconnect to remove again.
       session.snapshot = undefined;
     }
-    const policy = await this.trusted();
-    const spec = this.roster.soldiers.get(key);
+    const policy = await this.trusted().catch((error: unknown) => {
+      throw error instanceof TrustNeeded ? error : new GateFailed(error instanceof Error ? error.message : String(error));
+    });
+    // F2: the roster this gate accepted, not the shared one, which another open's gate may replace during the awaits below.
+    const spec = policy.roster.soldiers.get(key);
     const refused = !spec ? `${key} is no longer in the roster`
       : spec.cli !== "claude" ? `${key}: ${spec.cli} live channels are not implemented in M1`
       : session.write && (!spec.write || !spec.roles.includes("build")) ? `${key} cannot write any more: claims need the build role and write access in the roster` : undefined;
-    if (refused) { await this.releaseWrite(session); throw new Error(`${refused}; reconnect`); }
+    if (refused) throw new Error(`${refused}; reconnect`);
     if (session.write && !(await this.renewLease(session))) throw new Error("the claims lease was lost, so the files may have changed hands; reconnect to start fresh");
     session.spec = spec!;
-    session.instructions = buildStandingInstructions(this.roster, spec!, { readOnly: !session.write, names: this.names });
+    session.instructions = buildStandingInstructions(policy.roster, spec!, { readOnly: !session.write, names: policy.names });
     if (session.write) await this.checkedMcp(key, policy, session.cwd);
     else {
       if (!this.snapshots.ok) throw new Error(`${key} can't start: ${this.snapshots.reason}`);
@@ -1803,7 +1833,9 @@ export class PostOffice {
     if (session.active) {
       session.stopRequested = session.answering = true;
       // Review 226 C1: a stop that lands after the stopped end was read (containment, write finalize still running) has none to wait for.
-      if (!session.stopRead) session.stopping = true;
+      // Review 235 C1: a late stop with a background task still open resumes the channel below to read the stop_task answer,
+      // so it sets the flag too, and the turn's end pauses the channel again.
+      if (!session.stopRead || session.tasks?.size) session.stopping = true;
       // Review 220: the tasks the channel's stop covers (claude's stop_task); one it did not stop is reported before it returns.
       session.stopAsked = new Set(session.tasks);
       session.refusedTasks?.clear();

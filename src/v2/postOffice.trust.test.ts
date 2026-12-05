@@ -181,4 +181,109 @@ describe("the trust gate (ARM-7)", () => {
     await expect(t.office.armyTrusted()).rejects.toThrow("held");
     await card(t.office.armyTrusted());
   });
+
+  it("restarts from the roster its own gate accepted, though another gate replaced the shared one meanwhile (F2)", async () => {
+    const t = await folder({ "shadow.config.json": config(), "orchestratorDelegate.md": DELEGATE, "agent.md": "" });
+    const first = await card(t.office.open("scout"));
+    await t.office.trust(first.card, fileHashes(first));
+    await t.office.open("scout");
+    const inner = t.office as unknown as { trusted: () => Promise<unknown>; roster: unknown };
+    const gate = inner.trusted.bind(t.office);
+    // Another open's gate, run while this restart awaits, leaves a roster without scout in the shared field.
+    inner.trusted = async () => { const policy = await gate(); inner.roster = { monarch: { default: "" }, soldiers: new Map(), guide: "", rules: { all: "", perSoldier: new Map() } }; return policy; };
+    t.started[0]!.onEvent({ type: "closed", data: {} });
+    await until(() => t.started.length === 2 || t.events.some((event) => event.type === "down"));
+    expect(t.events.filter((event) => event.type === "down")).toEqual([]);
+    expect(t.started).toHaveLength(2);
+  });
+
+  it("frees a restarted writer's claims when its restart fails after the gate (F3)", async () => {
+    const t = await folder({ "shadow.config.json": config(), "orchestratorDelegate.md": DELEGATE, "agent.md": "" });
+    const first = await card(t.office.open("tank"));
+    await t.office.trust(first.card, fileHashes(first));
+    await t.office.open("tank", { claims: ["src/**"] });
+    const inner = t.office as unknown as { renewLease: () => Promise<boolean>; sessions: Map<string, { write?: { ws: { release(): Promise<void> } } }> };
+    const ws = inner.sessions.get("tank")!.write!.ws, release = ws.release.bind(ws);
+    let released = 0;
+    ws.release = async () => { released++; await release(); };
+    inner.renewLease = async () => false;
+    t.started[0]!.onEvent({ type: "closed", data: {} });
+    await until(() => t.events.some((event) => event.type === "down"));
+    expect(String((t.events.find((event) => event.type === "down")!.data as { reason: string }).reason)).toContain("lease was lost");
+    await until(() => released > 0);
+    expect(t.started).toHaveLength(1);
+  });
+
+  it("retries a restart whose gate met the card while the owner accepted it (F5)", async () => {
+    const t = await folder({ "shadow.config.json": config(), "orchestratorDelegate.md": DELEGATE, "agent.md": "" });
+    const first = await card(t.office.open("scout"));
+    await t.office.trust(first.card, fileHashes(first));
+    await t.office.open("scout");
+    const inner = t.office as unknown as { trusted: () => Promise<unknown> };
+    const gate = inner.trusted.bind(t.office);
+    let reached!: () => void, release!: () => void;
+    const met = new Promise<void>((done) => { reached = done; }), held = new Promise<void>((done) => { release = done; });
+    // The restart's gate meets the card, then the owner's acceptance lands before the restart records its wait.
+    inner.trusted = async () => { try { return await gate(); } catch (error) { inner.trusted = gate; reached(); await held; throw error; } };
+    await writeFile(join(t.repo.dir, "shadow.config.json"), config("auto"));
+    t.started[0]!.onEvent({ type: "closed", data: {} });
+    await met;
+    const shown = t.events.filter((event) => event.type === "trust_card").at(-1)!.data as { card: string; rows: Array<{ kind: string; hash?: string }> };
+    await t.office.trust(shown.card, fileHashes(shown));
+    release();
+    await until(() => t.started.length === 2);
+    expect(t.started[1]!.autonomy).toBe("auto");
+  });
+
+  it("holds a restart whose trust store can't be read for the owner's next use, which tries again, instead of taking it down (F6)", async () => {
+    const t = await folder({ "shadow.config.json": config(), "orchestratorDelegate.md": DELEGATE, "agent.md": "" });
+    const first = await card(t.office.open("scout"));
+    await t.office.trust(first.card, fileHashes(first));
+    await t.office.open("scout");
+    const inner = t.office as unknown as { trusted: () => Promise<unknown> };
+    const gate = inner.trusted.bind(t.office);
+    inner.trusted = async () => { inner.trusted = gate; throw new Error("the trust store is busy"); };
+    t.started[0]!.onEvent({ type: "closed", data: {} });
+    await until(() => t.events.some((event) => event.type === "trust_wait" || event.type === "down"));
+    expect(t.events.filter((event) => event.type === "down")).toEqual([]);
+    expect(JSON.stringify(t.events.find((event) => event.type === "trust_wait")!.data)).toContain("the trust store is busy; the next use tries again");
+    expect(t.started).toHaveLength(1);
+    expect((await t.office.send("scout", "hello")).status).toBe("completed");
+    expect(t.started).toHaveLength(2);
+  });
+
+  it("refuses a card once its gate passes, so a file put back can't be accepted from it (F7)", async () => {
+    const t = await folder({ "shadow.config.json": config(), "orchestratorDelegate.md": DELEGATE, "agent.md": "" });
+    const first = await card(t.office.open("scout"));
+    await t.office.trust(first.card, fileHashes(first));
+    await t.office.open("scout");
+    await t.office.closeSession("scout");
+    await writeFile(join(t.repo.dir, "shadow.config.json"), config("full"));
+    const stale = await card(t.office.open("scout"));
+    await writeFile(join(t.repo.dir, "shadow.config.json"), config());
+    await t.office.open("scout");
+    await expect(t.office.trust(stale.card, fileHashes(stale))).rejects.toThrow("no longer the one waiting");
+    expect((await accepted(t.home, t.repo.dir))!.accepted["shadow.config.json"]).toEqual([sha256(config())]);
+  });
+
+  it("lists at most 20 soldiers and 20 servers on a card, the last saying how many more, with secrets redacted (F10)", async () => {
+    const servers: Record<string, unknown> = {};
+    for (let at = 0; at < 29; at++) servers[`tool${at}`] = { command: "node", args: [`s${at}.js`] };
+    servers.remote = { url: "https://bot:hunter2secret@example.com/mcp" };
+    // The last soldier is the one set to full: it is listed first, so the cap never hides it.
+    const soldiers = Object.fromEntries(Array.from({ length: 25 }, (_, at) => [`s${at}`, { cli: "claude", model: "m", autonomy: at === 24 ? "full" : "auto" }]));
+    const t = await folder({ "shadow.config.json": JSON.stringify({ soldiers }), "orchestratorDelegate.md": DELEGATE, "agent.md": "", ".mcp.json": JSON.stringify({ mcpServers: servers }) });
+    const shown = await card(t.office.open("scout"));
+    const of = (kind: string) => shown.rows.filter((row) => row.kind === kind) as Array<{ name: string; target?: string }>;
+    expect(of("soldier")).toHaveLength(20);
+    expect(of("soldier").at(-1)!.name).toBe("+6 more");
+    expect(of("soldier")[0]!.name).toBe("s24");
+    expect(of("server")).toHaveLength(20);
+    expect(of("server").at(-1)!.name).toBe("+11 more");
+    expect([of("server")[0]!.name, of("server")[0]!.target]).toEqual(["remote", expect.stringContaining("example.com/mcp")]);
+    expect(JSON.stringify(shown.rows)).not.toContain("hunter2secret");
+    // The hashes still cover every server: accepting the capped card trusts the whole file.
+    await t.office.trust(shown.card, fileHashes(shown));
+    expect((await accepted(t.home, t.repo.dir))!.accepted[".mcp.json"]).toEqual([sha256(JSON.stringify({ mcpServers: servers }))]);
+  });
 });
