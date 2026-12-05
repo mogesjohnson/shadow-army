@@ -19,10 +19,11 @@ orch-95 merged #205, #206, #207, #208, #209, #211.
 ## Running
 
 - **w451-git-version-resolve** (`83fc87e2`, Sonnet high): fixing #210 (git 2.41 check, head `85a5264`) on its own branch `claude/63-git-minimum`: review 248 C1 (the version check runs bare `git`, which on Windows can start a `git.exe` from the checkout; must use `resolveGit`'s absolute git) and C2 (bounded retry for a cold git). Brief `w451-git-version-resolve.md`. When it reports: review file 251 (round 2, new commits only), reviewer, merge.
-- **r452-review212** (`57b7dc40`, Sonnet low): review 250 of #212 (`fc8df20`, `src/v21/live/fold.ts`: a later `down` replaces the trust line, clip 60). No blocking finding → merge.
+- **r452-review212** reported; orch-95 merged #212. Its tab may still be open: close it.
 
 ## Queue
 
+0. Review 250 C4 (P2): the snapshot path `src/v21/live/fold.ts:110` still keeps a stale trust line for a down soldier; small Sonnet fix in `fold.ts` + test.
 1. Backlog: 3-4 stop tests time out under load on main (reviews 235, 239); postOffice.trust.test 1/18 load flake (reviews 244, 247). A worker could raise those timeouts or find the slow path.
 2. M2, once the owner answers #199.
 
