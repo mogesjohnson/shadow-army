@@ -42,6 +42,23 @@ describe("T5 summary", () => {
     expect(line).toContain("cleanup failed");
     expect(line).not.toContain("applied ✓");
   });
+  it("a cleanup failure on a turn that was not applied is still a warning, never a clean label", () => {
+    const cleanup = "the temporary patch folder C:/tmp/sa-apply-2 could not be removed: EBUSY";
+    const refused = { ...WRITE, apply: { applied: false, reason: "your folder has edits to a.ts", clashes: ["a.ts"], cleanup } };
+    const s = run([[withWrite("iron", refused), 1]]);
+    expect(view(s).summary!.applied).toMatch(/^not applied: your folder has edits to a\.ts; ⚠ cleanup left behind: .*sa-apply-2.*EBUSY/);
+    const line = view(s).summary!.worktrees[0]!.line;
+    expect(line).toBe("2 files on shadow/iron · not applied, ⚠ cleanup failed");
+  });
+  it("a cleanup failure on a turn that may still be changed keeps the may-still-be-changed label", () => {
+    const cleanup = "the temporary patch folder C:/tmp/sa-apply-3 could not be removed: EBUSY";
+    const left = { ...WRITE, apply: { applied: false, reason: "git failed", clashes: [], left: ["a.ts"], cleanup } };
+    const s = run([[withWrite("iron", left), 1]]);
+    expect(view(s).summary!.applied).toMatch(/NOT cleanly applied, may still be changed: a\.ts; .*; ⚠ cleanup left behind: .*sa-apply-3/);
+    const line = view(s).summary!.worktrees[0]!.line;
+    expect(line).toBe("2 files on shadow/iron · folder may be changed, ⚠ cleanup failed");
+    expect(line).not.toContain("applied ✓");
+  });
   it("a log failure after the apply is shown", () => {
     const s = run([[withWrite("iron", WRITE, { logFailure: "disk full" }), 1]]);
     expect(view(s).summary!.applied).toMatch(/log failed: disk full/);
