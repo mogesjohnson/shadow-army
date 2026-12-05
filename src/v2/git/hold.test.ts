@@ -1,11 +1,12 @@
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { PassThrough } from "node:stream";
 import { afterEach, describe, expect, it } from "vitest";
 import { HarnessGit, HarnessGitHeld, HarnessGitTimeout, LIMIT_MS } from "./harness.js";
-import { changedFiles, HarnessHold, withConfig, type GitRepo, type GitRunner, type HoldEvent } from "./hold.js";
+import { changedFiles, HarnessHold, indexHoldsNoGitlink, readState, withConfig, type GitRepo, type GitRunner, type HoldEvent } from "./hold.js";
 import { addSubmodule, createFakeClock, createHostileRepo, plainGit, plantChange, type HostileRepo } from "./hostileRepo.testutil.js";
 
 const folders: string[] = [];
@@ -1243,5 +1244,144 @@ describe("a check reads files, not git, while what git read is unchanged", () =>
       expect(await hold.check()).toMatchObject({ held: true });
       expect(calls.some((call) => call.startsWith("config --list"))).toBe(true);
     }
+  }, 60_000);
+});
+
+describe("a check spawns git only where the index or a shared file needs it (w432)", () => {
+  /** A hold with reuse on, its scan's `ls-files` calls counted. */
+  function listing() {
+    const ctx = setup(), listed: string[] = [];
+    const hold = ctx.open((_, runner) => ({ run: (args, ...rest) => { if (args[0] === "ls-files") listed.push(args.join(" ")); return runner.run(args, ...rest); } }), true);
+    return { ...ctx, hold, listed };
+  }
+
+  it("runs no ls-files for an index with no gitlink, and still follows one added later", async () => {
+    const { repo, hold, listed } = listing();
+    expect(await hold.start()).toEqual({ held: false });
+    expect(await hold.check()).toEqual({ held: false });
+    expect(listed).toEqual([]);
+    const folder = addSubmodule(repo, "sub");
+    const added = await hold.check();
+    expect(added.held && added.files).toContain("sub/.git/config");
+    expect(listed.length).toBeGreaterThan(0);
+    await hold.accept();
+    appendFileSync(join(folder, ".git", "config"), filter);
+    expect(await hold.check()).toMatchObject({ held: true, files: ["sub/.git/config"] });
+  }, 60_000);
+
+  it("goes to git for an index whose checksum doesn't match, so a damaged index still can't be inspected", async () => {
+    const { repo, hold, listed } = listing();
+    await hold.start();
+    const index = join(repo.gitDir, "index"), bytes = readFileSync(index);
+    writeFileSync(index, bytes.subarray(0, 20)); // its header whole, the rest cut: git refuses it
+    expect(await hold.check()).toMatchObject({ held: true, files: [".git/index"] });
+    expect(listed.length).toBeGreaterThan(0);
+  }, 60_000);
+
+  it("takes the shortcut for an index whose path names hold \"link\" or \"sdir\" (C1)", async () => {
+    const { repo, hold, listed } = listing();
+    mkdirSync(join(repo.root, "src", "workspace"), { recursive: true });
+    writeFileSync(join(repo.root, "src", "workspace", "links.ts"), "export {};\n");
+    writeFileSync(join(repo.root, "sdir-notes.md"), "x\n");
+    plainGit(repo, repo.root, "add", "src/workspace/links.ts", "sdir-notes.md");
+    expect(await hold.start()).toEqual({ held: false });
+    expect(await hold.check()).toEqual({ held: false });
+    expect(listed).toEqual([]);
+  }, 60_000);
+
+  it("reads an index's entries and extensions, and trusts none it can't parse (C1)", () => {
+    const sha = (algorithm: string, bytes: Buffer) => createHash(algorithm).update(bytes).digest();
+    const seal = (body: Buffer, algorithm = "sha1") => Buffer.concat([body, sha(algorithm, body)]);
+    /** A sealed index: `entries` as [mode, path], `extensions` as [signature, data]; `hash` is the object-name size. */
+    const build = (entries: [number, string][], extensions: [string, Buffer][] = [], opts: { version?: number; hash?: 20 | 32; flags?: number } = {}) => {
+      const { version = 2, hash = 20, flags = 0 } = opts, parts: Buffer[] = [];
+      const head = Buffer.alloc(12); head.write("DIRC", 0, "latin1"); head.writeUInt32BE(version, 4); head.writeUInt32BE(entries.length, 8);
+      parts.push(head);
+      let before = "";
+      for (const [mode, path] of entries) {
+        const fixed = Buffer.alloc(40 + hash + 2); fixed.writeUInt32BE(mode, 24); fixed.writeUInt16BE(Math.min(path.length, 0xfff) | flags, 40 + hash);
+        const ext = flags & 0x4000 ? Buffer.alloc(2) : Buffer.alloc(0);
+        if (version === 4) {
+          let common = 0; while (common < before.length && common < path.length && before[common] === path[common]) common++;
+          parts.push(fixed, ext, Buffer.from([before.length - common]), Buffer.from(`${path.slice(common)}\0`)); before = path;
+        } else {
+          parts.push(Buffer.concat([fixed, ext, Buffer.from(path)], (fixed.length + ext.length + path.length + 8) & ~7));
+        }
+      }
+      for (const [signature, data] of extensions) { const h = Buffer.alloc(8); h.write(signature, 0, "latin1"); h.writeUInt32BE(data.length, 4); parts.push(h, data); }
+      return seal(Buffer.concat(parts), hash === 20 ? "sha1" : "sha256");
+    };
+    const REG = 0o100644, GIT = 0o160000, plain: [number, string][] = [[REG, "a.txt"], [REG, "src/workspace/links.ts"], [REG, "sdir/link"]];
+    for (const hash of [20, 32] as const) for (const version of [2, 3, 4]) {
+      const label = `v${version} ${hash * 8}-bit`, opts = { version, hash };
+      expect(indexHoldsNoGitlink(build(plain, [], opts)), label).toBe(true);
+      expect(indexHoldsNoGitlink(build(plain, [["TREE", Buffer.from("link sdir\0")], ["REUC", Buffer.alloc(0)]], opts)), `${label} names in extension data`).toBe(true);
+      expect(indexHoldsNoGitlink(build([...plain, [GIT, "sub"]], [], opts)), `${label} gitlink`).toBe(false);
+      expect(indexHoldsNoGitlink(build(plain, [["link", Buffer.alloc(0)]], opts)), `${label} split`).toBe(false);
+      expect(indexHoldsNoGitlink(build(plain, [["TREE", Buffer.alloc(0)], ["sdir", Buffer.alloc(0)]], opts)), `${label} sparse`).toBe(false);
+      expect(indexHoldsNoGitlink(build(plain, [["xtra", Buffer.alloc(0)]], opts)), `${label} an extension git would require`).toBe(false);
+    }
+    expect(indexHoldsNoGitlink(build([[REG, "a"], [GIT, "b"]], [], { version: 3, flags: 0x4000 })), "v3 extended flags, a gitlink").toBe(false);
+    expect(indexHoldsNoGitlink(build([[REG, "a"]], [], { version: 3, flags: 0x4000 })), "v3 extended flags, none").toBe(true);
+    expect(indexHoldsNoGitlink(build([[REG, "a"]], [], { version: 2, flags: 0x4000 })), "v2 has no extended flags").toBe(false);
+    const sealed = build(plain), body = sealed.subarray(0, sealed.length - 20);
+    expect(indexHoldsNoGitlink(seal(body.subarray(0, body.length - 5))), "an entry cut short").toBe(false);
+    const more = Buffer.from(body); more.writeUInt32BE(4, 8);
+    expect(indexHoldsNoGitlink(seal(more)), "more entries than there are").toBe(false);
+    expect(indexHoldsNoGitlink(sealed.subarray(0, -3)), "no valid seal").toBe(false);
+    expect(indexHoldsNoGitlink(seal(Buffer.concat([body, Buffer.from("xyz")]))), "bytes after the entries that aren't an extension").toBe(false);
+    expect(indexHoldsNoGitlink(seal(Buffer.concat([body, Buffer.from("TREE\0\0\0\u0009")]))), "an extension longer than the file").toBe(false);
+    const odd = Buffer.from(body); odd.writeUInt32BE(1, 4);
+    expect(indexHoldsNoGitlink(seal(odd)), "an unknown version").toBe(false);
+  });
+
+  it("parses the indexes git itself writes: versions 2, 3 and 4, and SHA-256 (C1)", () => {
+    const { repo } = setup(), root = repo.root, index = join(repo.gitDir, "index");
+    const read = () => readFileSync(index);
+    writeFileSync(join(root, "links.ts"), "x\n");
+    plainGit(repo, root, "add", "links.ts");
+    expect([read().readUInt32BE(4), indexHoldsNoGitlink(read())], "v2").toEqual([2, true]);
+    writeFileSync(join(root, "later.txt"), "y\n");
+    plainGit(repo, root, "add", "-N", "later.txt"); // intent-to-add is stored with extended flags: version 3
+    expect([read().readUInt32BE(4), indexHoldsNoGitlink(read())], "v3").toEqual([3, true]);
+    plainGit(repo, root, "update-index", "--index-version", "4");
+    expect([read().readUInt32BE(4), indexHoldsNoGitlink(read())], "v4").toEqual([4, true]);
+    addSubmodule(repo, "sub");
+    expect([read().readUInt32BE(4), indexHoldsNoGitlink(read())], "v4 with a gitlink").toEqual([4, false]);
+    const folder = join(temp(), "sha256"), git = (...args: string[]) => plainGit(repo, folder, ...args);
+    mkdirSync(folder);
+    git("init", "-q", "--object-format=sha256");
+    writeFileSync(join(folder, "links.ts"), "x\n");
+    git("add", "links.ts");
+    expect(indexHoldsNoGitlink(readFileSync(join(folder, ".git", "index"))), "SHA-256").toBe(true);
+    git("update-index", "--add", "--cacheinfo", `160000,${"1".repeat(64)},sub`);
+    expect(indexHoldsNoGitlink(readFileSync(join(folder, ".git", "index"))), "SHA-256 with a gitlink").toBe(false);
+  }, 60_000);
+
+  it("goes to git for a split index, whose entries are in another file", async () => {
+    const { repo, hold, listed } = listing();
+    const folder = addSubmodule(repo, "sub");
+    plainGit(repo, repo.root, "update-index", "--split-index");
+    expect(readFileSync(join(repo.gitDir, "index")).includes(Buffer.from([0, 0, 0xe0, 0]))).toBe(false); // the gitlink is in the shared file
+    await hold.start();
+    expect(listed.length).toBeGreaterThan(0);
+    appendFileSync(join(folder, ".git", "config"), filter);
+    expect(await hold.check()).toMatchObject({ held: true, files: ["sub/.git/config"] });
+  }, 60_000);
+
+  it("reads a file two repositories share once per check, and again at the next check", async () => {
+    const { base, repo, main } = setup();
+    const tree = join(base, "tree");
+    plainGit(repo, repo.root, "-c", "core.hooksPath=/nowhere", "worktree", "add", "-q", "--detach", tree);
+    const worktree: GitRepo = { gitDir: join(repo.gitDir, "worktrees", "tree"), workTree: tree, commonDir: repo.gitDir };
+    const env = { ...process.env, GIT_CONFIG_GLOBAL: repo.globalConfig, GIT_CONFIG_NOSYSTEM: "1" };
+    const gitFor = (where: GitRepo) => new HarnessGit({ repo: where, hooksDir: join(base, "empty-hooks"), env });
+    mkdirSync(join(base, "empty-hooks"), { recursive: true });
+    const files = new Map<string, string>(), hook = join(repo.gitDir, "hooks", "pre-commit");
+    const first = await readState(main, main, gitFor, undefined, { env, files });
+    expect(files.get(hook)).toBe(first.state[".git/hooks/pre-commit"]);
+    writeFileSync(hook, "#!/bin/sh\nexit 0\n"); // changed within the check: the same check keeps one view of it
+    expect((await readState(main, worktree, gitFor, undefined, { env, files })).state[".git/hooks/pre-commit"]).toBe(first.state[".git/hooks/pre-commit"]);
+    expect((await readState(main, worktree, gitFor, undefined, { env })).state[".git/hooks/pre-commit"]).not.toBe(first.state[".git/hooks/pre-commit"]);
   }, 60_000);
 });
