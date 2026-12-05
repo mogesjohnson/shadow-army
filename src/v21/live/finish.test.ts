@@ -34,6 +34,14 @@ describe("T5 summary", () => {
     const s = run([[delivery("iron", undefined, "interrupted"), 1]]);
     expect(view(s).summary!.answered).toMatch(/^interrupted · /);
   });
+  it("a failed apply cleanup is a warning with its own label, never a clean applied", () => {
+    const cleanup = "the temporary patch folder C:/tmp/sa-apply-1 could not be removed: EBUSY";
+    const s = run([[withWrite("iron", { ...WRITE, apply: { ...WRITE.apply, cleanup } }), 1]]);
+    expect(view(s).summary!.applied).toMatch(/2 files applied: a\.ts, b\.ts; ⚠ cleanup left behind: .*sa-apply-1.*EBUSY/);
+    const line = view(s).summary!.worktrees[0]!.line;
+    expect(line).toContain("cleanup failed");
+    expect(line).not.toContain("applied ✓");
+  });
   it("a log failure after the apply is shown", () => {
     const s = run([[withWrite("iron", WRITE, { logFailure: "disk full" }), 1]]);
     expect(view(s).summary!.applied).toMatch(/log failed: disk full/);
