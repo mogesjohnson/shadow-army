@@ -32,6 +32,30 @@ export const readAcls: AclReader = (paths) => {
 };
 
 const key = (path: string) => path.toLowerCase();
+function checkedUser(result: AclRead): string {
+  if (typeof result?.user !== "string" || !result.user.startsWith("S-1-") || !Array.isArray(result.folders)) throw new Error("the folders' owners and permissions could not be read");
+  return result.user;
+}
+function judge(folder: AclFolder, user: string, mask: number): FolderFacts {
+  if (typeof folder?.path !== "string" || typeof folder.owner !== "string" || !Array.isArray(folder.rules)) throw new Error(`the owner and permissions of ${JSON.stringify(folder?.path)} could not be read`);
+  const owner = folder.owner === user ? "owner" : TRUSTED.has(folder.owner) ? "trusted" : "other";
+  const writableByOthers = folder.rules.some((rule) => rule.allow && !rule.inheritOnly && rule.sid !== user && !TRUSTED.has(rule.sid) && (rule.rights & mask) !== 0);
+  return { owner, writableByOthers };
+}
+/**
+ * The facts of each path, in the order given, read in one call. Another user may hold no right to replace, add to or
+ * (for a file) change any of them. A path not read, or anything unreadable, throws (fail closed).
+ */
+export function aclFacts(paths: string[], read: AclReader = readAcls): FolderFacts[] {
+  const result = read(paths);
+  const user = checkedUser(result);
+  const found = new Map(result.folders.map((folder) => [key(String(folder?.path)), folder]));
+  return paths.map((path) => {
+    const folder = found.get(key(path));
+    if (!folder) throw new Error(`the owner and permissions of ${path} were not read`);
+    return judge(folder, user, REPLACE | CREATE);
+  });
+}
 /**
  * WSP-11's facts on Windows. The first folder asked (the deepest that exists) and every folder above it are read in one
  * call. Another user may hold no right to replace any of them, nor to add entries to the first, where the snapshots go.
@@ -44,15 +68,12 @@ export function windowsInspector(read: AclReader = readAcls): (dir: string) => F
       const chain: string[] = [];
       for (let at = dir, past = ""; at !== past; past = at, at = dirname(at)) chain.push(at);
       const result = read(chain);
-      if (typeof result?.user !== "string" || !result.user.startsWith("S-1-") || !Array.isArray(result.folders)) throw new Error("the folders' owners and permissions could not be read");
+      const user = checkedUser(result);
       known = new Map();
       for (const folder of result.folders) {
-        if (typeof folder?.path !== "string" || typeof folder.owner !== "string" || !Array.isArray(folder.rules)) throw new Error(`the owner and permissions of ${JSON.stringify(folder?.path)} could not be read`);
-        const deepest = key(folder.path) === key(dir);
-        const mask = deepest ? REPLACE | CREATE : REPLACE;
-        const owner = folder.owner === result.user ? "owner" : TRUSTED.has(folder.owner) ? "trusted" : "other";
-        const writableByOthers = folder.rules.some((rule) => rule.allow && !rule.inheritOnly && rule.sid !== result.user && !TRUSTED.has(rule.sid) && (rule.rights & mask) !== 0);
-        known.set(key(folder.path), { owner, writableByOthers });
+        const deepest = key(String(folder?.path)) === key(dir);
+        const facts = judge(folder, user, deepest ? REPLACE | CREATE : REPLACE);
+        known.set(key(folder.path), facts);
       }
     }
     const facts = known.get(key(dir));

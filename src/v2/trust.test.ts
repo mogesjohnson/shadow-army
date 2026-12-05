@@ -1,12 +1,12 @@
-import { chmod, mkdir, mkdtemp, readdir, readFile, rm, unlink, utimes, writeFile } from "node:fs/promises";
+import { chmod, link, mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, unlink, utimes, writeFile } from "node:fs/promises";
 import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
 import { execa } from "execa";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   accept, gitCommonDir, isAccepted, MAX_ATTEMPTS, mcpServers, normalizeCommonDir, observe, readPolicyFiles, readRecord, recordPath, sha256,
-  untrustedFiles,
-  type TrustDeps,
+  TrustStoreUnsafe, untrustedFiles,
+  type StoreInspector, type TrustDeps,
 } from "./trust.js";
 
 const dirs: string[] = [];
@@ -17,9 +17,12 @@ async function directory(prefix: string): Promise<string> {
 }
 afterEach(async () => { await Promise.all(dirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true }))); });
 
+// On Windows the temp folder's inherited ACL can let other local accounts write, so the ACL read is stubbed there;
+// winAcl.test.ts covers the Windows judgement. POSIX tests use the real uid and mode check.
+const clean: StoreInspector = (paths) => paths.map(() => ({ owner: "owner", writableByOthers: false }));
 async function deps(): Promise<TrustDeps & { logs: string[] }> {
   const logs: string[] = [];
-  return { home: await directory("home"), logs, log: (message) => logs.push(message) };
+  return { home: await directory("home"), logs, log: (message) => logs.push(message), ...(process.platform === "win32" ? { inspect: clean } : {}) };
 }
 
 async function check(d: TrustDeps, commonDir: string, folder: string) {
@@ -125,9 +128,10 @@ describe("the trust store", () => {
     const d = await deps();
     const folder = await directory("folder");
     await writeFile(join(folder, "agent.md"), "a");
-    await writeFile(join(d.home, ".shadow-army"), "a file where the folder should be");
-    const result = await trust(d, "/r/.git", folder);
-    expect(result).toMatchObject({ ok: false, reason: expect.stringMatching(/can't be written/) });
+    const card = await check(d, "/r/.git", folder);
+    const io = { rename: () => Promise.reject(Object.assign(new Error("disk full"), { code: "ENOSPC" })) };
+    const result = await accept({ ...d, io }, { commonDir: "/r/.git", worktree: folder, shown: card.untrusted, current: card.current });
+    expect(result).toEqual({ ok: false, kind: "failed", reason: "the trust record can't be written: ENOSPC" });
     expect((await check(d, "/r/.git", folder)).untrusted).toHaveLength(1);
   });
 
@@ -262,7 +266,7 @@ describe("committing the record", () => {
       last = JSON.stringify({ version: 1, commonDir: "/r/.git", accepted: { "rules.md": [sha256(String(attempt))] }, worktrees: {} });
       await writeFile(recordPath(d.home, "/r/.git"), last);
     } }, mine.input);
-    expect(result).toEqual({ ok: false, reason: `the trust record kept changing during ${MAX_ATTEMPTS} attempts; nothing was accepted` });
+    expect(result).toEqual({ ok: false, kind: "failed", reason: `the trust record kept changing during ${MAX_ATTEMPTS} attempts; nothing was accepted` });
     expect(await readFile(recordPath(d.home, "/r/.git"), "utf8")).toBe(last);
     expect(await leftovers(d)).toEqual([]);
   });
@@ -320,5 +324,82 @@ describe("committing the record", () => {
     await stalled.catch(() => undefined);
     expect((await accept({ ...d, lockWaitMs: 200 }, mine.input)).ok).toBe(true);
     expect(await leftovers(d)).toEqual([]);
+  });
+});
+
+describe("the store's owner, ACL and link checks (#143 C5)", () => {
+  const unsafe = { ok: false, kind: "unsafe", reason: expect.stringMatching(/^the trust store can't be trusted: .*; nothing in it counts as consent$/) };
+  async function trusted() {
+    const d = await deps();
+    const folder = await directory("folder");
+    await writeFile(join(folder, "agent.md"), "a");
+    expect((await trust(d, "/r/.git", folder)).ok).toBe(true);
+    return { d, folder, record: recordPath(d.home, "/r/.git") };
+  }
+  /** A read refuses with TrustStoreUnsafe (never "no record"), and an acceptance with kind unsafe, leaving the record as it was. */
+  async function refused(d: TrustDeps, folder: string, why: RegExp) {
+    const before = await readFile(recordPath(d.home, "/r/.git"), "utf8").catch(() => null);
+    await expect(readRecord(d, "/r/.git")).rejects.toThrow(TrustStoreUnsafe);
+    await expect(readRecord(d, "/r/.git")).rejects.toThrow(why);
+    const current = await readPolicyFiles(folder);
+    expect(await accept(d, { commonDir: "/r/.git", worktree: folder, shown: [{ name: "agent.md", status: "changed", hash: sha256("b") }], current })).toEqual(unsafe);
+    expect(await observe(d, { commonDir: "/r/.git", worktree: folder, current })).toEqual(unsafe);
+    expect(await readFile(recordPath(d.home, "/r/.git"), "utf8").catch(() => null)).toBe(before);
+  }
+
+  it("refuses a store whose folder is a link or junction, and writes nothing through it", async () => {
+    const d = await deps();
+    const folder = await directory("folder");
+    await writeFile(join(folder, "agent.md"), "a");
+    const elsewhere = await directory("elsewhere");
+    await mkdir(join(d.home, ".shadow-army"));
+    await symlink(elsewhere, join(d.home, ".shadow-army", "trust"), "junction");
+    await refused(d, folder, /trust is a link/);
+    expect(await readdir(elsewhere)).toEqual([]);
+  });
+
+  it("refuses a record with a second hard link, or that is no file", async () => {
+    const { d, folder, record } = await trusted();
+    await link(record, join(d.home, "copy.json"));
+    await refused(d, folder, /has 2 hard links/);
+    await unlink(join(d.home, "copy.json"));
+    expect(await readRecord(d, "/r/.git")).not.toBeNull();
+    await rm(record);
+    await mkdir(record);
+    await refused(d, folder, /is not a file/);
+  });
+
+  it("refuses a store path another user owns or can write, and one whose check can't run", async () => {
+    const { d, folder, record } = await trusted();
+    const trustDir = join(d.home, ".shadow-army", "trust");
+    const only = (bad: string, facts: { owner: "owner" | "other"; writableByOthers: boolean }): StoreInspector =>
+      (paths) => paths.map((path) => (path === bad ? facts : { owner: "owner", writableByOthers: false }));
+    await refused({ ...d, inspect: only(record, { owner: "other", writableByOthers: false }) }, folder, /another user owns .*\.json/);
+    await refused({ ...d, inspect: only(trustDir, { owner: "owner", writableByOthers: true }) }, folder, /another user can write .*trust;/);
+    await refused({ ...d, inspect: only(d.home, { owner: "owner", writableByOthers: true }) }, folder, /another user can write/);
+    await refused({ ...d, inspect: () => { throw new Error("Get-Acl failed"); } }, folder, /can't be checked \(Get-Acl failed\)/);
+    await refused({ ...d, inspect: () => [] }, folder, /were not read/);
+    // The same store with clean facts is trusted again.
+    expect(await readRecord(d, "/r/.git")).not.toBeNull();
+  });
+
+  it("checks the store before making its folders, so a bad home gets no folders", async () => {
+    const d = await deps();
+    const folder = await directory("folder");
+    await writeFile(join(folder, "agent.md"), "a");
+    const card = await check(d, "/r/.git", folder);
+    const bad: TrustDeps = { ...d, inspect: (paths) => paths.map(() => ({ owner: "other", writableByOthers: false })) };
+    expect(await accept(bad, { commonDir: "/r/.git", worktree: folder, shown: card.untrusted, current: card.current })).toEqual(unsafe);
+    expect(await readdir(d.home)).toEqual([]);
+  });
+
+  it.skipIf(process.platform === "win32")("checks uid and mode on POSIX, and makes the store owner-only", async () => {
+    const { d, folder, record } = await trusted();
+    expect((await stat(join(d.home, ".shadow-army")).then((s) => s.mode)) & 0o077).toBe(0);
+    expect((await stat(record)).mode & 0o077).toBe(0);
+    await chmod(join(d.home, ".shadow-army"), 0o777);
+    try { await refused(d, folder, /another user can write .*\.shadow-army;/); } finally { await chmod(join(d.home, ".shadow-army"), 0o700); }
+    await chmod(record, 0o666);
+    await refused(d, folder, /another user can write .*\.json;/);
   });
 });
