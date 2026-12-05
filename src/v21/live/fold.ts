@@ -107,7 +107,7 @@ export function withArmy(s: FoldState, army: unknown): FoldState {
       tokens: keep?.tokens ?? 0, ...(window ?? keep?.window ? { window: window ?? keep!.window } : {}), task: keep && life === "work" ? keep.task : "",
       ...(keep?.session ? { session: keep.session } : {}),
       ...(keep?.fault && life !== "idle" ? { fault: keep.fault } : {}),
-      ...(keep?.trust && life !== "closed" ? { trust: keep.trust } : {}),
+      ...(keep?.trust && life !== "closed" && life !== "down" ? { trust: keep.trust } : {}), // a down soldier shows its reason, as the event path does
       ...(life === "down" ? { reason: keep?.reason ?? UNKNOWN } : {}),
     });
   }
