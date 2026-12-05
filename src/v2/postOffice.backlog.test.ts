@@ -1,5 +1,5 @@
 import { PassThrough, Writable } from "node:stream";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { makeRepo } from "../workspace/testRepo.testutil.js";
 import { makeRoster } from "../core/roster.testutil.js";
 import type { ChannelOptions, NativeChannel } from "./channel.js";
@@ -9,6 +9,11 @@ import { credential, until } from "./fixture-main.testutil.js";
 import { offices, repos, useOfficeHooks } from "./postOffice.testutil.js";
 
 useOfficeHooks();
+
+// Each test makes a real repository and opens (and often sends to) a soldier: a worktree, a snapshot and several git
+// processes, measured at about 1 s to create the office, 3 s to open and 5 s to send on a loaded machine. That is real work,
+// not a wait, so under load it passes the 5 s default (reviews 235, 239, 244, 247); the budget is stated here once.
+vi.setConfig({ testTimeout: 30_000 });
 
 // `plain` stands for a CLI whose channel has no pause (other CLIs, test doubles).
 const roster = makeRoster({
