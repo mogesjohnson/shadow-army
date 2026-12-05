@@ -22,7 +22,7 @@ async function until(check: () => boolean): Promise<void> {
   throw new Error("fake Claude did not reach expected state");
 }
 
-async function protocol() {
+async function protocol(options: { badLineQuietMs?: number } = {}) {
   const stdin = new PassThrough(), stdout = new PassThrough();
   const sent: Record<string, any>[] = [];
   let buffer = "";
@@ -45,7 +45,7 @@ async function protocol() {
     pid: 1, stdin, stdout, stderr: new PassThrough(), exited: new Promise(() => {}), close: async () => {}, droppedPath: [],
   });
   const events: ChannelEvent[] = [];
-  const channel = new ClaudeChannel({ cwd: tmpdir(), model: "synthetic", instructions: "stop_task", onEvent: (event) => events.push(event), command: { file: process.execPath } });
+  const channel = new ClaudeChannel({ cwd: tmpdir(), model: "synthetic", instructions: "stop_task", onEvent: (event) => events.push(event), command: { file: process.execPath }, ...options });
   channels.push(channel);
   const send = async (text: string) => {
     const pending = channel.send(text);
@@ -65,7 +65,7 @@ async function protocol() {
     emit({ type: "result", subtype: "success", user_message_uuid: turn.id, result: "started", usage: {}, total_cost_usd: 0 });
     expect((await turn.pending).status).toBe("completed");
   };
-  return { channel, emit, send, sent, requests, answer, started, ended, notices, held };
+  return { channel, emit, send, sent, requests, answer, started, ended, notices, held, stdout, events };
 }
 
 describe("PO-8 stop_task on the owner's stop", () => {
@@ -80,13 +80,15 @@ describe("PO-8 stop_task on the owner's stop", () => {
   });
 
   it("stops one open task alongside the running turn's interrupt", async () => {
-    const { channel, emit, send, requests, started } = await protocol();
+    const { channel, emit, send, requests, answer, started, ended } = await protocol();
     const { pending, id } = await send("work");
     started("b1111111a");
     await settle();
-    await channel.interrupt();
+    const stop = channel.interrupt();
+    await until(() => requests("interrupt").length === 1);
     expect(requests("stop_task").map((frame) => frame.request)).toEqual([{ subtype: "stop_task", task_id: "b1111111a" }]);
-    expect(requests("interrupt")).toHaveLength(1);
+    answer(requests("stop_task")[0]!); ended("b1111111a");
+    await stop;
     emit({ type: "result", subtype: "error_during_execution", is_error: true, errors: [], user_message_uuid: id, usage: {}, total_cost_usd: 0 });
     expect((await pending).status).toBe("interrupted");
   });
@@ -96,14 +98,15 @@ describe("PO-8 stop_task on the owner's stop", () => {
     await held("b2222222a", "b2222222b", "b2222222c");
     ended("b2222222c", "completed");
     await settle();
-    await channel.interrupt();
+    const first = channel.interrupt();
     await until(() => requests("stop_task").length === 2);
     expect(requests("stop_task").map((frame) => frame.request.task_id).sort()).toEqual(["b2222222a", "b2222222b"]);
     expect(requests("interrupt")).toHaveLength(0);
-    await channel.interrupt();
+    const second = channel.interrupt();
+    await settle();
     expect(requests("stop_task")).toHaveLength(2);
     for (const request of requests("stop_task")) { answer(request); ended(request.request.task_id); }
-    await settle();
+    await Promise.all([first, second]);
     // The next stop finds nothing open, and the session takes the next turn.
     await channel.interrupt();
     expect(requests("stop_task")).toHaveLength(2);
@@ -119,11 +122,11 @@ describe("PO-8 stop_task on the owner's stop", () => {
   it("says nothing when a task ends on its own before claude answers its stop_task", async () => {
     const { channel, requests, answer, ended, notices, held } = await protocol();
     await held("b3333333a");
-    await channel.interrupt();
+    const stop = channel.interrupt();
     await until(() => requests("stop_task").length === 1);
     ended("b3333333a", "completed");
     answer(requests("stop_task")[0]!, "no such task");
-    await settle();
+    await stop;
     expect(notices()).toEqual([]);
   });
 
@@ -131,12 +134,12 @@ describe("PO-8 stop_task on the owner's stop", () => {
     const { channel, requests, answer, ended, notices, held } = await protocol();
     await held("b3333333b");
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
-    await channel.interrupt();
+    const stop = channel.interrupt();
     await until(() => requests("stop_task").length === 1);
     answer(requests("stop_task")[0]!, "task is not running");
     await settle();
     ended("b3333333b", "completed");
-    await settle();
+    await stop;
     await vi.advanceTimersByTimeAsync(2_000);
     expect(notices()).toEqual([]);
   });
@@ -144,24 +147,30 @@ describe("PO-8 stop_task on the owner's stop", () => {
   it("asks again on the next stop when claude acknowledged a stop_task but never reported the task ended", async () => {
     const { channel, requests, answer, notices, held } = await protocol();
     await held("b3333333c");
-    await channel.interrupt();
+    const stop = channel.interrupt();
     await until(() => requests("stop_task").length === 1);
     answer(requests("stop_task")[0]!);
-    await settle();
-    await channel.interrupt();
+    // The stop waits a moment for the task's end, then returns without a report.
+    await stop;
+    void channel.interrupt();
     await until(() => requests("stop_task").length === 2);
     expect(notices()).toEqual([]);
   });
 
   it("names a task whose stop_task claude refuses, and the next stop asks again", async () => {
-    const { channel, requests, answer, notices, held } = await protocol();
+    const { channel, requests, answer, notices, held, events } = await protocol();
     await held("b4444444a");
-    await channel.interrupt();
+    let returned = false;
+    const stop = channel.interrupt().then(() => { returned = true; });
     await until(() => requests("stop_task").length === 1);
+    await settle();
+    expect(returned).toBe(false);
     answer(requests("stop_task")[0]!, "stop_task is not supported in this context");
-    await until(() => notices().length === 1);
+    await stop;
+    // Review 220 C2: the stop returns once the report is out, and the report names its task for the owner's stop line.
     expect(notices()[0]).toMatch(/did not stop background task b4444444a \(stop_task is not supported in this context\); it is still running/);
-    await channel.interrupt();
+    expect(events.filter((event) => event.type === "error").map((event) => (event.data as { task?: string }).task)).toEqual(["b4444444a"]);
+    void channel.interrupt();
     await until(() => requests("stop_task").length === 2);
   });
 
@@ -169,24 +178,40 @@ describe("PO-8 stop_task on the owner's stop", () => {
     const { channel, requests, notices, held } = await protocol();
     await held("b5555555a");
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
-    await channel.interrupt();
+    const stop = channel.interrupt();
     await until(() => requests("stop_task").length === 1);
     await vi.advanceTimersByTimeAsync(30_000);
     expect(notices()).toEqual([]);
     await vi.advanceTimersByTimeAsync(1_000);
     await until(() => notices().length === 1);
     expect(notices()[0]).toMatch(/background task b5555555a \(Claude stop_task control request timed out\); it is still running/);
+    await stop;
   });
 
   it("says nothing more when the channel closes with a stop_task pending: the process took its tasks along", async () => {
     const { channel, requests, notices, held } = await protocol();
     await held("b6666666a");
-    await channel.interrupt();
+    const stop = channel.interrupt();
     await until(() => requests("stop_task").length === 1);
     await channel.close();
-    await settle();
+    await stop;
     expect(notices().filter((line) => line.includes("background task"))).toEqual([]);
     await channel.interrupt();
     expect(requests("stop_task")).toHaveLength(1);
+  });
+});
+
+describe("PO-7: a paused channel keeps its bad-line window (review 219 C3)", () => {
+  it("re-arms the quiet window while paused, and recovers only once it reads again", async () => {
+    const { channel, send, stdout, requests } = await protocol({ badLineQuietMs: 40 });
+    await send("work");
+    stdout.write("not json\n");
+    await settle();
+    channel.pause();
+    // Several windows pass while the post office holds the output unread: no stop is asked, so none can time out as a crash.
+    await new Promise((resolve) => realTimeout(resolve, 200));
+    expect(requests("interrupt")).toHaveLength(0);
+    channel.resume();
+    await until(() => requests("interrupt").length === 1);
   });
 });
