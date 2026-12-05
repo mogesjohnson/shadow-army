@@ -1,11 +1,13 @@
 // ARM-7's trust store: the hashes the owner accepted for a folder's own policy files, kept per repository in
 // `~/.shadow-army/trust/`, never in the folder. Nothing here shows the card; it hashes, compares and records.
 import { createHash, randomBytes } from "node:crypto";
-import { link, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { link, lstat, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { hostname } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { execa } from "execa";
 import { z } from "zod";
+import { posixInspect, type FolderFacts } from "./snapshot.js";
+import { aclFacts } from "./winAcl.js";
 
 export const POLICY_FILES = ["shadow.config.json", "orchestratorDelegate.md", "rules.md", "agent.md", ".mcp.json"] as const;
 export type PolicyFile = (typeof POLICY_FILES)[number];
@@ -23,6 +25,17 @@ export interface TrustDeps {
   io?: Partial<TrustIo>;
   beforeCommit?: (attempt: number) => Promise<void>;
   lockWaitMs?: number;
+  /** The owner and write facts of existing store paths, in the order given. Defaults to the platform's own check. */
+  inspect?: StoreInspector;
+}
+export type StoreInspector = (paths: string[]) => FolderFacts[];
+
+/**
+ * The store failed its owner, ACL or link check, or the check couldn't run. Nothing in it counts as consent, and the
+ * caller shows this reason; it is never the same as "no record".
+ */
+export class TrustStoreUnsafe extends Error {
+  readonly code = "ETRUSTSTORE";
 }
 const realIo = { link, readFile, rename, rm, writeFile };
 type TrustIo = typeof realIo;
@@ -84,8 +97,46 @@ export function recordPath(home: string, commonDir: string): string {
 }
 interface Loaded { record: TrustRecord | null; raw: string | null }
 
+/**
+ * Gates every read and write of the store (C5). The home, its `.shadow-army` and `trust` folders and the record, those
+ * that exist, must be plain (no symbolic link or junction; the record a file with one link), owned by the user or the
+ * system, and open to no other user's writes. The lock and temp files live in the checked `trust` folder, which no
+ * other user can add to. Throws TrustStoreUnsafe on any failure, the check's own included; else tells if the record is there.
+ */
+async function verifyStore(deps: TrustDeps, record: string): Promise<boolean> {
+  const unsafe = (why: string) => new TrustStoreUnsafe(`the trust store can't be trusted: ${why}; nothing in it counts as consent`);
+  const trustDir = dirname(record);
+  const present: string[] = [];
+  let found = false;
+  for (const path of [deps.home, dirname(trustDir), trustDir, record]) {
+    let info;
+    try { info = await lstat(path); } catch (error) {
+      if (code(error) === "ENOENT") break;
+      throw unsafe(`${path} can't be checked (${describe(error)})`);
+    }
+    if (info.isSymbolicLink()) throw unsafe(`${path} is a link`);
+    if (path === record) {
+      if (!info.isFile()) throw unsafe(`${path} is not a file`);
+      if (info.nlink !== 1) throw unsafe(`${path} has ${info.nlink} hard links`);
+      found = true;
+    } else if (!info.isDirectory()) throw unsafe(`${path} is not a folder`);
+    present.push(path);
+  }
+  if (present.length === 0) return false;
+  const inspect = deps.inspect ?? ((deps.platform ?? process.platform) === "win32" ? (paths: string[]) => aclFacts(paths) : (paths: string[]) => paths.map(posixInspect));
+  let facts: FolderFacts[];
+  try { facts = inspect(present); } catch (error) { throw unsafe(`the owner and permissions of ${present.at(-1)} can't be checked (${describe(error)})`); }
+  present.forEach((path, i) => {
+    if (!facts[i]) throw unsafe(`the owner and permissions of ${path} were not read`);
+    if (facts[i].owner === "other") throw unsafe(`another user owns ${path}`);
+    if (facts[i].writableByOthers) throw unsafe(`another user can write ${path}`);
+  });
+  return found;
+}
+
 async function load(deps: TrustDeps, commonDir: string): Promise<Loaded> {
   const path = recordPath(deps.home, commonDir);
+  if (!await verifyStore(deps, path)) return { record: null, raw: null };
   let raw: string;
   try { raw = await readFile(path, "utf8"); } catch (error) {
     if (code(error) !== "ENOENT") note(deps, `trust record ${path} can't be read (${code(error) ?? String(error)}); it counts as none`);
@@ -104,6 +155,7 @@ async function load(deps: TrustDeps, commonDir: string): Promise<Loaded> {
   return { record: result.data, raw };
 }
 
+/** The record, or null when there is none or it can't be read or parsed. Throws TrustStoreUnsafe when the store fails its checks. */
 export async function readRecord(deps: TrustDeps, commonDir: string): Promise<TrustRecord | null> {
   return (await load(deps, commonDir)).record;
 }
@@ -128,8 +180,10 @@ export function untrustedFiles(record: TrustRecord | null, worktree: string, cur
 export function isAccepted(record: TrustRecord | null, name: PolicyFile, hash: string): boolean {
   return record?.accepted[name]?.includes(hash) ?? false;
 }
-export type AcceptResult = { ok: true; record: TrustRecord; warning?: string } | { ok: false; reason: string };
-export type ObserveResult = { ok: true; record: TrustRecord | null; warning?: string } | { ok: false; reason: string };
+/** `unsafe`: the store failed its owner, ACL or link check (TrustStoreUnsafe); `failed`: it couldn't be written. */
+export type TrustFailure = { ok: false; kind: "unsafe" | "failed"; reason: string };
+export type AcceptResult = { ok: true; record: TrustRecord; warning?: string } | TrustFailure;
+export type ObserveResult = { ok: true; record: TrustRecord | null; warning?: string } | TrustFailure;
 type Input = { commonDir: string; worktree: string; shown: readonly Untrusted[]; current: readonly { name: PolicyFile; hash: string }[] };
 
 /**
@@ -178,17 +232,22 @@ function merge(base: TrustRecord | null, input: Input): TrustRecord {
 async function commit(deps: TrustDeps, commonDir: string, change: (base: TrustRecord | null) => TrustRecord | null): Promise<ObserveResult> {
   const io: TrustIo = { ...realIo, ...deps.io };
   const path = recordPath(deps.home, commonDir);
-  const failed = (error: unknown) => ({ ok: false as const, reason: `the trust record can't be written: ${describe(error)}` });
-  try { await mkdir(join(deps.home, ".shadow-army", "trust"), { recursive: true }); } catch (error) { return failed(error); }
+  const failed = (error: unknown): TrustFailure => error instanceof TrustStoreUnsafe
+    ? { ok: false, kind: "unsafe", reason: error.message }
+    : { ok: false, kind: "failed", reason: `the trust record can't be written: ${describe(error)}` };
+  // Checked before the folders are made, so mkdir never follows a link; each attempt's load checks them again.
+  try { await verifyStore(deps, path); } catch (error) { return failed(error); }
+  try { await mkdir(dirname(path), { recursive: true, mode: 0o700 }); } catch (error) { return failed(error); }
   for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
-    const before = await load(deps, commonDir);
+    let before: Loaded;
+    try { before = await load(deps, commonDir); } catch (error) { return failed(error); }
     const record = change(before.record);
     if (!record) return { ok: true, record: before.record };
     const temp = `${path}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
     let renamed = false;
     let releaseError: unknown;
     try {
-      await io.writeFile(temp, `${JSON.stringify(record, null, 2)}\n`, "utf8");
+      await io.writeFile(temp, `${JSON.stringify(record, null, 2)}\n`, { encoding: "utf8", mode: 0o600, flag: "wx" });
       await deps.beforeCommit?.(attempt);
       // The compare and the rename happen under one lock, so two writers can't both pass the compare.
       const lock = await acquire(io, `${path}.lock`, deps.lockWaitMs ?? LOCK_WAIT_MS);
@@ -207,7 +266,7 @@ async function commit(deps: TrustDeps, commonDir: string, change: (base: TrustRe
     note(deps, warning);
     return { ok: true, record, warning };
   }
-  return { ok: false, reason: `the trust record kept changing during ${MAX_ATTEMPTS} attempts; nothing was accepted` };
+  return { ok: false, kind: "failed", reason: `the trust record kept changing during ${MAX_ATTEMPTS} attempts; nothing was accepted` };
 }
 
 // The lock names its owner. It is made whole by one link, removed only by its owner, and taken over only when its
@@ -221,7 +280,7 @@ const heldHere = new Set<string>();
 async function acquire(io: TrustIo, path: string, waitMs: number): Promise<Held> {
   const me: Held = { pid: process.pid, host: hostname(), token: randomBytes(8).toString("hex"), path };
   const temp = `${path}.${me.token}.tmp`;
-  await io.writeFile(temp, JSON.stringify({ pid: me.pid, host: me.host, token: me.token }), "utf8");
+  await io.writeFile(temp, JSON.stringify({ pid: me.pid, host: me.host, token: me.token }), { encoding: "utf8", mode: 0o600, flag: "wx" });
   try {
     const deadline = Date.now() + waitMs;
     for (;;) {
