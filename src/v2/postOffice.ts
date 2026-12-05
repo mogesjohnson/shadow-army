@@ -27,7 +27,7 @@ import { buildRoster, RosterError } from "../core/roster.js";
 import { parseConfig } from "../core/config.js";
 import { parseDelegateV2 } from "../core/delegate.js";
 import { parseAgentRules, RulesError } from "../core/rules.js";
-import { isAccepted, mcpServers, normalizeCommonDir, observe, readPolicyFiles, readRecord, accept, sha256, untrustedFiles, type PolicyFile, type PolicyFileRead, type TrustRecord, type Untrusted } from "./trust.js";
+import { TrustStoreUnsafe, isAccepted, mcpServers, normalizeCommonDir, observe, readPolicyFiles, readRecord, accept, sha256, untrustedFiles, type PolicyFile, type PolicyFileRead, type TrustRecord, type Untrusted } from "./trust.js";
 import type { TrustAnswer, TrustRow } from "./cli.js";
 
 /** ARM-7: the reason a use gets while any policy file is untrusted. */
@@ -880,7 +880,11 @@ export class PostOffice {
     const commonDir = await this.repoKey();
     const files = await readPolicyFiles(this.root);
     const deps = this.trustDeps(), worktree = slashKey(this.root);
-    const record = await readRecord(deps, commonDir);
+    // C5's store check: a store that fails it, or can't be checked, holds no consent; the use says why and starts nothing.
+    const record = await readRecord(deps, commonDir).catch((error: unknown) => {
+      if (error instanceof TrustStoreUnsafe) throw new Error(`nothing was started: the trust store can't be trusted, so no file counts as accepted: ${error.message}`);
+      throw error;
+    });
     const untrusted = untrustedFiles(record, worktree, files);
     if (untrusted.length) throw this.raiseCard(record, untrusted, files);
     const loaded = this.options.roster ? { roster: this.roster, names: this.names } : rosterFromFiles(files);

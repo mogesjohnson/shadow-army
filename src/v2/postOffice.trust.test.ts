@@ -1,0 +1,151 @@
+// ARM-7 (M1b-28, #143 C1-C4, C6, C7): the post office's trust gate, with fake channels and a trust home of the test's own.
+// Not covered here: a real claude CLI reading the checked `.mcp.json`, the mod's dialog, and macOS.
+import { existsSync, readdirSync } from "node:fs";
+import { mkdtemp, readFile, rm, unlink, writeFile } from "node:fs/promises";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import { makeRepo } from "../workspace/testRepo.testutil.js";
+import type { ChannelOptions, NativeChannel } from "./channel.js";
+import { PostOffice, TrustNeeded, type OfficeEvent } from "./postOffice.js";
+import { credential, until } from "./fixture-main.testutil.js";
+import { offices, repos, snapshots, useOfficeHooks } from "./postOffice.testutil.js";
+import { accept, gitCommonDir, readRecord, sha256, type PolicyFile } from "./trust.js";
+
+useOfficeHooks();
+const homes: string[] = [];
+afterEach(async () => { await Promise.all(homes.splice(0).map((home) => rm(home, { recursive: true, force: true }))); });
+
+const DELEGATE = "---\nsoldiers:\n  scout:\n    roles: [review]\n    write: false\n  tank:\n    roles: [build]\n---\nguide\n";
+const config = (autonomy = "supervised", tankModel = "m2") => JSON.stringify({ soldiers: { scout: { cli: "claude", model: "m1", autonomy }, tank: { cli: "claude", model: tankModel } } });
+const slash = (path: string) => { const out = path.replace(/\\/g, "/"); return process.platform === "linux" ? out : out.toLowerCase(); };
+
+async function folder(files: Record<string, string> = { "shadow.config.json": config("auto"), "orchestratorDelegate.md": DELEGATE, "agent.md": "" }) {
+  const repo = makeRepo({ "README.md": "x\n", ...files }); repos.push(repo);
+  const home = await mkdtemp(join(homedir(), ".sa-test-trust-home-")); homes.push(home);
+  const started: ChannelOptions[] = [];
+  const events: OfficeEvent[] = [];
+  const stub = (options: ChannelOptions): NativeChannel => {
+    started.push(options);
+    return { async send() { return { status: "completed", text: "ok", refusal: false }; }, async interrupt() {}, async respondApproval() {}, async close() {} };
+  };
+  const office = await PostOffice.create({ cwd: repo.dir, credential, channelFactory: stub, trustHome: home, restartDelaysMs: [0, 0, 0], onEvent: (event) => events.push(event) });
+  offices.push(office);
+  return { repo, home, office, started, events };
+}
+const card = async (use: Promise<unknown>) => {
+  const error = await use.then(() => undefined, (e: unknown) => e);
+  expect(error).toBeInstanceOf(TrustNeeded);
+  return (error as TrustNeeded).answer.trust;
+};
+const fileHashes = (shown: { rows: Array<{ kind: string; hash?: string }> }) => shown.rows.flatMap((row) => row.kind === "file" ? [row.hash!] : []);
+const accepted = async (home: string, dir: string) => readRecord({ home }, await gitCommonDir(dir));
+const snapshotsMade = () => existsSync(snapshots) ? readdirSync(snapshots).flatMap((sub) => readdirSync(join(snapshots, sub)).filter((name) => name.startsWith("session-"))) : [];
+
+describe("the trust gate (ARM-7)", () => {
+  it("starts with untrusted files, even invalid ones, and answers the first use with the card, starting nothing (C1)", async () => {
+    const t = await folder({ "shadow.config.json": "{ not json", "orchestratorDelegate.md": DELEGATE, "agent.md": "" });
+    const before = snapshotsMade().length;
+    const shown = await card(t.office.open("scout"));
+    expect(shown.rows.map((row) => row.kind === "file" && [row.name, row.state])).toEqual([["shadow.config.json", "new"], ["orchestratorDelegate.md", "new"], ["agent.md", "new"]]);
+    expect(t.started).toHaveLength(0);
+    expect(snapshotsMade().length).toBe(before);
+    expect(t.events.some((event) => event.type === "trust_card")).toBe(true);
+  });
+
+  it("parses the roster from the accepted bytes, and shows the soldiers set above supervised", async () => {
+    const t = await folder();
+    const shown = await card(t.office.armyTrusted());
+    expect(shown.rows).toContainEqual({ kind: "soldier", name: "scout", cli: "claude", model: "m1", autonomy: "auto" });
+    await t.office.trust(shown.card, fileHashes(shown));
+    const opened = await t.office.open("scout");
+    expect(t.started[0]!.autonomy).toBe("auto");
+    expect(opened.soldier).toBe("scout");
+    const record = await accepted(t.home, t.repo.dir);
+    expect(record!.accepted["shadow.config.json"]).toEqual([sha256(config("auto"))]);
+  });
+
+  it("refuses a stale card and hashes not shown, and gives two uses of one content one card (C4)", async () => {
+    const t = await folder();
+    const first = await card(t.office.open("scout"));
+    const again = await card(t.office.open("tank"));
+    expect(again.card).toBe(first.card);
+    await expect(t.office.trust(first.card, [...fileHashes(first)].reverse())).rejects.toThrow("not the ones the trust card showed");
+    await writeFile(join(t.repo.dir, "shadow.config.json"), config("full"));
+    const second = await card(t.office.open("scout"));
+    expect(second.card).not.toBe(first.card);
+    await expect(t.office.trust(first.card, fileHashes(first))).rejects.toThrow("no longer the one waiting");
+    expect(await accepted(t.home, t.repo.dir)).toBeNull();
+    await t.office.trust(second.card, fileHashes(second));
+    await t.office.open("scout");
+    expect(t.started[0]!.autonomy).toBe("full");
+  });
+
+  it("records a working tree's own list when its files were accepted elsewhere, so a removed one shows as gone (C7)", async () => {
+    const t = await folder();
+    const commonDir = await gitCommonDir(t.repo.dir);
+    const current = (["shadow.config.json", "orchestratorDelegate.md", "agent.md"] as PolicyFile[]).map((name) => ({ name, hash: sha256(name === "shadow.config.json" ? config("auto") : name === "agent.md" ? "" : DELEGATE) }));
+    const seeded = await accept({ home: t.home }, { commonDir, worktree: "c:/elsewhere", shown: current.map((file) => ({ ...file, status: "new" as const })), current });
+    expect(seeded.ok).toBe(true);
+    await t.office.open("scout");
+    expect((await accepted(t.home, t.repo.dir))!.worktrees[slash(t.repo.dir)]).toEqual(Object.fromEntries(current.map((file) => [file.name, file.hash])));
+    await t.office.closeSession("scout");
+    await unlink(join(t.repo.dir, "orchestratorDelegate.md"));
+    const shown = await card(t.office.open("scout"));
+    expect(shown.rows).toContainEqual({ kind: "file", name: "orchestratorDelegate.md", state: "gone", hash: current[1]!.hash });
+  });
+
+  it("checks a snapshot's own .mcp.json before making it, and makes none while its card waits (C2)", async () => {
+    const committed = JSON.stringify({ mcpServers: { tool: { command: "node", args: ["server.js"] } } });
+    const t = await folder({ "shadow.config.json": config(), "orchestratorDelegate.md": DELEGATE, "agent.md": "", ".mcp.json": committed });
+    // The folder's own copy differs from HEAD's, which is the one a snapshot of HEAD would hold.
+    await writeFile(join(t.repo.dir, ".mcp.json"), JSON.stringify({ mcpServers: {} }));
+    const folderCard = await card(t.office.open("scout"));
+    await t.office.trust(folderCard.card, fileHashes(folderCard));
+    const before = snapshotsMade().length;
+    const shown = await card(t.office.open("scout"));
+    expect(shown.rows).toEqual([
+      { kind: "file", name: ".mcp.json", state: "changed", hash: sha256(committed), soldier: "scout" },
+      { kind: "server", file: ".mcp.json", name: "tool", target: "node server.js" },
+    ]);
+    expect(snapshotsMade().length).toBe(before);
+    expect(t.started).toHaveLength(0);
+    await t.office.trust(shown.card, fileHashes(shown));
+    const opened = await t.office.open("scout");
+    expect(await readFile(join(opened.cwd, ".mcp.json"), "utf8")).toBe(committed);
+  });
+
+  it("keeps a restart that meets the card waiting, and gives the owner's next use that card, not the old channel (C3, C6)", async () => {
+    const t = await folder({ "shadow.config.json": config(), "orchestratorDelegate.md": DELEGATE, "agent.md": "" });
+    const first = await card(t.office.open("scout"));
+    await t.office.trust(first.card, fileHashes(first));
+    await t.office.open("scout");
+    expect(t.started).toHaveLength(1);
+    await writeFile(join(t.repo.dir, "shadow.config.json"), config("auto"));
+    t.started[0]!.onEvent({ type: "closed", data: {} });
+    await until(() => t.events.some((event) => event.type === "trust_wait"));
+    expect(t.started).toHaveLength(1);
+    const shown = await card(t.office.send("scout", "hello"));
+    expect(shown.rows).toContainEqual({ kind: "file", name: "shadow.config.json", state: "changed", hash: sha256(config("auto")) });
+    expect(t.started).toHaveLength(1);
+    await t.office.trust(shown.card, fileHashes(shown));
+    await until(() => t.started.length === 2);
+    expect(t.started[1]!.autonomy).toBe("auto");
+    expect((await t.office.send("scout", "hello")).status).toBe("completed");
+  });
+
+  it("takes a restarted writer down, releasing its write state, when the accepted roster revokes its build role (C3)", async () => {
+    const t = await folder({ "shadow.config.json": config(), "orchestratorDelegate.md": DELEGATE, "agent.md": "" });
+    const first = await card(t.office.open("tank"));
+    await t.office.trust(first.card, fileHashes(first));
+    await t.office.open("tank", { claims: ["src/**"] });
+    await writeFile(join(t.repo.dir, "orchestratorDelegate.md"), DELEGATE.replace("roles: [build]", "roles: [review]"));
+    t.started[0]!.onEvent({ type: "closed", data: {} });
+    await until(() => t.events.some((event) => event.type === "trust_wait"));
+    const shown = await card(t.office.send("tank", "hello", { claims: ["src/**"] }));
+    await t.office.trust(shown.card, fileHashes(shown));
+    await until(() => t.events.some((event) => event.type === "down"));
+    expect(String((t.events.find((event) => event.type === "down")!.data as { reason: string }).reason)).toContain("cannot write any more");
+    expect(t.started).toHaveLength(1);
+  });
+});
