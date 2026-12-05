@@ -1268,6 +1268,15 @@ describe("a check spawns git only where the index or a shared file needs it (w43
     expect(await hold.check()).toMatchObject({ held: true, files: ["sub/.git/config"] });
   }, 60_000);
 
+  it("goes to git for an index whose checksum doesn't match, so a damaged index still can't be inspected", async () => {
+    const { repo, hold, listed } = listing();
+    await hold.start();
+    const index = join(repo.gitDir, "index"), bytes = readFileSync(index);
+    writeFileSync(index, bytes.subarray(0, 20)); // its header whole, the rest cut: git refuses it
+    expect(await hold.check()).toMatchObject({ held: true, files: [".git/index"] });
+    expect(listed.length).toBeGreaterThan(0);
+  }, 60_000);
+
   it("goes to git for a split index, whose entries are in another file", async () => {
     const { repo, hold, listed } = listing();
     const folder = addSubmodule(repo, "sub");

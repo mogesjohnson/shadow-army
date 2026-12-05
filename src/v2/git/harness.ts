@@ -202,6 +202,7 @@ export function buildGitArgs(args: string[], options: { hooksDir: string; hookNa
   const global = /^--attr-source=[^-]/.test(first);
   if (global) head.push(first);
   const [subcommand = "", ...rest] = global ? after : args;
+  if (global && !subcommand) throw new Error("harness git: --attr-source needs a subcommand after it");
   if (subcommand.startsWith("-")) throw new Error(`harness git: ${subcommand} isn't an option a caller may give`);
   const extra: string[] = [];
   if (["diff", "log", "show"].includes(subcommand)) extra.push("--no-ext-diff", "--no-textconv");

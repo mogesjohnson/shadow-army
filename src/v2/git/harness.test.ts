@@ -290,6 +290,7 @@ describe("the attribute source a caller may give (F4)", () => {
     for (const first of ["-c", "--exec-path=/x", "--attr-source=--help", "--config-env=core.hooksPath=X"]) {
       expect(() => buildGitArgs([first, "status"], base), first).toThrow("isn't an option a caller may give");
     }
+    expect(() => buildGitArgs(["--attr-source=HEAD"], base)).toThrow("needs a subcommand");
   });
 
   it("reads a file with checkout's conversions from the commit's attributes, not the folder's uncommitted ones", async () => {

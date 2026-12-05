@@ -225,13 +225,17 @@ const GITLINK = Buffer.from([0, 0, 0xe0, 0]);
  * `git ls-files` for it (WSP-10). Every entry of index versions 2-4 stores its mode as four big-endian bytes, a
  * gitlink's (160000) as 00 00 e0 00, so bytes with no such run hold none. A split index ("link") keeps entries in
  * another file and a sparse one ("sdir") folds them into folders: those, and anything unexpected (no index, another
- * version, past the byte bound, GIT_INDEX_FILE set), go to git as before.
+ * version, past the byte bound, GIT_INDEX_FILE set, a trailer that isn't the SHA-1 or SHA-256 of the rest, so a
+ * truncated or damaged index git would refuse), go to git as before.
  */
 function noGitlinks(env: NodeJS.ProcessEnv, repo: GitRepo, maxBytes: number): boolean {
-  if (env.GIT_INDEX_FILE !== undefined) return false;
+  if (Object.keys(env).some((name) => name.toUpperCase() === "GIT_INDEX_FILE")) return false;
   let bytes: Buffer;
   try { bytes = readRegular(join(repo.gitDir, "index"), maxBytes); } catch { return false; }
   if (bytes.length < 12 || bytes.toString("latin1", 0, 4) !== "DIRC" || ![2, 3, 4].includes(bytes.readUInt32BE(4))) return false;
+  const sealed = (algorithm: string, size: number) => bytes.length >= 12 + size
+    && createHash(algorithm).update(bytes.subarray(0, bytes.length - size)).digest().equals(bytes.subarray(bytes.length - size));
+  if (!sealed("sha1", 20) && !sealed("sha256", 32)) return false;
   return !bytes.includes(GITLINK) && !bytes.includes("link") && !bytes.includes("sdir");
 }
 
