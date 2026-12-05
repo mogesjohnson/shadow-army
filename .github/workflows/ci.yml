@@ -1,11 +1,13 @@
 name: CI
 
-# Minutes budget (#78): Windows minutes bill at 2x on this private repo.
+# Minutes budget (#78): this repo is public, but the account's CI minutes are still budgeted, so:
 # - Draft PRs get the one Linux x64 leg only.
-# - The platform legs (Linux x64 and arm64, Alpine, Windows x64 and arm64; Node 22, runner's git) run when a PR is
+# - The platform legs (Linux x64 and arm64 on Ubuntu 24.04, Ubuntu 22.04 and 26.04 as the oldest and newest labels GitHub
+#   hosts, Alpine x64 and arm64, Windows x64 and arm64; Node 22, runner's git) run when a PR is
 #   ready for review (opened, pushed, reopened or marked ready while not a draft), on pushes to main, daily if main
 #   changed, and by hand.
 # - The weekly run and a manual run add the version spread: Node newest, and git 2.34 and 2.54 built from source (VER-2).
+# - The weekly run opens an issue when it fails, and tests the latest release once a v2 release exists (PO-21).
 # - macOS has no leg: it waits for the owner's go-ahead (M1b-19).
 # - push is limited to main so a PR branch is never built twice (push + pull_request).
 on:
@@ -77,7 +79,7 @@ jobs:
           SPREAD: ${{ github.event_name == 'workflow_dispatch' || github.event.schedule == '41 5 * * 1' }}
         run: |
           base='{"name":"linux-x64","os":"ubuntu-24.04","node":"22","git":"runner"}'
-          platforms='{"name":"linux-arm64","os":"ubuntu-24.04-arm","node":"22","git":"runner"},{"name":"alpine-x64","os":"ubuntu-24.04","container":"node:22-alpine","node":"22","git":"runner"},{"name":"windows-x64","os":"windows-2025","node":"22","git":"runner"},{"name":"windows-arm64","os":"windows-11-arm","node":"22","git":"runner"}'
+          platforms='{"name":"linux-arm64","os":"ubuntu-24.04-arm","node":"22","git":"runner"},{"name":"linux-x64-ubuntu-22.04","os":"ubuntu-22.04","node":"22","git":"runner"},{"name":"linux-x64-ubuntu-26.04","os":"ubuntu-26.04","node":"22","git":"runner"},{"name":"alpine-x64","os":"ubuntu-24.04","container":"node:22-alpine","node":"22","git":"runner"},{"name":"alpine-arm64","os":"ubuntu-24.04-arm","container":"node:22-alpine","node":"22","git":"runner"},{"name":"windows-x64","os":"windows-2025","node":"22","git":"runner"},{"name":"windows-arm64","os":"windows-11-arm","node":"22","git":"runner"}'
           spread='{"name":"linux-x64-node-newest","os":"ubuntu-24.04","node":"latest","git":"runner"},{"name":"linux-x64-git-2.34","os":"ubuntu-24.04","node":"22","git":"2.34.1"},{"name":"linux-x64-git-2.54","os":"ubuntu-24.04","node":"22","git":"2.54.0"},{"name":"linux-arm64-node-newest","os":"ubuntu-24.04-arm","node":"latest","git":"runner"},{"name":"alpine-x64-node-newest","os":"ubuntu-24.04","container":"node:alpine","node":"latest","git":"runner"},{"name":"windows-x64-node-newest","os":"windows-2025","node":"latest","git":"runner"}'
           if [ "$DRAFT" = "true" ]; then legs="$base"
           elif [ "$SPREAD" = "true" ]; then legs="$base,$platforms,$spread"
@@ -100,10 +102,12 @@ jobs:
     # Normal runs take 1-6 minutes (windows is the slowest); this only stops hung runs.
     timeout-minutes: 25
     steps:
-      # An Alpine container has no git or bash until they are installed; checkout needs git.
+      # An Alpine container has no git, bash or C compiler until they are installed: checkout needs git, and
+      # `npm run build` compiles the containment helper (scripts/build-native.mjs: cc or gcc, -static, so build-base
+      # brings gcc, musl-dev's libc.a and make).
       - name: Alpine tools
         if: matrix.container
-        run: apk add --no-cache git bash
+        run: apk add --no-cache git bash build-base
       - uses: actions/checkout@v4
       # Node: the setup-node action on runners; the container image already carries it.
       - uses: actions/setup-node@v4
@@ -159,3 +163,52 @@ jobs:
           printf 'feat: a thing\n' > "$RUNNER_TEMP/bad"
           if sh .githooks/commit-msg "$RUNNER_TEMP/bad"; then echo "the hook accepted a bad subject"; exit 1; fi
           echo "hook OK"
+
+  # Weekly only: the newest published release still builds and passes. PO-21 means a v2 release; the latest release
+  # today is the frozen v1, so this skips with a message until one exists.
+  release:
+    needs: plan
+    if: ${{ github.event.schedule == '41 5 * * 1' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    steps:
+      - id: latest
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq .tagName 2>/dev/null || true)
+          case "$tag" in
+            v[2-9]*|v[1-9][0-9]*) echo "tag=$tag" >> "$GITHUB_OUTPUT"; echo "testing release $tag" ;;
+            *) echo "::notice::latest release is '${tag:-none}', not a v2 release; the release leg is skipped" ;;
+          esac
+      - uses: actions/checkout@v4
+        if: steps.latest.outputs.tag
+        with:
+          ref: ${{ steps.latest.outputs.tag }}
+      - uses: actions/setup-node@v4
+        if: steps.latest.outputs.tag
+        with:
+          node-version: 22
+          cache: npm
+      - if: steps.latest.outputs.tag
+        run: npm ci && npx tsc --noEmit && npm run build && npm test
+      - if: steps.latest.outputs.tag
+        run: node scripts/install-test.mjs
+
+  # Weekly only: open an issue when the weekly run failed (the workflow's own token; this job alone may write issues).
+  weekly-report:
+    needs: [test, release]
+    if: ${{ !cancelled() && github.event.schedule == '41 5 * * 1' && (needs.test.result == 'failure' || needs.release.result == 'failure') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          gh issue create --repo "$GITHUB_REPOSITORY"             --title "Weekly CI failed ($(date -u +%F))"             --body "The weekly run (platform legs, version spread and latest release) failed: $RUN_URL"
