@@ -267,17 +267,20 @@ describe("the trust gate (ARM-7)", () => {
   });
 
   it("lists at most 20 soldiers and 20 servers on a card, the last saying how many more, with secrets redacted (F10)", async () => {
-    const servers: Record<string, unknown> = { remote: { url: "https://bot:hunter2secret@example.com/mcp" } };
+    const servers: Record<string, unknown> = {};
     for (let at = 0; at < 29; at++) servers[`tool${at}`] = { command: "node", args: [`s${at}.js`] };
-    const soldiers = Object.fromEntries(Array.from({ length: 25 }, (_, at) => [`s${at}`, { cli: "claude", model: "m", autonomy: "auto" }]));
+    servers.remote = { url: "https://bot:hunter2secret@example.com/mcp" };
+    // The last soldier is the one set to full: it is listed first, so the cap never hides it.
+    const soldiers = Object.fromEntries(Array.from({ length: 25 }, (_, at) => [`s${at}`, { cli: "claude", model: "m", autonomy: at === 24 ? "full" : "auto" }]));
     const t = await folder({ "shadow.config.json": JSON.stringify({ soldiers }), "orchestratorDelegate.md": DELEGATE, "agent.md": "", ".mcp.json": JSON.stringify({ mcpServers: servers }) });
     const shown = await card(t.office.open("scout"));
     const of = (kind: string) => shown.rows.filter((row) => row.kind === kind) as Array<{ name: string; target?: string }>;
     expect(of("soldier")).toHaveLength(20);
     expect(of("soldier").at(-1)!.name).toBe("+6 more");
+    expect(of("soldier")[0]!.name).toBe("s24");
     expect(of("server")).toHaveLength(20);
     expect(of("server").at(-1)!.name).toBe("+11 more");
-    expect(of("server")[0]!.target).toContain("example.com/mcp");
+    expect([of("server")[0]!.name, of("server")[0]!.target]).toEqual(["remote", expect.stringContaining("example.com/mcp")]);
     expect(JSON.stringify(shown.rows)).not.toContain("hunter2secret");
     // The hashes still cover every server: accepting the capped card trusts the whole file.
     await t.office.trust(shown.card, fileHashes(shown));

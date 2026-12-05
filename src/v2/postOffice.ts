@@ -926,11 +926,13 @@ export class PostOffice {
     const rows: TrustRow[] = shown.map((file) => ({ kind: "file", name: file.name, state: file.status, hash: file.hash ?? "" }));
     const bytesOf = (name: PolicyFile) => shown.some((file) => file.name === name && file.status !== "gone") ? current.find((file) => file.name === name)?.bytes : undefined;
     const config = soldier ? undefined : bytesOf("shadow.config.json");
-    // F10: every server stays counted, but the card lists at most CARD_ROWS of each kind, and a secret in a command line or URL is redacted.
-    if (config) rows.push(...capped(aboveSupervised(config), (count) => ({ kind: "soldier", name: `+${count} more`, cli: "-", model: "-", autonomy: "see shadow.config.json" })));
+    // F10: every server stays counted, but the card lists at most CARD_ROWS of each kind, `full` soldiers and remote servers
+    // first so the cap never hides them before others, and a secret in a command line or URL is redacted.
+    const first = <T>(list: T[], up: (one: T) => boolean) => [...list.filter(up), ...list.filter((one) => !up(one))];
+    if (config) rows.push(...capped(first(aboveSupervised(config), (row) => row.kind === "soldier" && row.autonomy === "full"), (count) => ({ kind: "soldier", name: `+${count} more`, cli: "-", model: "-", autonomy: "see shadow.config.json" })));
     const servers = mcp ?? bytesOf(".mcp.json");
     const clean = (text: string) => String(redact(text, this.secrets));
-    if (servers) rows.push(...capped(mcpServers(servers).map((server) => ({ kind: "server" as const, file: ".mcp.json", name: clean(server.name), target: clean(server.target) })),
+    if (servers) rows.push(...capped(first(mcpServers(servers), (server) => /^[a-z][a-z0-9+.-]*:\/\//i.test(server.target)).map((server) => ({ kind: "server" as const, file: ".mcp.json", name: clean(server.name), target: clean(server.target) })),
       (count) => ({ kind: "server", file: ".mcp.json", name: `+${count} more`, target: "see .mcp.json; its hash covers them" })));
     const fixed = { shown, current: current.map(({ name, hash }) => ({ name, hash })), hashes: rows.flatMap((row) => row.kind === "file" ? [row.hash] : []), rows };
     const print = JSON.stringify(fixed);
