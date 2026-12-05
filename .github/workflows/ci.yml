@@ -1,9 +1,14 @@
 name: CI
 
-# Minutes budget (#78): macOS minutes bill at 10x and Windows at 2x on this private repo.
-# - Draft PRs get ubuntu only (same steps, same "test (ubuntu-latest)" check name).
-# - The full ubuntu + macos + windows matrix runs when a PR is ready for review (opened, pushed,
-#   reopened or marked ready while not a draft), on pushes to main, daily if main changed, and by hand.
+# Minutes budget (#78): this repo is public, but the account's CI minutes are still budgeted, so:
+# - Draft PRs get the one Linux x64 leg only.
+# - The platform legs (Linux x64 and arm64 on Ubuntu 24.04, Ubuntu 22.04 and 26.04 as the oldest and newest labels GitHub
+#   hosts, Alpine x64 and arm64 (arm64 through docker run), Windows x64 and arm64; Node 22, runner's git) run when a PR is
+#   ready for review (opened, pushed, reopened or marked ready while not a draft), on pushes to main, daily if main
+#   changed, and by hand.
+# - The weekly run and a manual run add the version spread: Node newest, and git 2.34 and 2.54 built from source (VER-2).
+# - The weekly run opens an issue when it fails, and tests the latest release once a v2 release exists (PO-21).
+# - macOS has no leg: it waits for the owner's go-ahead (M1b-19).
 # - push is limited to main so a PR branch is never built twice (push + pull_request).
 on:
   pull_request:
@@ -31,6 +36,8 @@ on:
   schedule:
     # Once a day, off-peak (07:23 UTC); skipped by the gate job when main has not changed in 24h.
     - cron: "23 7 * * *"
+    # Once a week (Monday 05:41 UTC): the platform legs plus the Node and git version spread, whether or not main changed.
+    - cron: "41 5 * * 1"
   workflow_dispatch:
 
 # A newer push to the same PR or branch cancels the run it replaces.
@@ -44,7 +51,7 @@ permissions:
 jobs:
   # Scheduled runs only: is there anything on main from the last day to test?
   gate:
-    if: github.event_name == 'schedule'
+    if: github.event_name == 'schedule' && github.event.schedule == '23 7 * * *'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
@@ -58,31 +65,98 @@ jobs:
           if [ "$age" -lt 90000 ]; then echo "run=true" >> "$GITHUB_OUTPUT"; else echo "run=false" >> "$GITHUB_OUTPUT"; fi
           echo "main's last commit is ${age}s old"
 
+  # Chooses the legs. Each leg names its runner, an optional container, the Node version and the git version.
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      legs: ${{ steps.legs.outputs.legs }}
+      docker: ${{ steps.legs.outputs.docker }}
+    steps:
+      - id: legs
+        shell: bash
+        env:
+          DRAFT: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft }}
+          SPREAD: ${{ github.event_name == 'workflow_dispatch' || github.event.schedule == '41 5 * * 1' }}
+        run: |
+          base='{"name":"linux-x64","os":"ubuntu-24.04","node":"22","git":"runner"}'
+          platforms='{"name":"linux-arm64","os":"ubuntu-24.04-arm","node":"22","git":"runner"},{"name":"linux-x64-ubuntu-22.04","os":"ubuntu-22.04","node":"22","git":"runner"},{"name":"linux-x64-ubuntu-26.04","os":"ubuntu-26.04","node":"22","git":"runner"},{"name":"alpine-x64","os":"ubuntu-24.04","container":"node:22-alpine","node":"22","git":"runner"},{"name":"windows-x64","os":"windows-2025","node":"22","git":"runner"},{"name":"windows-arm64","os":"windows-11-arm","node":"22","git":"runner"}'
+          spread='{"name":"linux-x64-node-newest","os":"ubuntu-24.04","node":"latest","git":"runner"},{"name":"linux-x64-git-2.34","os":"ubuntu-24.04","node":"22","git":"2.34.1"},{"name":"linux-x64-git-2.54","os":"ubuntu-24.04","node":"22","git":"2.54.0"},{"name":"linux-arm64-node-newest","os":"ubuntu-24.04-arm","node":"latest","git":"runner"},{"name":"alpine-x64-node-newest","os":"ubuntu-24.04","container":"node:alpine","node":"latest","git":"runner"},{"name":"windows-x64-node-newest","os":"windows-2025","node":"latest","git":"runner"}'
+          if [ "$DRAFT" = "true" ]; then legs="$base"
+          elif [ "$SPREAD" = "true" ]; then legs="$base,$platforms,$spread"
+          else legs="$base,$platforms"; fi
+          echo "legs=[$legs]" >> "$GITHUB_OUTPUT"
+          # The Alpine arm64 leg is its own job: GitHub's runner cannot run JavaScript actions (checkout) inside an
+          # Alpine container on arm64, so it runs on the host and builds in a node:22-alpine container (test-alpine-arm64).
+          if [ "$DRAFT" = "true" ]; then echo "docker=false" >> "$GITHUB_OUTPUT"; else echo "docker=true" >> "$GITHUB_OUTPUT"; fi
+
   test:
-    needs: gate
-    # gate is skipped for every event except schedule; then only its answer matters.
-    if: ${{ !cancelled() && (needs.gate.result == 'skipped' || needs.gate.outputs.run == 'true') }}
-    name: test (${{ matrix.os }})
+    needs: [gate, plan]
+    # gate is skipped for every event except the daily schedule; then only its answer matters.
+    if: ${{ !cancelled() && needs.plan.result == 'success' && (needs.gate.result == 'skipped' || needs.gate.outputs.run == 'true') }}
+    name: test (${{ matrix.name }})
     strategy:
       # One system failing must not hide the others' results.
       fail-fast: false
       matrix:
-        os: ${{ fromJSON(github.event_name == 'pull_request' && github.event.pull_request.draft && '["ubuntu-latest"]' || '["ubuntu-latest","macos-latest","windows-latest"]') }}
+        include: ${{ fromJSON(needs.plan.outputs.legs) }}
     runs-on: ${{ matrix.os }}
+    # Alpine legs run in the node image (musl libc); the others run on the runner itself.
+    container: ${{ matrix.container }}
     # Normal runs take 1-6 minutes (windows is the slowest); this only stops hung runs.
-    timeout-minutes: 20
+    timeout-minutes: 25
     steps:
+      # An Alpine container has no git, bash or C compiler until they are installed: checkout needs git, and
+      # `npm run build` compiles the containment helper (scripts/build-native.mjs: cc or gcc, -static, so build-base
+      # brings gcc, musl-dev's libc.a and make).
+      - name: Alpine tools
+        if: matrix.container
+        run: apk add --no-cache git bash build-base
       - uses: actions/checkout@v4
+      # Node: the setup-node action on runners; the container image already carries it.
       - uses: actions/setup-node@v4
+        if: "!matrix.container"
         with:
-          node-version: 22
+          node-version: ${{ matrix.node }}
           cache: npm
+      # git 2.34 and 2.54 are not on the runner images (they carry the newest), so the weekly legs build the named
+      # release from kernel.org's source tarball into a cached prefix. Other legs use the runner's own git.
+      - name: Cache git ${{ matrix.git }}
+        if: matrix.git != 'runner'
+        id: gitcache
+        uses: actions/cache@v4
+        with:
+          path: ~/git-${{ matrix.git }}
+          key: git-${{ matrix.git }}-${{ runner.os }}-${{ runner.arch }}
+      - name: Build git ${{ matrix.git }}
+        if: matrix.git != 'runner' && steps.gitcache.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libcurl4-openssl-dev libssl-dev zlib1g-dev libexpat1-dev gettext
+          curl -fsSL "https://mirrors.edge.kernel.org/pub/software/scm/git/git-${{ matrix.git }}.tar.xz" | tar -xJ
+          make -C "git-${{ matrix.git }}" -j"$(nproc)" prefix="$HOME/git-${{ matrix.git }}" NO_TCLTK=1 NO_GETTEXT=1 install
+      - name: Use git ${{ matrix.git }}
+        if: matrix.git != 'runner'
+        shell: bash
+        run: |
+          echo "$HOME/git-${{ matrix.git }}/bin" >> "$GITHUB_PATH"
+          echo "GIT_EXEC_PATH=$HOME/git-${{ matrix.git }}/libexec/git-core" >> "$GITHUB_ENV"
+      - name: Versions under test
+        shell: bash
+        run: |
+          node --version
+          git --version
+          if [ "${{ matrix.git }}" != "runner" ]; then git --version | grep -F "git version ${{ matrix.git }}"; fi
       - run: npm ci
       - run: npx tsc --noEmit
       - run: npm run build
       - run: npm run test:coverage
       - name: Native TypeScript 7 language server
         run: npm run test:lsp
+      # M1b-33a: pack, install the tarball into an empty prefix with no compiler on PATH, run `sa --version`.
+      - name: Install test
+        run: node scripts/install-test.mjs
       # The commit-msg hook is a POSIX sh script; check it under a real sh, not only Git for Windows'.
       - name: commit-msg hook under sh
         if: runner.os != 'Windows'
@@ -93,3 +167,84 @@ jobs:
           printf 'feat: a thing\n' > "$RUNNER_TEMP/bad"
           if sh .githooks/commit-msg "$RUNNER_TEMP/bad"; then echo "the hook accepted a bad subject"; exit 1; fi
           echo "hook OK"
+
+  # Alpine on arm64 (musl). Container jobs cannot run JavaScript actions on arm64 Alpine, so checkout happens on the
+  # arm64 Ubuntu runner and the same steps as `test` run inside `docker run node:22-alpine` over the checkout.
+  test-alpine-arm64:
+    needs: [gate, plan]
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.docker == 'true' && (needs.gate.result == 'skipped' || needs.gate.outputs.run == 'true') }}
+    name: test (alpine-arm64)
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and test in node:22-alpine
+        shell: bash
+        run: |
+          docker run --rm -v "$GITHUB_WORKSPACE:/w" -w /w node:22-alpine sh -c '
+            set -eu
+            apk add --no-cache git bash build-base
+            git config --global --add safe.directory "*"
+            node --version
+            git --version
+            npm ci
+            npx tsc --noEmit
+            npm run build
+            npm run test:coverage
+            npm run test:lsp
+            node scripts/install-test.mjs
+            printf "#1 Add a thing\n" > /tmp/good
+            sh .githooks/commit-msg /tmp/good
+            printf "feat: a thing\n" > /tmp/bad
+            if sh .githooks/commit-msg /tmp/bad; then echo "the hook accepted a bad subject"; exit 1; fi
+            echo "hook OK"
+          '
+
+  # Weekly only: the newest published release still builds and passes. PO-21 means a v2 release; the latest release
+  # today is the frozen v1, so this skips with a message until one exists.
+  release:
+    needs: plan
+    if: ${{ github.event.schedule == '41 5 * * 1' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    steps:
+      - id: latest
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq .tagName 2>/dev/null || true)
+          case "$tag" in
+            v[2-9]*|v[1-9][0-9]*) echo "tag=$tag" >> "$GITHUB_OUTPUT"; echo "testing release $tag" ;;
+            *) echo "::notice::latest release is '${tag:-none}', not a v2 release; the release leg is skipped" ;;
+          esac
+      - uses: actions/checkout@v4
+        if: steps.latest.outputs.tag
+        with:
+          ref: ${{ steps.latest.outputs.tag }}
+      - uses: actions/setup-node@v4
+        if: steps.latest.outputs.tag
+        with:
+          node-version: 22
+          cache: npm
+      - if: steps.latest.outputs.tag
+        run: npm ci && npx tsc --noEmit && npm run build && npm test
+      - if: steps.latest.outputs.tag
+        run: node scripts/install-test.mjs
+
+  # Weekly only: open an issue when the weekly run failed (the workflow's own token; this job alone may write issues).
+  weekly-report:
+    needs: [test, test-alpine-arm64, release]
+    if: ${{ !cancelled() && github.event.schedule == '41 5 * * 1' && (needs.test.result == 'failure' || needs.test-alpine-arm64.result == 'failure' || needs.release.result == 'failure') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          gh issue create --repo "$GITHUB_REPOSITORY"             --title "Weekly CI failed ($(date -u +%F))"             --body "The weekly run (platform legs, version spread and latest release) failed: $RUN_URL"
