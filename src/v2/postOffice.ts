@@ -184,6 +184,8 @@ export function findRepo(cwd: string): GitRepo {
   }
   throw new Error("the army runs only inside a git working tree");
 }
+/** Review 241 C3: the first git with `--attr-source`. */
+const MIN_GIT_ATTR_SOURCE = "2.41";
 /** v1's heartbeat stops at the first audit, so the office renews the claims lease for the session's whole life and at every turn (WSP-2). */
 const WRITE_LEASE_MS = 60 * 60_000;
 const RESTART_DELAYS_MS = [1_000, 5_000, 30_000];
@@ -993,7 +995,10 @@ export class PostOffice {
     const listed = await this.officeGit.run(["ls-tree", "--name-only", commit, ".mcp.json"], "other");
     if (listed.code !== 0) throw new Error(`the checkout's .mcp.json can't be read, so nothing was started: ${listed.stderr.trim()}`);
     if (!listed.stdout.trim()) return;
-    const out = await this.officeGit.run(["cat-file", "--filters", `${commit}:.mcp.json`], "other");
+    // F4: the commit's own attributes decide the conversions, never the folder's uncommitted `.gitattributes`; `commit` is a full ID (headCommit).
+    // Review 241 C3: git before 2.41 has no `--attr-source` and fails closed, saying which git is needed instead of its usage text.
+    const out = await this.officeGit.run([`--attr-source=${commit}`, "cat-file", "--filters", `${commit}:.mcp.json`], "other");
+    if (out.code === 129 && /unknown option:?\s+--attr-source/.test(out.stderr)) throw new Error(`the checkout's .mcp.json can't be read, so nothing was started: this git is older than ${MIN_GIT_ATTR_SOURCE}, the first to read a file by the commit's own attributes (--attr-source); update git`);
     if (out.code !== 0) throw new Error(`the checkout's .mcp.json can't be read, so nothing was started: ${out.stderr.trim()}`);
     const bytes = out.bytes ?? Buffer.from(out.stdout, "utf8");
     if (!isAccepted(policy.record, ".mcp.json", sha256(bytes))) throw this.mcpCard(key, policy, bytes);
@@ -1756,6 +1761,8 @@ export class PostOffice {
         try { before = others.length ? await this.guardState() : undefined; }
         catch (error) { return { applied: false, reason: `the folder's state could not be read before applying: ${String(error)}`, clashes: [] }; }
         const applied = await applyAudited(this.officeGit.run, audited);
+        // #94 C14: a patch folder that could not be removed is left on disk, so the turn says so; the apply's own outcome stands.
+        if (applied.cleanup) failure = [failure, `the apply's cleanup failed: ${applied.cleanup}`].filter(Boolean).join("; ");
         // W12-3: Shadow Army's own apply is no change in another running turn's checkout guard; anything else still is.
         // #92 C6: the folder has changed by now, so a failed carry (or a hold) is reported, never thrown; it only leaves the
         // other running turns' guards naming these paths (they fail closed).

@@ -27,19 +27,29 @@ export async function applyAudited(run: RunGit, write: WriteOutcome): Promise<Ap
   // Only this turn's audited delta, between immutable IDs: the branch may move after the audit, and an earlier
   // turn's unapplied work (before `start`) stays on the branch for the owner to recover explicitly.
   const from = write.start, to = write.tip;
+  const dir = await mkdtemp(join(tmpdir(), "sa-apply-"));
+  let result: ApplyResult;
+  try { result = await applyIn(run, from, to, dir); }
+  catch (error) { await rm(dir, { recursive: true, force: true }).catch(() => {}); throw error; }
+  // #94 C14: by now git may have changed the owner's folder, so a failed cleanup never hides the outcome: it rides along as `cleanup`.
+  try { await rm(dir, { recursive: true, force: true }); }
+  catch (error) { return { ...result, cleanup: `the temporary patch folder ${dir} could not be removed: ${error instanceof Error ? error.message : String(error)}` }; }
+  return result;
+}
+
+async function applyIn(run: RunGit, from: string, to: string, dir: string): Promise<ApplyResult> {
   const git = async (args: string[]) => {
     const result = await run(args);
     if (result.code !== 0) throw new GitFailed(result.stderr.trim() || `git ${args[0]} exited ${result.code}`);
     return result.stdout;
   };
   const files: AppliedFile[] = [];
-  const dir = await mkdtemp(join(tmpdir(), "sa-apply-"));
   try {
     for (const id of [from, to]) {
       const found = id && FULL_ID.test(id) ? (await run(["rev-parse", "-q", "--verify", `${id}^{commit}`])).stdout.trim() : "";
       if (!id || found !== id) return { applied: false, reason: `the audited commit ${id || "(none)"} is not a commit in the repository by that id; nothing is applied`, clashes: [] };
     }
-    const nameStatus = splitZ(await git(["diff", "--name-status", "-z", "--no-renames", from, to!]));
+    const nameStatus = splitZ(await git(["diff", "--name-status", "-z", "--no-renames", from, to]));
     for (let i = 0; i + 1 < nameStatus.length; i += 2) files.push({ change: nameStatus[i]!, path: nameStatus[i + 1]! });
     if (!files.length) return { applied: true, files };
     // A file with local changes is left alone. Compared case-insensitively, as on Windows and macOS.
@@ -53,7 +63,7 @@ export async function applyAudited(run: RunGit, write: WriteOutcome): Promise<Ap
     const clashes = [...new Set(local.filter((path) => path && touched.has(path.toLowerCase())))].sort();
     if (clashes.length) return { applied: false, reason: "you have uncommitted changes to files the run also changed", clashes };
     const patch = join(dir, "changes.patch");
-    await git(["diff", "--binary", "--no-renames", "--no-color", `--output=${patch}`, from, to!]);
+    await git(["diff", "--binary", "--no-renames", "--no-color", `--output=${patch}`, from, to]);
     const check = await run(["apply", "--check", "--whitespace=nowarn", patch]);
     if (check.code !== 0) {
       const why = [...check.stderr.matchAll(/error:\s*([^\n]+)/g)].at(-1)?.[1]?.trim();
@@ -86,8 +96,6 @@ export async function applyAudited(run: RunGit, write: WriteOutcome): Promise<Ap
   } catch (error) {
     if (!(error instanceof GitFailed || error instanceof HarnessGitHeld || error instanceof HarnessGitTimeout)) throw error;
     return { applied: false, reason: error.message, clashes: [] };
-  } finally {
-    await rm(dir, { recursive: true, force: true });
   }
   return { applied: true, files };
 }
