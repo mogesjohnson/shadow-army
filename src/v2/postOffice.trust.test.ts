@@ -125,7 +125,16 @@ describe("the trust gate (ARM-7)", () => {
     expect(tank.card).toBe(scout.card);
     expect(scout.rows[0]).toMatchObject({ name: ".mcp.json", soldier: "scout" });
     expect(tank.rows[0]).toMatchObject({ name: ".mcp.json", soldier: "tank" });
-    expect(t.events.filter((event) => event.type === "trust_card")).toHaveLength(2);
+    // Review 231 C1: the folder's card, then the shared card once for the first soldier and again, same identity, when the second joins.
+    const cards = t.events.filter((event) => event.type === "trust_card").map((event) => event.data as { card: string; soldiers?: string[]; rows: Array<{ kind: string; soldier?: string }> });
+    expect(cards).toHaveLength(3);
+    expect(cards.slice(1).map((one) => one.card)).toEqual([scout.card, scout.card]);
+    expect(cards[1]!.soldiers).toEqual(["scout"]);
+    expect([...cards[2]!.soldiers!].sort()).toEqual(["scout", "tank"]);
+    expect(cards[2]!.rows.filter((row) => row.kind === "file").map((row) => row.soldier).sort()).toEqual(["scout", "tank"]);
+    // A soldier that meets the card again joins nothing and sends nothing more.
+    await card(t.office.open("tank"));
+    expect(t.events.filter((event) => event.type === "trust_card")).toHaveLength(3);
     await t.office.trust(scout.card, fileHashes(scout));
     expect((await t.office.open("tank")).soldier).toBe("tank");
   });

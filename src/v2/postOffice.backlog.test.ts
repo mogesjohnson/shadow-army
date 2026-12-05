@@ -142,6 +142,28 @@ describe("PO-7: soldiers' output pauses while the event backlog is full", () => 
     expect(calls(probes[0])).toEqual(["pause", "resume", "pause"]);
   });
 
+  it("a stop that lands after the stopped end was read leaves the channel paused, not reading until the next send (review 226 C1)", async () => {
+    const repo = makeRepo(); repos.push(repo);
+    const probes: Probe[] = [];
+    let late: Promise<void> | undefined;
+    const made = await PostOffice.create({ cwd: repo.dir, credential, roster, restartDelaysMs: [0, 0, 0], channelFactory: channels(probes),
+      // The guard line comes after the turn's end was read, while run() is still active (containment, write finalize).
+      onEvent: (event) => { if (event.type === "guard") late = offices[0]!.interrupt("scout"); } });
+    offices.push(made);
+    await made.open("scout");
+    made.backlog(true);
+    expect(calls(probes[0])).toEqual(["pause"]);
+    await made.send("scout", "a turn");
+    await late;
+    // The late stop has no ended turn to read, so it neither resumes the channel nor leaves a flag that skips the next pause.
+    expect(calls(probes[0])).toEqual(["pause", "pause"]);
+    made.backlog(false);
+    expect(calls(probes[0])).toEqual(["pause", "pause", "resume"]);
+    // A flag left set would skip this pause.
+    made.backlog(true);
+    expect(calls(probes[0])).toEqual(["pause", "pause", "resume", "pause"]);
+  });
+
   it("closing while paused closes every channel and pauses none again", async () => {
     const { office, probes } = await makeOffice();
     await office.open("scout");
