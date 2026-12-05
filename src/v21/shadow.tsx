@@ -11,6 +11,7 @@ import { INITIAL, press } from "./ui/keys.js";
 import { Ledger } from "./ui/Ledger.js";
 import { Replay } from "./ui/Replay.js";
 import { Summary } from "./ui/Summary.js";
+import { Trust } from "./ui/Trust.js";
 import type { Summary as SummaryData } from "./ui/summaryRows.js";
 import { WarTable } from "./ui/WarTable.js";
 import { officeRoot, replayProps } from "./live/replay.js";
@@ -46,9 +47,22 @@ export function Live({ model, size, root }: { model: LiveModel; size?: { columns
   const { view, scene } = useLive(model, columns);
   // Read from disk once on entering the replay screen, not on every live tick.
   const replayed = useMemo(() => (state.screen === "replay" ? replayProps(root ?? process.cwd(), view.soldiers, columns, view.ascii) : undefined), [state.screen, columns]); // eslint-disable-line
+  const [typed, setTyped] = useState("");
+  const trust = model.trust(typed);
   const fin = model.finish(), done = { ...view, decisions: [], handoffs: [] };
   useInput((input, key) => {
     model.dismiss(); // a notice lasts until the next key, then the key hint is back
+    // The office waits on the owner's trust: every key is the typed answer, so none reaches the army's keys.
+    if (trust) {
+      if (key.ctrl && input === "c") { exit(); return; }
+      if (key.return) { const line = typed; setTyped(""); void model.answerTrust(line); return; }
+      if (key.escape) { setTyped(""); return; }
+      if (key.backspace || key.delete) { setTyped(typed.slice(0, -1)); return; }
+      if (input === "q" && !typed) { exit(); return; }
+      const text = input.replace(/\p{Cc}/gu, "");
+      if (text && !key.ctrl && !key.meta) setTyped(typed + text);
+      return;
+    }
     // Only where the pinned card is drawn: the fixture screens never answer or stop the real office.
     const live = (state.screen === "work" || state.screen === "needs") && state.focus === "pane" && !state.prefix && !key.ctrl;
     if (live && (input === "1" || input === "2" || input === "3")) { void model.answer(Number(input) as 1 | 2 | 3); return; }
@@ -60,6 +74,7 @@ export function Live({ model, size, root }: { model: LiveModel; size?: { columns
     if (next.quit) exit();
     else setState(next);
   });
+  if (trust) return <Trust scene={trust} width={columns} height={rows} ascii={view.ascii} />;
   switch (state.screen) {
     case "summary": return <Summary view={done} scene={{ ...scene, pinned: undefined, hint: "t shows the ledger" }} summary={fin.summary ?? NONE} height={rows} />;
     case "ledger": return <Ledger view={done} scene={{ ...scene, pinned: undefined, hint: "the ledger counts briefs, answers, peak context, time and cost per soldier" }} ledger={fin.ledger} height={rows} />;
