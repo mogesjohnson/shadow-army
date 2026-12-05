@@ -8,15 +8,16 @@ import { runPostOffice } from "./main.js";
 // ARM-7, `sa live` side (M1b-28 part A). When the folder's policy files need the owner's trust, the post
 // office answers an `open` or a `send` with a TrustAnswer instead of its usual result, and starts nothing.
 // `sa live` prints the rows and asks the question; only the typed answer "Trust these files" sends a
-// TrustRequest, carrying the full hash of every file row shown (a `gone` row carries the hash last trusted).
-// The post office (part B) records exactly those hashes and, if a file changed since the card, answers the
-// repeated command with a new TrustAnswer. The rows hold text from the folder's files: print them escaped.
+// TrustRequest, carrying the card's identity and the full hash of every file row shown (a `gone` row carries
+// the hash last trusted). The post office (part B) accepts only the card still waiting, records exactly those
+// hashes and, if a file changed since the card, answers the repeated command with a new TrustAnswer. The rows hold text from the folder's files: print them escaped.
 export type TrustRow =
   | { kind: "file"; name: string; state: "new" | "changed" | "gone"; hash: string; soldier?: string }
   | { kind: "soldier"; name: string; cli: string; model: string; autonomy: string }
   | { kind: "server"; file: string; name: string; target: string };
-export interface TrustAnswer { trust: { rows: TrustRow[] } }
-export interface TrustRequest { action: "trust"; hashes: string[] }
+/** `card` is the identity the post office gave this card (#143 C4): an acceptance names it, so a stale one is refused. */
+export interface TrustAnswer { trust: { card: string; rows: TrustRow[] } }
+export interface TrustRequest { action: "trust"; card: string; hashes: string[] }
 export type TrustDecision = { accepted: true } | { accepted: false; reason: string };
 export interface TrustIo {
   input: NodeJS.ReadableStream;
@@ -50,9 +51,9 @@ function isTrustRow(value: unknown): value is TrustRow {
 export function readTrustAnswer(result: unknown): TrustAnswer | undefined {
   const trust = (result as { trust?: unknown } | null | undefined)?.trust;
   if (trust === undefined) return undefined;
-  const rows = (trust as { rows?: unknown } | null)?.rows;
-  if (!Array.isArray(rows) || !rows.length || !rows.every(isTrustRow) || !rows.some((row: TrustRow) => row.kind === "file")) throw new Error("the post office's trust answer is malformed; nothing was accepted");
-  return { trust: { rows } };
+  const { rows, card } = (trust ?? {}) as { rows?: unknown; card?: unknown };
+  if (typeof card !== "string" || !/^[\w-]{1,64}$/.test(card) || !Array.isArray(rows) || !rows.length || !rows.every(isTrustRow) || !rows.some((row: TrustRow) => row.kind === "file")) throw new Error("the post office's trust answer is malformed; nothing was accepted");
+  return { trust: { card, rows } };
 }
 
 export function renderTrustRows(rows: TrustRow[]): string {
@@ -92,7 +93,7 @@ function readTypedLine(input: NodeJS.ReadableStream, signal?: AbortSignal): Prom
 
 /** Prints the card and asks. Only the exact typed line "Trust these files" sends the TrustRequest; anything else accepts nothing and says why. */
 export async function askTrust(answer: TrustAnswer, io: TrustIo): Promise<TrustDecision> {
-  const { rows } = readTrustAnswer(answer)!.trust;
+  const { card, rows } = readTrustAnswer(answer)!.trust;
   io.output.write(`${renderTrustRows(rows)}\n${TRUST_QUESTION}\n  1. Not now\n  2. ${TRUST_ANSWER}\nType "${TRUST_ANSWER}" exactly to accept. Anything else accepts nothing.\n> `);
   // The wait lasts until the answer is settled, trust request included: Ctrl+C in that window ends the exchange.
   io.onWait?.(true);
@@ -100,7 +101,7 @@ export async function askTrust(answer: TrustAnswer, io: TrustIo): Promise<TrustD
     const line = await (io.readLine ? io.readLine() : readTypedLine(io.input, io.signal));
     // Ctrl+C before the request is sent records nothing; once it is sent, the caller's next check stops the replay.
     if (line === TRUST_ANSWER && !io.signal?.aborted) {
-      const request: TrustRequest = { action: "trust", hashes: rows.flatMap((row) => row.kind === "file" ? [row.hash] : []) };
+      const request: TrustRequest = { action: "trust", card, hashes: rows.flatMap((row) => row.kind === "file" ? [row.hash] : []) };
       await io.client.request(request as unknown as Record<string, unknown>);
       return { accepted: true };
     }

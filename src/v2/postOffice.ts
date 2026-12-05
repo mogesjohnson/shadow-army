@@ -22,7 +22,59 @@ import { compareStart, containmentFailedMessage, DownSoldiers, holdGuardOpen, pa
 import { launcherChanged } from "./contain/windows.js";
 import { readVerifiedTrees, sweepTrees, systemOps, type SweepOps, type VerifiedTree } from "./contain/sweep.js";
 import type { LeaseRecord } from "./lease.js";
-import { loadV2Roster, resolveShadowNames } from "./roster.js";
+import { resolveShadowNames, shadowName } from "./roster.js";
+import { buildRoster, RosterError } from "../core/roster.js";
+import { parseConfig } from "../core/config.js";
+import { parseDelegateV2 } from "../core/delegate.js";
+import { parseAgentRules, RulesError } from "../core/rules.js";
+import { TrustStoreUnsafe, isAccepted, mcpServers, normalizeCommonDir, observe, readPolicyFiles, readRecord, accept, sha256, untrustedFiles, type PolicyFile, type PolicyFileRead, type TrustRecord, type Untrusted } from "./trust.js";
+import type { TrustAnswer, TrustRow } from "./cli.js";
+
+/** ARM-7: the reason a use gets while any policy file is untrusted. */
+export const TRUST_WAIT = "the army waits for you to trust this folder's Shadow Army files";
+/** ARM-7: thrown by a use instead of starting anything; `answer` is the trust card, with its identity. */
+export class TrustNeeded extends Error {
+  constructor(readonly answer: TrustAnswer) { super(`nothing was started: ${TRUST_WAIT}`); }
+}
+/** The card as shown (C4): its identity, rows and the hashes an acceptance must name, fixed when it is made. */
+interface TrustCard { id: string; print: string; shown: Untrusted[]; current: { name: PolicyFile; hash: string }[]; hashes: string[]; rows: TrustRow[] }
+/** A gate's outcome: the record and the bytes it checked, and the roster parsed from those same bytes (C1). */
+interface Trusted { commonDir: string; record: TrustRecord | null; files: PolicyFileRead[]; roster: Roster; names: ReadonlyMap<string, string> }
+
+/** A shipped copy, read only for a policy file the folder doesn't have: it needs no trust (ARM-7). */
+const shipped = (name: string): string => { try { return readFileSync(new URL(`../../${name}`, import.meta.url), "utf8"); } catch { return ""; } };
+/**
+ * C1 (ARM-7): the roster from exactly the bytes that were hashed and found accepted, so nothing reads the files
+ * again between the check and the parse. The folder's copy of each file is used in place of the shipped one.
+ */
+export function rosterFromFiles(files: readonly PolicyFileRead[]): { roster: Roster; names: ReadonlyMap<string, string> } {
+  const text = (name: PolicyFile) => { const file = files.find((one) => one.name === name); return file ? file.bytes.toString("utf8") : shipped(name); };
+  const configText = text("shadow.config.json");
+  let rules;
+  try { rules = { all: text("rules.md").replace(/^\uFEFF?\s*#[^\n#][^\n]*\n/, "").trim(), perSoldier: parseAgentRules(text("agent.md")) }; } catch (error) {
+    if (error instanceof RulesError) throw new RosterError(error.message);
+    throw error;
+  }
+  const delegate = parseDelegateV2(text("orchestratorDelegate.md"));
+  const roster = buildRoster(parseConfig(configText), { guide: delegate.guide, policy: { soldiers: delegate.policy.soldiers, monarch: { default: "" } } }, rules);
+  const configured: Record<string, string> = {};
+  for (const [key, entry] of Object.entries((JSON.parse(configText) as { soldiers?: Record<string, { shadowName?: unknown }> }).soldiers ?? {})) {
+    if (entry?.shadowName === undefined) continue;
+    if (typeof entry.shadowName !== "string") throw new RosterError(`"${key}" has a shadowName that is not a string`);
+    configured[key] = entry.shadowName;
+  }
+  return { roster, names: resolveShadowNames([...roster.soldiers.keys()], configured) };
+}
+
+/** The soldiers a folder's `shadow.config.json` sets above supervised, as the card names them. Unparseable bytes name none. */
+function aboveSupervised(bytes: Buffer): TrustRow[] {
+  let soldiers: unknown;
+  try { soldiers = (JSON.parse(bytes.toString("utf8")) as { soldiers?: unknown } | null)?.soldiers; } catch { return []; }
+  if (!soldiers || typeof soldiers !== "object") return [];
+  return Object.entries(soldiers as Record<string, { cli?: unknown; model?: unknown; autonomy?: unknown } | null>).flatMap(([key, one]) =>
+    one?.autonomy !== undefined && one.autonomy !== "supervised" ? [{ kind: "soldier" as const, name: shadowName(key), cli: String(one.cli), model: String(one.model), autonomy: String(one.autonomy) }] : []);
+}
+const EMPTY_ROSTER: Roster = { monarch: { default: "" }, soldiers: new Map(), guide: "", rules: { all: "", perSoldier: new Map() } };
 
 /** Streamed fragments the log holds until their block ends (C1): thinking first, as the CLI streams it. */
 const FRAGMENT_KINDS = ["thinking", "text"] as const;
@@ -78,6 +130,8 @@ export interface OfficeOptions {
   processOps?: SweepOps | null;
   /** How often a turn held for background work lists its tree again (PO-8: 1 s); tests pass less. */
   backgroundPollMs?: number;
+  /** ARM-7: the home whose `.shadow-army/trust/` holds the accepted hashes. Tests pass their own. */
+  trustHome?: string;
 }
 
 /** PO-1: each turn's checkout baseline is kept on disk while the turn runs, so a later post office can close its guard. */
@@ -200,6 +254,8 @@ interface Session {
   answering?: boolean;
   stopAsked?: Set<string>;
   refusedTasks?: Map<string, string>;
+  /** ARM-7 (#143 C6): the card a restart met; the next owner use gets it, never the old channel. */
+  trustWait?: TrustNeeded;
 }
 
 /** The owner's one-line notice for a CLI backing off before an API retry. */
@@ -308,9 +364,16 @@ async function harnessState(run: (args: string[]) => Promise<string>, root: stri
 /** M1 transport foundation. Routing, write claims, handoffs and background-job attribution are later milestones. */
 export class PostOffice {
   readonly root: string;
-  private readonly roster: Roster;
-  /** ARM-3: validated at construction, so a name clash refuses startup. */
-  private readonly names: ReadonlyMap<string, string>;
+  /**
+   * ARM-7 (C1): the roster as the last trust gate parsed it from accepted bytes; empty until a gate passes. A supplied
+   * roster is the caller's own and stands, but the folder's files are still checked before any session opens.
+   */
+  private roster: Roster;
+  /** ARM-3: a supplied roster's names are validated at construction; a loaded one's at each gate. */
+  private names: ReadonlyMap<string, string>;
+  /** ARM-7 (C4): the folder's one card as last shown; an acceptance must name its identity. */
+  private card?: TrustCard;
+  private commonDir?: Promise<string>;
   private readonly logs: SessionLogs;
   private readonly sessions = new Map<string, Session>();
   /** PO-15: soldiers whose containment failed at their close; nothing restarts them by itself. */
@@ -389,11 +452,9 @@ export class PostOffice {
     this.officeGit = this.harness(repo);
     if (options.processOps !== undefined) this.ops = options.processOps ?? undefined;
     else { try { this.ops = systemOps(); } catch { this.ops = undefined; } }
-    const loaded = options.roster
-      ? { roster: options.roster, names: resolveShadowNames([...options.roster.soldiers.keys()], options.names ? Object.fromEntries(options.names) : {}) }
-      : loadV2Roster(root);
-    this.roster = loaded.roster;
-    this.names = loaded.names;
+    // C1 (ARM-7): the folder's own files are read only behind the trust gate, so an untrusted one, valid or not, reaches the card.
+    this.roster = options.roster ?? EMPTY_ROSTER;
+    this.names = options.roster ? resolveShadowNames([...options.roster.soldiers.keys()], options.names ? Object.fromEntries(options.names) : {}) : new Map();
     this.factory = options.channelFactory ?? ((settings) => new ClaudeChannel(settings));
     this.secrets = [options.credential];
     this.logs = new SessionLogs(join(root, ".shadow", "v2", "logs"), this.secrets, {
@@ -798,6 +859,132 @@ export class PostOffice {
     });
   }
 
+  private trustDeps() {
+    return { home: this.options.trustHome ?? homedir(), log: (line: string) => this.record({ type: "trust_record", data: { line } }) };
+  }
+
+  /** ARM-7: the record is named for the common git directory as harness git prints it, lower-cased on Windows. A failed read is not cached. */
+  private repoKey(): Promise<string> {
+    return this.commonDir ??= this.officeGit.run(["rev-parse", "--path-format=absolute", "--git-common-dir"], "other").then((out) => {
+      if (out.code !== 0) { this.commonDir = undefined; throw new Error(`the repository's common git directory can't be read: ${out.stderr.trim()}`); }
+      return normalizeCommonDir(out.stdout.trim());
+    }).catch((error: unknown) => { this.commonDir = undefined; throw error; });
+  }
+
+  /**
+   * ARM-7, the gate every fresh open and restart passes. Each policy file is read once and hashed (C1); any untrusted
+   * one raises the card. Only then is the roster parsed, from those same bytes. C7: a working tree whose files were
+   * all accepted elsewhere gets its own last-trusted list recorded now, so a file later removed here shows as gone.
+   */
+  private async trusted(): Promise<Trusted> {
+    const commonDir = await this.repoKey();
+    const files = await readPolicyFiles(this.root);
+    const deps = this.trustDeps(), worktree = slashKey(this.root);
+    // C5's store check: a store that fails it, or can't be checked, holds no consent; the use says why and starts nothing.
+    const record = await readRecord(deps, commonDir).catch((error: unknown) => {
+      if (error instanceof TrustStoreUnsafe) throw new Error(`nothing was started: the trust store can't be trusted, so no file counts as accepted: ${error.message}`);
+      throw error;
+    });
+    const untrusted = untrustedFiles(record, worktree, files);
+    if (untrusted.length) throw this.raiseCard(record, untrusted, files);
+    const loaded = this.options.roster ? { roster: this.roster, names: this.names } : rosterFromFiles(files);
+    const listed = record?.worktrees[worktree] ?? {};
+    if (files.some((file) => listed[file.name] !== file.hash)) {
+      const seen = await observe(deps, { commonDir, worktree, current: files.map(({ name, hash }) => ({ name, hash })) });
+      if (!seen.ok) throw new Error(`the trust record could not be updated, so nothing was started: ${seen.reason}`);
+    }
+    this.roster = loaded.roster;
+    this.names = loaded.names;
+    return { commonDir, record, files, ...loaded };
+  }
+
+  /**
+   * ARM-7 (C4): the folder's one card. Each file with its full hash (a gone one's last trusted), the soldiers set above
+   * supervised and the servers. A card with the same content keeps its identity, so two uses that meet it share one.
+   */
+  private raiseCard(record: TrustRecord | null, untrusted: Untrusted[], current: PolicyFileRead[], soldier?: string, mcp?: Buffer): TrustNeeded {
+    const last = record?.worktrees[slashKey(this.root)] ?? {};
+    const shown = untrusted.map((file) => ({ ...file, hash: file.hash ?? last[file.name] ?? null }));
+    // Review 230 C3: the soldier is not part of the card's print, so every use meeting the same bytes shares one identity.
+    const rows: TrustRow[] = shown.map((file) => ({ kind: "file", name: file.name, state: file.status, hash: file.hash ?? "" }));
+    const bytesOf = (name: PolicyFile) => shown.some((file) => file.name === name && file.status !== "gone") ? current.find((file) => file.name === name)?.bytes : undefined;
+    const config = soldier ? undefined : bytesOf("shadow.config.json");
+    if (config) rows.push(...aboveSupervised(config));
+    const servers = mcp ?? bytesOf(".mcp.json");
+    if (servers) rows.push(...mcpServers(servers).map((server) => ({ kind: "server" as const, file: ".mcp.json", name: server.name, target: server.target })));
+    const fixed = { shown, current: current.map(({ name, hash }) => ({ name, hash })), hashes: rows.flatMap((row) => row.kind === "file" ? [row.hash] : []), rows };
+    const print = JSON.stringify(fixed);
+    const named = (list: TrustRow[]) => soldier ? list.map((row) => row.kind === "file" ? { ...row, soldier } : row) : list;
+    if (this.card?.print !== print) {
+      this.card = Object.freeze({ id: randomUUID(), print, ...fixed });
+      this.record({ type: "trust_card", data: { card: this.card.id, rows: named(rows), line: TRUST_WAIT } });
+    }
+    return new TrustNeeded({ trust: { card: this.card.id, rows: named(this.card.rows) } });
+  }
+
+  /**
+   * ARM-7: the owner typed "Trust these files" for card `card`. Only the current card's identity, with exactly its
+   * file hashes in order, is accepted (C4); anything else is stale and accepts nothing. The hashes are recorded for
+   * every working tree of the repository, then each restart waiting on the card goes on.
+   */
+  async trust(card: unknown, hashes: unknown): Promise<{ ok: true }> {
+    this.check();
+    const shown = this.card;
+    if (!shown || typeof card !== "string" || card !== shown.id) throw new Error("that trust card is no longer the one waiting; nothing was accepted. Repeat the command to see the current card");
+    if (!Array.isArray(hashes) || hashes.length !== shown.hashes.length || hashes.some((hash, at) => hash !== shown.hashes[at])) throw new Error("the hashes are not the ones the trust card showed; nothing was accepted");
+    const result = await accept(this.trustDeps(), { commonDir: await this.repoKey(), worktree: slashKey(this.root), shown: shown.shown, current: shown.current });
+    if (!result.ok) throw new Error(`nothing was accepted: ${result.reason}`);
+    if (this.card === shown) this.card = undefined;
+    this.record({ type: "trust_accepted", data: { card: shown.id, hashes: shown.hashes } });
+    for (const session of this.sessions.values()) if (session.trustWait) this.restart(session, true);
+    return { ok: true };
+  }
+
+  /** The commit a new checkout is made from, fixed once so its `.mcp.json` is checked at that commit (C2). */
+  private async headCommit(): Promise<string> {
+    const out = await this.officeGit.run(["rev-parse", "--verify", "HEAD^{commit}"], "other");
+    const commit = out.stdout.trim();
+    if (out.code !== 0 || !/^[0-9a-f]{40}([0-9a-f]{24})?$/.test(commit)) throw new Error(`the folder's HEAD can't be read, so nothing was started: ${out.stderr.trim()}`);
+    return commit;
+  }
+
+  /** ARM-7: a session's own `.mcp.json` that no working tree accepted raises the card, named for the soldier. */
+  private mcpCard(key: string, policy: Trusted, bytes: Buffer): TrustNeeded {
+    const status = policy.record?.accepted[".mcp.json"]?.length ? "changed" : "new";
+    return this.raiseCard(policy.record, [{ name: ".mcp.json", status, hash: sha256(bytes) }], policy.files, this.names.get(key) ?? shadowName(key), bytes);
+  }
+
+  /**
+   * C2 (ARM-7, WSP-11): the `.mcp.json` a checkout of `commit` will hold, read by harness git with checkout's own
+   * conversions before the checkout is made. One no working tree accepted raises the card, and nothing is made.
+   */
+  private async checkoutMcp(key: string, policy: Trusted, commit: string): Promise<void> {
+    const listed = await this.officeGit.run(["ls-tree", "--name-only", commit, ".mcp.json"], "other");
+    if (listed.code !== 0) throw new Error(`the checkout's .mcp.json can't be read, so nothing was started: ${listed.stderr.trim()}`);
+    if (!listed.stdout.trim()) return;
+    const out = await this.officeGit.run(["cat-file", "--filters", `${commit}:.mcp.json`], "other");
+    if (out.code !== 0) throw new Error(`the checkout's .mcp.json can't be read, so nothing was started: ${out.stderr.trim()}`);
+    const bytes = out.bytes ?? Buffer.from(out.stdout, "utf8");
+    if (!isAccepted(policy.record, ".mcp.json", sha256(bytes))) throw this.mcpCard(key, policy, bytes);
+  }
+
+  /** C2: the made checkout's `.mcp.json`, read once just before its CLI starts there: only accepted bytes, or none, go on. */
+  private async checkedMcp(key: string, policy: Trusted, cwd: string): Promise<void> {
+    let bytes: Buffer;
+    try { bytes = await readFile(join(cwd, ".mcp.json")); } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+      throw error;
+    }
+    if (!isAccepted(policy.record, ".mcp.json", sha256(bytes))) throw this.mcpCard(key, policy, bytes);
+  }
+
+  /** `army` for the owner's own use (ARM-7): it passes the gate first, so an untrusted folder answers with the card. */
+  async armyTrusted(): Promise<unknown> {
+    this.check();
+    await this.trusted();
+    return this.army();
+  }
+
   army(): unknown {
     this.check();
     return [...this.roster.soldiers.values()].map((spec) => {
@@ -850,6 +1037,8 @@ export class PostOffice {
     const existing = this.sessions.get(key);
     if (existing) {
       await existing.restart;
+      // C6 (ARM-7): a restart waiting on the card tries again now, and a use it still can't serve gets that card.
+      if (existing.trustWait) { this.restart(existing, true); await existing.restart; if (existing.trustWait) throw existing.trustWait; }
       if (existing.down) throw new Error(`channel ${key} is down; reconnect explicitly`);
       // One process has one working directory, so a session's claims are fixed when it opens.
       const held = existing.write ? [...existing.write.claims].sort() : undefined;
@@ -870,6 +1059,8 @@ export class PostOffice {
   private async makeSession(key: string, claims?: string[]): Promise<Session> {
     // PO-1: no channel opens before the recovery of earlier post offices is done.
     await this.recover();
+    // ARM-7: nothing opens, and no snapshot or worktree is made, while a policy file is untrusted.
+    const policy = await this.trusted();
     const spec = this.roster.soldiers.get(key);
     if (!spec) throw new Error(`unknown soldier ${key}`);
     if (spec.cli !== "claude") throw new Error(`${key}: ${spec.cli} live channels are not implemented in M1`);
@@ -884,7 +1075,10 @@ export class PostOffice {
     }
     // Bad or overlapping claims throw here, naming the holder, before any process starts (WSP-2).
     // WSP-10: the worktree is made by harness git under the hold, and its identity is recorded as it is made.
-    const ws = claims?.length ? await openWriteSession({ cwd: this.root, soldier: key, claims, ttlMs: WRITE_LEASE_MS, git: this.sessionGit() }) : undefined;
+    // C2: the checkout's `.mcp.json` is checked before it is made, at the commit it will be made from.
+    const base = await this.headCommit();
+    await this.checkoutMcp(key, policy, base);
+    const ws = claims?.length ? await openWriteSession({ cwd: this.root, soldier: key, claims, ttlMs: WRITE_LEASE_MS, git: this.sessionGit(), baseRef: base }) : undefined;
     const id = `session-${randomUUID()}`;
     let snapshot: Snapshot | undefined, tree: TreeRecord | undefined;
     let wsRepo: GitRepo | undefined;
@@ -899,8 +1093,12 @@ export class PostOffice {
       }
       // WSP-11: a soldier whose snapshot can't be made does not start, and never runs in the folder itself.
       if (!ws && !this.snapshots.ok) throw new Error(`${key} can't start: ${this.snapshots.reason}`);
-      if (!ws && this.snapshots.ok) { await this.unheld(); snapshot = await this.openRecorded(this.snapshots.root, id); }
-    } catch (error) { if (!this.keepsTree(id)) await tree?.remove().catch(() => {}); await ws?.release(); throw error; }
+      if (!ws && this.snapshots.ok) { await this.unheld(); snapshot = await this.openRecorded(this.snapshots.root, id, base); }
+      await this.checkedMcp(key, policy, ws ? ws.cwd : snapshot!.path);
+    } catch (error) {
+      if (snapshot) await this.dropSnapshot(snapshot);
+      if (!this.keepsTree(id)) await tree?.remove().catch(() => {}); await ws?.release(); throw error;
+    }
     const cwd = ws ? ws.cwd : snapshot!.path;
     const session: Session = { spec, id, cwd, instructions, ...(snapshot ? { snapshot } : {}), ...(tree ? { tree } : {}), generation: 0, restarts: 0, crashes: [], down: false, tainted: false, restartPending: false, ...(ws ? { write: { ws, repo: wsRepo!, claims: [...claims!] } } : {}) };
     // C3: other calls wait on the opening promise; the session is published only once its lease and channel exist.
@@ -983,11 +1181,11 @@ export class PostOffice {
   }
 
   /** WSP-11: a snapshot with its record: the path before it is made, its git folder and HEAD once it is, for a later start. */
-  private async openRecorded(root: string, sessionId: string): Promise<Snapshot> {
+  private async openRecorded(root: string, sessionId: string, ref?: string): Promise<Snapshot> {
     const file = join(snapshotsDir(this.root), `${sessionId}.json`);
     // The snapshot root goes in the record too: a later start finds it even after SHADOW_ARMY_SNAPSHOTS changed.
     await writeAtomic(file, JSON.stringify({ path: join(snapshotSubfolder(root, this.root), sessionId), root }));
-    const snapshot = await openSnapshot({ root, folder: this.root, sessionId, repo: this.repo, git: this.harness });
+    const snapshot = await openSnapshot({ root, folder: this.root, sessionId, repo: this.repo, git: this.harness, ...(ref ? { ref } : {}) });
     // Its git folder is recorded before the HEAD read joins it to the hold: a kill between them leaves a made snapshot's
     // record, which a later start removes as the hold's own, worktree entry included, rather than as one never made.
     await writeAtomic(file, JSON.stringify({ path: snapshot.path, root, gitDir: snapshot.gitDir }));
@@ -1236,43 +1434,84 @@ export class PostOffice {
     if (this.backlogFull) session.channel.pause?.();
   }
 
-  private restart(session: Session): void {
+  /** `waited`: the restart already served its delay and waits on the trust card (C6); it goes straight to the fresh open. */
+  private restart(session: Session, waited = false): void {
     if (session.restart || this.closed || session.down || !session.restartPending) return;
     session.restart = (async () => {
-      await session.channel?.close();
-      if (this.closed || session.down) return;
-      const delays = this.options.restartDelaysMs ?? RESTART_DELAYS_MS;
-      if (session.crashes.length > delays.length) {
-        session.down = true;
-        this.record({ soldier: session.spec.key, type: "down", data: { reason: `${session.crashes.length} crashes within 10 minutes; reconnect explicitly` } }, session);
-        return;
+      if (!waited) {
+        await session.channel?.close();
+        if (this.closed || session.down) return;
+        const delays = this.options.restartDelaysMs ?? RESTART_DELAYS_MS;
+        if (session.crashes.length > delays.length) {
+          session.down = true;
+          this.record({ soldier: session.spec.key, type: "down", data: { reason: `${session.crashes.length} crashes within 10 minutes; reconnect explicitly` } }, session);
+          return;
+        }
+        // PO-1: wait 1, 5, then 30 seconds before each restart; closing the session ends the wait.
+        await new Promise<void>((resolve) => {
+          const timer = setTimeout(resolve, delays[session.crashes.length - 1] ?? 0);
+          session.wake = () => { clearTimeout(timer); resolve(); };
+        });
+        session.wake = undefined;
+        if (this.closed || session.down) return;
+        session.restarts = session.crashes.length;
       }
-      // PO-1: wait 1, 5, then 30 seconds before each restart; closing the session ends the wait.
-      await new Promise<void>((resolve) => {
-        const timer = setTimeout(resolve, delays[session.crashes.length - 1] ?? 0);
-        session.wake = () => { clearTimeout(timer); resolve(); };
-      });
-      session.wake = undefined;
-      if (this.closed || session.down) return;
-      session.restarts = session.crashes.length;
-      // WSP-11: a fresh session gets a fresh snapshot; the old one's writes were reported when its turn's guard closed.
-      if (session.snapshot && this.snapshots.ok) {
-        if (!await this.dropSnapshot(session.snapshot, session)) throw new Error(`the old snapshot ${session.snapshot.path} could not be removed; reconnect explicitly`);
-        // Removed, so no longer this session's: a failed open below leaves nothing for reconnect to remove again.
-        session.snapshot = undefined;
-        await this.unheld();
-        session.snapshot = await this.openRecorded(this.snapshots.root, `${session.id}-r${session.restarts}`);
-        session.cwd = session.snapshot.path;
+      session.trustWait = undefined;
+      try { await this.reopen(session); } catch (error) {
+        if (!(error instanceof TrustNeeded)) throw error;
+        // C6: the card itself is kept for the next owner use; nothing of the old generation serves it.
+        session.trustWait = error;
+        const key = session.spec.key;
+        this.record({ soldier: key, type: "trust_wait", data: { line: `${this.names.get(key) ?? key} not restarted: ${TRUST_WAIT}` } }, session);
       }
-      this.start(session);
-      this.record({ soldier: session.spec.key, type: "restarted", data: { attempt: session.restarts, replayed: false } }, session);
     })().catch((error: unknown) => {
       session.down = true;
       this.record({ soldier: session.spec.key, type: "down", data: { reason: String(error) } }, session);
     }).finally(() => {
       session.restart = undefined;
-      if (session.restartPending && !session.active && !session.down && !this.closed) this.restart(session);
+      if (session.restartPending && !session.trustWait && !session.active && !session.down && !this.closed) this.restart(session);
     });
+  }
+
+  /**
+   * A restart is a fresh open (PO-1, ARM-7): the trust gate, then the roster as accepted now decides again whether the
+   * soldier may open and write (#143 C3), then the new checkout's `.mcp.json` is checked (C2). The old snapshot goes
+   * first, so none stays open while the card waits; revoked write access releases the claims and leaves it down.
+   */
+  private async reopen(session: Session): Promise<void> {
+    const key = session.spec.key;
+    // WSP-11: a fresh session gets a fresh snapshot; the old one's writes were reported when its turn's guard closed.
+    if (session.snapshot && this.snapshots.ok) {
+      if (!await this.dropSnapshot(session.snapshot, session)) throw new Error(`the old snapshot ${session.snapshot.path} could not be removed; reconnect explicitly`);
+      // Removed, so no longer this session's: a failed open below leaves nothing for reconnect to remove again.
+      session.snapshot = undefined;
+    }
+    const policy = await this.trusted();
+    const spec = this.roster.soldiers.get(key);
+    const refused = !spec ? `${key} is no longer in the roster`
+      : spec.cli !== "claude" ? `${key}: ${spec.cli} live channels are not implemented in M1`
+      : session.write && (!spec.write || !spec.roles.includes("build")) ? `${key} cannot write any more: claims need the build role and write access in the roster` : undefined;
+    if (refused) { await this.releaseWrite(session); throw new Error(`${refused}; reconnect`); }
+    if (session.write && !(await this.renewLease(session))) throw new Error("the claims lease was lost, so the files may have changed hands; reconnect to start fresh");
+    session.spec = spec!;
+    session.instructions = buildStandingInstructions(this.roster, spec!, { readOnly: !session.write, names: this.names });
+    if (session.write) await this.checkedMcp(key, policy, session.cwd);
+    else {
+      if (!this.snapshots.ok) throw new Error(`${key} can't start: ${this.snapshots.reason}`);
+      const base = await this.headCommit();
+      await this.checkoutMcp(key, policy, base);
+      await this.unheld();
+      session.snapshot = await this.openRecorded(this.snapshots.root, `${session.id}-r${session.restarts}`, base);
+      session.cwd = session.snapshot.path;
+      try { await this.checkedMcp(key, policy, session.cwd); } catch (error) {
+        if (await this.dropSnapshot(session.snapshot, session)) session.snapshot = undefined;
+        throw error;
+      }
+    }
+    // C3: shutdown is checked again just before the start.
+    if (this.closed || session.down) return;
+    this.start(session);
+    this.record({ soldier: key, type: "restarted", data: { attempt: session.restarts, replayed: false } }, session);
   }
 
   async send(key: string, text: string, options: TurnOptions = {}): Promise<TurnResult> {

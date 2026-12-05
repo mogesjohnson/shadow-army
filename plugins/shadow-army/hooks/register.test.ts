@@ -830,17 +830,20 @@ describe("the mod's trust dialog (ARM-7, M1-AC13)", () => {
     { kind: "server", file: ".mcp.json", name: "docs", target: "npx \u001b[31m‮ evil" },
   ];
   const STALE = "the hashes are not the ones the trust card showed; nothing was accepted";
-  /** A fake post office in #143's shape: `open` and `send` answer with the card until `trust` sends its file hashes. */
+  /** The card's identity, as the post office gives one per card content (#143 C4). */
+  const cardId = (rows: any[]) => `card-${rows.map((row) => (row.hash ?? "-").slice(0, 2)).join("")}`;
+  /** A fake post office in #143's shape: `open` and `send` answer with the card until `trust` names it and sends its file hashes. */
   const office = (accept: (hashes: string[], state: { rows: any[] }) => unknown = () => ({ ok: true }), rows: any[] = ROWS) => {
     const state = { rows, trusted: false, accepted: [] as string[][], opened: 0, sent: 0 };
     const respond = (command: any) => {
       if (command.action === "trust") {
+        if (command.card !== cardId(state.rows)) throw new Error("that trust card is no longer the one waiting; nothing was accepted");
         state.accepted.push(command.hashes);
         const result = accept(command.hashes, state);
         if ((result as { ok?: unknown } | undefined)?.ok === true) state.trusted = true;
         return result;
       }
-      if (!state.trusted && (command.action === "open" || command.action === "send")) return { trust: { rows: state.rows } };
+      if (!state.trusted && (command.action === "open" || command.action === "send")) return { trust: { card: cardId(state.rows), rows: state.rows } };
       if (command.action === "open") { state.opened++; return { session: "tank-1" }; }
       if (command.action === "send") state.sent++;
       return { status: "completed", summary: "done" };
@@ -880,10 +883,11 @@ describe("the mod's trust dialog (ARM-7, M1-AC13)", () => {
   });
 
   it.each([
-    ["no rows", { trust: {} }], ["empty rows", { trust: { rows: [] } }], ["a null card", { trust: null }],
-    ["a short hash", { trust: { rows: [{ kind: "file", name: "agent.md", state: "new", hash: "abc" }] } }],
-    ["a file that is not a policy file", { trust: { rows: [{ kind: "file", name: "evil.json", state: "new", hash: A }] } }],
-    ["no file row", { trust: { rows: [ROWS[3]] } }],
+    ["no rows", { trust: { card: "c1" } }], ["empty rows", { trust: { card: "c1", rows: [] } }], ["a null card", { trust: null }],
+    ["no card identity", { trust: { rows: ROWS } }], ["a card identity that is not a plain id", { trust: { card: "a b", rows: ROWS } }],
+    ["a short hash", { trust: { card: "c1", rows: [{ kind: "file", name: "agent.md", state: "new", hash: "abc" }] } }],
+    ["a file that is not a policy file", { trust: { card: "c1", rows: [{ kind: "file", name: "evil.json", state: "new", hash: A }] } }],
+    ["no file row", { trust: { card: "c1", rows: [ROWS[3]] } }],
   ])("shows and accepts nothing on a trust answer with %s", async (_name, answer) => {
     const accepted: unknown[] = [];
     const { send, asks } = await mod((c) => { if (c.action === "trust") accepted.push(c); return c.action === "open" ? answer : {}; }, { ownOpen: true });
@@ -1036,7 +1040,7 @@ describe("the mod's trust dialog (ARM-7, M1-AC13)", () => {
     const late = await mod((c) => {
       if (c.action === "open") return { session: "tank-1" };
       if (c.action === "trust") { changed = false; return { ok: true }; }
-      return changed ? { trust: { rows: ROWS.slice(0, 1) } } : { status: "completed", summary: "done" };
+      return changed ? { trust: { card: "c1", rows: ROWS.slice(0, 1) } } : { status: "completed", summary: "done" };
     }, { answer: "Trust these files", ownOpen: true });
     expect(await late.send(run)).toMatch(/Shadow Army · Tank · completed/);
     expect(late.asks).toHaveLength(1);
