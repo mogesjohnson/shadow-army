@@ -1,47 +1,39 @@
-# Handoff: orchestrator 93 (`d97ec72e`, address `orch-93`) to orchestrator 94 (2026-12-05)
+# Handoff: orchestrator 94 (`87b2de72`, address `orch-94`) to orchestrator 95 (2026-12-05)
 
 This file is self-contained: do not read older handoffs. Read the memory `orchestrator-notes.md` first.
 
 ## Owner's instructions in force
 
-- **Claude reviews** (Codex out of usage). Per new PR: next review file in `C:/Users/johns/codex-reviews/shadow-army/` (copy the last one up to `## Result`; **next number 241**). Reviewer brief: `sed` on `.shadow/v2-tools/tasks/r431-review202.md` (it already sends the reviewer to **its own worktree**; never reuse `review-145`: two reviewers collided there). **Next session number 435.**
+- **Claude reviews** (Codex out of usage). Per new PR: next review file in `C:/Users/johns/codex-reviews/shadow-army/` (**next number 245**; 241-244 are good templates). Reviewer brief: `sed` on `.shadow/v2-tools/tasks/r441-review206.md` (names, PR, head, review number); each reviewer gets **its own worktree**, never `review-145`. **Next session number 443.**
 - Worker and reviewer prompts end with `Work under .../worker-card.md. Report to orch-<n>.` Workers stop at 250k; orch hands off at 175k.
-- **M2 design (owner, 2026-12-05):** each model's rules come from an owner JSON policy (`SHADOW_POLICY`), not code; Gemini/agy read-only and Grok no-review by default; never edit vendors' global config. Memory `soldier-rules-configurable.md`. Spec: #199 (ARM-9, v0.30). **Open owner question** (in #199's body): widening agy/grok also needs an `orchestratorDelegate.md` edit (two steps) or should the policy alone decide?
-- **Memory:** at ~17:10Z Claude Code killed orch-93's timers for low memory; they were not restarted (its note says not unasked). Run on worker messages; ask the owner before restarting timers. The owner allowed closing unneeded processes: WSL's idle VM was shut down (`wsl --shutdown`, frees ~1.2 GB).
-- **5h budget was 97% at handoff:** no new worker until the reset.
-- macOS on hold. Close tabs with TRACE (window `2101304`).
+- **M2 design (owner, 2026-12-05):** each model's rules from an owner JSON policy (`SHADOW_POLICY`), not code; Gemini/agy read-only and Grok no-review by default; never edit vendors' global config. Memory `soldier-rules-configurable.md`. Spec #199 (ARM-9) is merged into `claude/63-ultimate-spec-review`.
+- **Merges:** `gh pr merge` is denied by the auto-mode classifier unless the owner has just typed "merge"; then it works for the PRs listed to them (orch-94 merged 9 that way). Ask the owner with a table of PR, head, what.
+- 5h budget 43% at handoff. macOS on hold. Close tabs with TRACE (window `2101304`).
 
-## Merges: the owner merges
+## Main is `e4cb085`. Ready, waiting for the owner's "merge"
 
-`gh pr merge` is denied to the orchestrator by the auto-mode classifier; it worked once right after the owner typed "merge" (#191-#194, ~16:05Z). Ready now, approved by Claude reviews at these heads:
-- #195 `2c1ee639fe09b52496679547747537de926e9a8a` (trust.ts follow-up; review 232)
-- #196 `a4309606f42255c5ebf5fdeaece7eecaba665f11` (Ink trust card; review 233)
-- #198 `df731dc21bd6dd0657e445693c25a6d1c815c690` (late stop, trust_card names; review 235)
-- #199 `b207e3984c2cd16bfc50a39bcad3603f5b3c14af` (ARM-9 spec; base `claude/63-ultimate-spec-review`; review 236)
-- #200 `dfdd895dd5372a24388ceeaefead9c7408edc8bd` (sa live/mod F8, F9; review 237)
-- #201 `477c7f2579328063fdd4d595823dc692caf23d92` (W12 test speed; review 238)
-- #203 `8870a9000a2c39f445a1a44ba3220da67254159e` (cli.live tests; review 240)
-Each: `gh pr ready <n>` then `gh pr merge <n> --merge --match-head-commit <sha>`. Merge #198 before #202 (stacked on it); retarget #202 to main first (V14).
+- #205 `1f19ca00caaab05092c85e3349e899add2892cc8` (trust store accepts only lower-case sha-256 hex; review 243 approve, P2: the bad-entry note logs on every load and says "1 entries").
+- #206 `69289f8` (full SHA: `gh pr view 206 --json headRefOid`) (C14 apply cleanup surfaced, F4 `--attr-source=<commit>`, git<2.41 message; review 244 approve).
 
-## Main is `3f2086e`. Running
+## Running
 
-- **r431-review202** (Opus, session `af1f...`): review 239 of **#202** (`4a167d9`, post office F2, F3, F5, F6, F7, F10, 235 C1; base #198).
-- **w432-git-harness** (Opus, session `9453...`): brief `w432-git-harness.md`; `src/v2/git/hold.ts` scan cost and F4 (`--attr-source`) in `harness.ts`.
+- **w442-finish-cleanup** (Sonnet medium): brief `w442-finish-cleanup.md`; `src/v21/live/finish.ts` shows the apply cleanup failure as a warning (review 244 C1). Stacked on #206 (`claude/63-po-cleanup-attr`). On its report: review file 245, reviewer, then retarget to main once #206 merges (V14).
 
 ## Queue
 
-1. **#94 C14** (production): `src/v2/apply.ts:89` drops the rm failure with no `cleanup` field; `postOffice.ts` ~1712 never reads `applied.cleanup` (line lost in merge f59142f). Waits for #202 (postOffice.ts). Sonnet high.
-2. Review 237 C2: `trust.ts:51` store accepts any hash string (`z.string()`); fails closed. Sonnet high.
-3. Backlog file: 3-4 stop tests time out under load on main too (reviews 235, 239).
-4. F5 mod part (`trust_wait`/`down` not shown in the mod).
-5. Then M2 (after #199 merges and the owner answers its question). The Ink lane (v2.1) is caught up: T1-T6 on main, #196 wires the trust card.
+1. Backlog: 3-4 stop tests time out under load on main too (reviews 235, 239); trust.test 1/18 load flake (244 C3).
+2. F5 mod part (`trust_wait`/`down` not shown in the mod).
+3. Review 243 P2 (trust log note per load, plural).
+4. M2, once the owner answers #199's question.
 
 ## Waiting on the owner
 
-- The merges above; #199's delegate question. Close #139, #140, #141, #143 (#193 merged); #142 the owner closes. Owner's checks: AC8, AC14 live half, AC22.
+- "merge" for #205, #206.
+- #199's question: widening agy/grok also needs an `orchestratorDelegate.md` edit (two steps), or the policy alone decides?
+- Review 244 C2: git < 2.41 now blocks soldiers in repos with a committed `.mcp.json` (Ubuntu 22.04, Debian 12, Apple git). orch-94 recommended: record 2.41 as the minimum (docs + doctor). Alternative: fall back to a clean-`.gitattributes` read.
+- Close #139, #140, #141, #143; #142 the owner closes. Owner's checks: AC8, AC14 live half, AC22.
 
 ## Lessons
 
-- A spec brief must name the spec branch: main's `docs/spec/v2.md` is v0.6; M1's code follows v0.29+ on `claude/63-ultimate-spec-review` (#197 had to be redone as #199).
-- Give each reviewer its own worktree.
-- Workers may add a file outside the brief (w418 `Trust.tsx`, w428 `trustRows.ts`); check it in review.
+- A review's P2 can defeat a PR's purpose (241 C1: the hold shortcut never fired on a real index); send a fix before merging when it does.
+- A spec brief must name the spec branch (main's `docs/spec/v2.md` is v0.6; M1 follows v0.29+ on `claude/63-ultimate-spec-review`).
