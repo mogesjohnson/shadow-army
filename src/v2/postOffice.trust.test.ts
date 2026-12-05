@@ -7,7 +7,9 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { makeRepo } from "../workspace/testRepo.testutil.js";
 import type { ChannelOptions, NativeChannel } from "./channel.js";
+import { HarnessGit } from "./git/harness.js";
 import { PostOffice, TrustNeeded, type OfficeEvent } from "./postOffice.js";
+import type { GitFactory } from "./snapshot.js";
 import { credential, until } from "./fixture-main.testutil.js";
 import { offices, repos, snapshots, useOfficeHooks } from "./postOffice.testutil.js";
 import { accept, gitCommonDir, readRecord, sha256, type PolicyFile } from "./trust.js";
@@ -20,7 +22,7 @@ const DELEGATE = "---\nsoldiers:\n  scout:\n    roles: [review]\n    write: fals
 const config = (autonomy = "supervised", tankModel = "m2") => JSON.stringify({ soldiers: { scout: { cli: "claude", model: "m1", autonomy }, tank: { cli: "claude", model: tankModel } } });
 const slash = (path: string) => { const out = path.replace(/\\/g, "/"); return process.platform === "linux" ? out : out.toLowerCase(); };
 
-async function folder(files: Record<string, string> = { "shadow.config.json": config("auto"), "orchestratorDelegate.md": DELEGATE, "agent.md": "" }) {
+async function folder(files: Record<string, string> = { "shadow.config.json": config("auto"), "orchestratorDelegate.md": DELEGATE, "agent.md": "" }, extra: Partial<Parameters<typeof PostOffice.create>[0]> = {}) {
   const repo = makeRepo({ "README.md": "x\n", ...files }); repos.push(repo);
   const home = await mkdtemp(join(homedir(), ".sa-test-trust-home-")); homes.push(home);
   const started: ChannelOptions[] = [];
@@ -29,7 +31,7 @@ async function folder(files: Record<string, string> = { "shadow.config.json": co
     started.push(options);
     return { async send() { return { status: "completed", text: "ok", refusal: false }; }, async interrupt() {}, async respondApproval() {}, async close() {} };
   };
-  const office = await PostOffice.create({ cwd: repo.dir, credential, channelFactory: stub, trustHome: home, restartDelaysMs: [0, 0, 0], onEvent: (event) => events.push(event) });
+  const office = await PostOffice.create({ cwd: repo.dir, credential, channelFactory: stub, trustHome: home, restartDelaysMs: [0, 0, 0], onEvent: (event) => events.push(event), ...extra });
   offices.push(office);
   return { repo, home, office, started, events };
 }
@@ -113,6 +115,57 @@ describe("the trust gate (ARM-7)", () => {
     await t.office.trust(shown.card, fileHashes(shown));
     const opened = await t.office.open("scout");
     expect(await readFile(join(opened.cwd, ".mcp.json"), "utf8")).toBe(committed);
+  });
+
+  it("reads the checkout's .mcp.json by the commit's own attributes, not the folder's uncommitted ones (F4)", async () => {
+    const committed = `${JSON.stringify({ mcpServers: { tool: { command: "node", args: ["server.js"] } } }, null, 2)}\n`;
+    const t = await folder({ "shadow.config.json": config(), "orchestratorDelegate.md": DELEGATE, "agent.md": "", ".mcp.json": committed, ".gitattributes": ".mcp.json text eol=crlf\n" });
+    // The commit's own attributes make a checkout write CRLF; the folder's uncommitted ones would leave the bytes as committed.
+    await writeFile(join(t.repo.dir, ".gitattributes"), ".mcp.json -text\n");
+    await writeFile(join(t.repo.dir, ".mcp.json"), JSON.stringify({ mcpServers: {} }));
+    const folderCard = await card(t.office.open("scout"));
+    await t.office.trust(folderCard.card, fileHashes(folderCard));
+    const shown = await card(t.office.open("scout"));
+    expect(shown.rows[0]).toEqual({ kind: "file", name: ".mcp.json", state: "changed", hash: sha256(committed.replace(/\n/g, "\r\n")), soldier: "scout" });
+  });
+
+  it("names the git version needed when git has no --attr-source, starting nothing (review 241 C3)", async () => {
+    const committed = JSON.stringify({ mcpServers: { tool: { command: "node", args: ["server.js"] } } });
+    // Git before 2.41 refuses the option with its usage text; every other command is the real harness git.
+    const gitFactory: GitFactory = (repo) => {
+      const harness = new HarnessGit({ repo, hooksDir: join(repo.workTree, ".shadow", "v2", "hooks") });
+      return { run: async (args, kind, cwd) => args[0]!.startsWith("--attr-source")
+        ? { code: 129, stdout: "", stderr: `unknown option: ${args[0]}\nusage: git [-v | --version] [-h | --help] [-C <path>] <command> [<args>]\n` }
+        : harness.run(args, kind, cwd) };
+    };
+    const t = await folder({ "shadow.config.json": config(), "orchestratorDelegate.md": DELEGATE, "agent.md": "", ".mcp.json": committed }, { gitFactory });
+    const first = await card(t.office.open("scout"));
+    await t.office.trust(first.card, fileHashes(first));
+    const before = snapshotsMade().length;
+    const error = await t.office.open("scout").then(() => undefined, (e: unknown) => e as Error);
+    expect(error).toBeInstanceOf(Error);
+    expect(error!.message).toContain("git is older than 2.41");
+    expect(error!.message).toContain("nothing was started");
+    expect(error!.message).not.toContain("usage:");
+    expect(snapshotsMade().length).toBe(before);
+    expect(t.started).toHaveLength(0);
+  });
+
+  it("keeps git's own error when reading the checkout's .mcp.json fails for another reason (review 241 C3)", async () => {
+    const committed = JSON.stringify({ mcpServers: { tool: { command: "node", args: ["server.js"] } } });
+    const gitFactory: GitFactory = (repo) => {
+      const harness = new HarnessGit({ repo, hooksDir: join(repo.workTree, ".shadow", "v2", "hooks") });
+      return { run: async (args, kind, cwd) => args[0]!.startsWith("--attr-source")
+        ? { code: 128, stdout: "", stderr: "fatal: bad --attr-source or GIT_ATTR_SOURCE" }
+        : harness.run(args, kind, cwd) };
+    };
+    const t = await folder({ "shadow.config.json": config(), "orchestratorDelegate.md": DELEGATE, "agent.md": "", ".mcp.json": committed }, { gitFactory });
+    const first = await card(t.office.open("scout"));
+    await t.office.trust(first.card, fileHashes(first));
+    const error = await t.office.open("scout").then(() => undefined, (e: unknown) => e as Error);
+    expect(error!.message).toContain("fatal: bad --attr-source or GIT_ATTR_SOURCE");
+    expect(error!.message).not.toContain("older than");
+    expect(t.started).toHaveLength(0);
   });
 
   it("gives two soldiers that meet the same checkout .mcp.json one card with one identity (review 230 C3)", async () => {
