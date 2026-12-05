@@ -36,6 +36,8 @@ export const TRUST_WAIT = "the army waits for you to trust this folder's Shadow 
 export class TrustNeeded extends Error {
   constructor(readonly answer: TrustAnswer) { super(`nothing was started: ${TRUST_WAIT}`); }
 }
+/** F6: a restart's gate that could not run (the trust store unreadable, unsafe or busy): held for the next use, never down. */
+class GateFailed extends Error {}
 /** The card as shown (C4): its identity, rows and the hashes an acceptance must name, fixed when it is made. */
 interface TrustCard { id: string; print: string; shown: Untrusted[]; current: { name: PolicyFile; hash: string }[]; hashes: string[]; rows: TrustRow[] }
 /** A gate's outcome: the record and the bytes it checked, and the roster parsed from those same bytes (C1). */
@@ -256,8 +258,8 @@ interface Session {
   answering?: boolean;
   stopAsked?: Set<string>;
   refusedTasks?: Map<string, string>;
-  /** ARM-7 (#143 C6): the card a restart met; the next owner use gets it, never the old channel. */
-  trustWait?: TrustNeeded;
+  /** ARM-7 (#143 C6): the card a restart met, or (F6) why its gate could not run; the next owner use tries again or gets it. */
+  trustWait?: TrustNeeded | GateFailed;
 }
 
 /** The owner's one-line notice for a CLI backing off before an API retry. */
@@ -377,6 +379,8 @@ export class PostOffice {
   private card?: TrustCard;
   /** Review 231 C1: every soldier that has met the current card, in the order they did; the card event names them all. */
   private cardSoldiers: string[] = [];
+  /** F5: counts acceptances, so a restart whose gate ran across one tries again instead of waiting on the card it met. */
+  private accepts = 0;
   private commonDir?: Promise<string>;
   private readonly logs: SessionLogs;
   private readonly sessions = new Map<string, Session>();
@@ -947,6 +951,7 @@ export class PostOffice {
     const result = await accept(this.trustDeps(), { commonDir: await this.repoKey(), worktree: slashKey(this.root), shown: shown.shown, current: shown.current });
     if (!result.ok) throw new Error(`nothing was accepted: ${result.reason}`);
     if (this.card === shown) this.card = undefined;
+    this.accepts++;
     this.record({ type: "trust_accepted", data: { card: shown.id, hashes: shown.hashes } });
     for (const session of this.sessions.values()) if (session.trustWait) this.restart(session, true);
     return { ok: true };
@@ -1469,12 +1474,18 @@ export class PostOffice {
         session.restarts = session.crashes.length;
       }
       session.trustWait = undefined;
-      try { await this.reopen(session); } catch (error) {
-        if (!(error instanceof TrustNeeded)) throw error;
-        // C6: the card itself is kept for the next owner use; nothing of the old generation serves it.
-        session.trustWait = error;
-        const key = session.spec.key;
-        this.record({ soldier: key, type: "trust_wait", data: { line: `${this.names.get(key) ?? key} not restarted: ${TRUST_WAIT}` } }, session);
+      for (;;) {
+        const accepts = this.accepts;
+        try { await this.reopen(session); } catch (error) {
+          if (!(error instanceof TrustNeeded) && !(error instanceof GateFailed)) throw error;
+          // F5: an acceptance made while this gate ran may cover the card it met, and no trust() call will restart it again.
+          if (error instanceof TrustNeeded && accepts !== this.accepts && !this.closed && !session.down) continue;
+          // C6: the card itself is kept for the next owner use; nothing of the old generation serves it. F6: so is a gate that failed.
+          session.trustWait = error;
+          const key = session.spec.key, why = error instanceof TrustNeeded ? TRUST_WAIT : `${error.message}; the next use tries again`;
+          this.record({ soldier: key, type: "trust_wait", data: { line: `${this.names.get(key) ?? key} not restarted: ${why}` } }, session);
+        }
+        break;
       }
     })().catch(async (error: unknown) => {
       session.down = true;
@@ -1500,7 +1511,9 @@ export class PostOffice {
       // Removed, so no longer this session's: a failed open below leaves nothing for reconnect to remove again.
       session.snapshot = undefined;
     }
-    const policy = await this.trusted();
+    const policy = await this.trusted().catch((error: unknown) => {
+      throw error instanceof TrustNeeded ? error : new GateFailed(error instanceof Error ? error.message : String(error));
+    });
     // F2: the roster this gate accepted, not the shared one, which another open's gate may replace during the awaits below.
     const spec = policy.roster.soldiers.get(key);
     const refused = !spec ? `${key} is no longer in the roster`

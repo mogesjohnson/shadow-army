@@ -213,4 +213,42 @@ describe("the trust gate (ARM-7)", () => {
     await until(() => released > 0);
     expect(t.started).toHaveLength(1);
   });
+
+  it("retries a restart whose gate met the card while the owner accepted it (F5)", async () => {
+    const t = await folder({ "shadow.config.json": config(), "orchestratorDelegate.md": DELEGATE, "agent.md": "" });
+    const first = await card(t.office.open("scout"));
+    await t.office.trust(first.card, fileHashes(first));
+    await t.office.open("scout");
+    const inner = t.office as unknown as { trusted: () => Promise<unknown> };
+    const gate = inner.trusted.bind(t.office);
+    let reached!: () => void, release!: () => void;
+    const met = new Promise<void>((done) => { reached = done; }), held = new Promise<void>((done) => { release = done; });
+    // The restart's gate meets the card, then the owner's acceptance lands before the restart records its wait.
+    inner.trusted = async () => { try { return await gate(); } catch (error) { inner.trusted = gate; reached(); await held; throw error; } };
+    await writeFile(join(t.repo.dir, "shadow.config.json"), config("auto"));
+    t.started[0]!.onEvent({ type: "closed", data: {} });
+    await met;
+    const shown = t.events.filter((event) => event.type === "trust_card").at(-1)!.data as { card: string; rows: Array<{ kind: string; hash?: string }> };
+    await t.office.trust(shown.card, fileHashes(shown));
+    release();
+    await until(() => t.started.length === 2);
+    expect(t.started[1]!.autonomy).toBe("auto");
+  });
+
+  it("holds a restart whose trust store can't be read for the owner's next use, which tries again, instead of taking it down (F6)", async () => {
+    const t = await folder({ "shadow.config.json": config(), "orchestratorDelegate.md": DELEGATE, "agent.md": "" });
+    const first = await card(t.office.open("scout"));
+    await t.office.trust(first.card, fileHashes(first));
+    await t.office.open("scout");
+    const inner = t.office as unknown as { trusted: () => Promise<unknown> };
+    const gate = inner.trusted.bind(t.office);
+    inner.trusted = async () => { inner.trusted = gate; throw new Error("the trust store is busy"); };
+    t.started[0]!.onEvent({ type: "closed", data: {} });
+    await until(() => t.events.some((event) => event.type === "trust_wait" || event.type === "down"));
+    expect(t.events.filter((event) => event.type === "down")).toEqual([]);
+    expect(JSON.stringify(t.events.find((event) => event.type === "trust_wait")!.data)).toContain("the trust store is busy; the next use tries again");
+    expect(t.started).toHaveLength(1);
+    expect((await t.office.send("scout", "hello")).status).toBe("completed");
+    expect(t.started).toHaveLength(2);
+  });
 });
