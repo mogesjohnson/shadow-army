@@ -905,7 +905,8 @@ export class PostOffice {
   private raiseCard(record: TrustRecord | null, untrusted: Untrusted[], current: PolicyFileRead[], soldier?: string, mcp?: Buffer): TrustNeeded {
     const last = record?.worktrees[slashKey(this.root)] ?? {};
     const shown = untrusted.map((file) => ({ ...file, hash: file.hash ?? last[file.name] ?? null }));
-    const rows: TrustRow[] = shown.map((file) => ({ kind: "file", name: file.name, state: file.status, hash: file.hash ?? "", ...(soldier ? { soldier } : {}) }));
+    // Review 230 C3: the soldier is not part of the card's print, so every use meeting the same bytes shares one identity.
+    const rows: TrustRow[] = shown.map((file) => ({ kind: "file", name: file.name, state: file.status, hash: file.hash ?? "" }));
     const bytesOf = (name: PolicyFile) => shown.some((file) => file.name === name && file.status !== "gone") ? current.find((file) => file.name === name)?.bytes : undefined;
     const config = soldier ? undefined : bytesOf("shadow.config.json");
     if (config) rows.push(...aboveSupervised(config));
@@ -913,11 +914,12 @@ export class PostOffice {
     if (servers) rows.push(...mcpServers(servers).map((server) => ({ kind: "server" as const, file: ".mcp.json", name: server.name, target: server.target })));
     const fixed = { shown, current: current.map(({ name, hash }) => ({ name, hash })), hashes: rows.flatMap((row) => row.kind === "file" ? [row.hash] : []), rows };
     const print = JSON.stringify(fixed);
+    const named = (list: TrustRow[]) => soldier ? list.map((row) => row.kind === "file" ? { ...row, soldier } : row) : list;
     if (this.card?.print !== print) {
       this.card = Object.freeze({ id: randomUUID(), print, ...fixed });
-      this.record({ type: "trust_card", data: { card: this.card.id, rows, line: TRUST_WAIT } });
+      this.record({ type: "trust_card", data: { card: this.card.id, rows: named(rows), line: TRUST_WAIT } });
     }
-    return new TrustNeeded({ trust: { card: this.card.id, rows: this.card.rows } });
+    return new TrustNeeded({ trust: { card: this.card.id, rows: named(this.card.rows) } });
   }
 
   /**

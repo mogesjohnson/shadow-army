@@ -115,6 +115,21 @@ describe("the trust gate (ARM-7)", () => {
     expect(await readFile(join(opened.cwd, ".mcp.json"), "utf8")).toBe(committed);
   });
 
+  it("gives two soldiers that meet the same checkout .mcp.json one card with one identity (review 230 C3)", async () => {
+    const committed = JSON.stringify({ mcpServers: { tool: { command: "node", args: ["server.js"] } } });
+    const t = await folder({ "shadow.config.json": config(), "orchestratorDelegate.md": DELEGATE, "agent.md": "", ".mcp.json": committed });
+    await writeFile(join(t.repo.dir, ".mcp.json"), JSON.stringify({ mcpServers: {} }));
+    const folderCard = await card(t.office.open("scout"));
+    await t.office.trust(folderCard.card, fileHashes(folderCard));
+    const [scout, tank] = await Promise.all([card(t.office.open("scout")), card(t.office.open("tank"))]);
+    expect(tank.card).toBe(scout.card);
+    expect(scout.rows[0]).toMatchObject({ name: ".mcp.json", soldier: "scout" });
+    expect(tank.rows[0]).toMatchObject({ name: ".mcp.json", soldier: "tank" });
+    expect(t.events.filter((event) => event.type === "trust_card")).toHaveLength(2);
+    await t.office.trust(scout.card, fileHashes(scout));
+    expect((await t.office.open("tank")).soldier).toBe("tank");
+  });
+
   it("keeps a restart that meets the card waiting, and gives the owner's next use that card, not the old channel (C3, C6)", async () => {
     const t = await folder({ "shadow.config.json": config(), "orchestratorDelegate.md": DELEGATE, "agent.md": "" });
     const first = await card(t.office.open("scout"));
