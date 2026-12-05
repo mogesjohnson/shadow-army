@@ -105,7 +105,7 @@ export async function askTrust(answer: TrustAnswer, io: TrustIo): Promise<TrustD
 }
 
 /** The post office's own refusals of a trust request whose card is not the one waiting: the card was replaced, or its hashes are not the card's. Neither accepted anything (postOffice.ts `trust`). */
-const STALE_CARD = /no longer the one waiting|hashes are not the ones the trust card showed/;
+export const STALE_CARD = /no longer the one waiting|hashes are not the ones the trust card showed/;
 const cardKey = ({ trust: { card, rows } }: TrustAnswer): string => `${card}|${trustHashes(rows).join()}`;
 
 /**
@@ -127,10 +127,11 @@ export async function requestWithTrust<T>(command: Record<string, unknown>, io: 
     catch (error) {
       if (!STALE_CARD.test(error instanceof Error ? error.message : String(error))) throw error;
       refused = cardKey(answer);
-      io.output.write("\nThat card was replaced while you answered; nothing was accepted. Showing the current one; your command is kept and runs once you trust it.\n");
+      io.output.write("\nThat answer accepted nothing: the card was replaced while you answered. Sending your command again; a current card, if there is one, needs its own answer.\n");
       continue;
     }
     if (!decision.accepted) return { done: false, reason: decision.reason };
+    refused = undefined;
   }
   return { done: false, reason: "Nothing was started: the folder's files changed again after each answer, so your command was not sent. Run it again once they are settled." };
 }

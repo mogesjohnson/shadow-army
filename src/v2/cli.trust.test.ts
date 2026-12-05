@@ -1,7 +1,8 @@
 import { once } from "node:events";
 import { PassThrough, Writable } from "node:stream";
 import { describe, expect, it, vi } from "vitest";
-import { askTrust, escaped, readTrustAnswer, renderTrustRows, requestWithTrust, type TrustAnswer } from "./cli.js";
+import { readFileSync } from "node:fs";
+import { askTrust, escaped, readTrustAnswer, renderTrustRows, requestWithTrust, STALE_CARD, type TrustAnswer } from "./cli.js";
 
 // Limits of this file (V9): the question is driven with fake streams and a fake post-office client.
 // The post office side is tested in postOffice.trust.test.ts; no test here uses a real TTY or macOS.
@@ -279,6 +280,36 @@ describe("a command that gets the trust answer", () => {
     const outcome = await requestWithTrust(task, { ...t, signal: abort.signal });
     expect(outcome).toMatchObject({ done: false, reason: expect.stringContaining("interrupted") });
     expect(t.client.request.mock.calls.map(([command]) => command.action)).toEqual(["send", "trust"]);
+  });
+
+  it("matches the two refusals the post office's trust() throws, read from its source (F8)", () => {
+    const source = readFileSync(new URL("./postOffice.ts", import.meta.url), "utf8");
+    for (const refusal of [STALE, OTHER_HASHES]) {
+      expect(source, refusal).toContain(refusal.split(";")[0]);
+      expect(refusal).toMatch(STALE_CARD);
+    }
+  });
+
+  it("passes the failure on when the repeated command cannot reach the post office after a stale refusal (F8)", async () => {
+    const t = terminal("Trust these files\n".repeat(2));
+    t.client.request.mockResolvedValueOnce(card()).mockRejectedValueOnce(new Error(STALE)).mockRejectedValueOnce(new Error("post office ended: exit 1"));
+    await expect(requestWithTrust(task, t)).rejects.toThrow("post office ended");
+    expect(t.client.request.mock.calls.map(([command]) => command.action)).toEqual(["send", "trust", "send"]);
+  });
+
+  it("asks no card and sends no trust request when Ctrl+C lands while the repeated command is in flight (F8)", async () => {
+    const t = terminal("Trust these files\n".repeat(2));
+    const abort = new AbortController();
+    let sends = 0;
+    t.client.request.mockImplementation(async (command) => {
+      if (command.action === "trust") throw new Error(STALE);
+      if (++sends === 2) abort.abort();
+      return card(sends === 1 ? HASH_A : "9".repeat(64));
+    });
+    const outcome = await requestWithTrust(task, { ...t, signal: abort.signal });
+    expect(outcome).toMatchObject({ done: false });
+    expect(t.client.request.mock.calls.filter(([command]) => command.action === "trust")).toHaveLength(1);
+    expect(t.printed().split("Trust this folder's Shadow Army files?").length - 1).toBe(2);
   });
 
   it("passes any other failure of the trust request on, instead of asking again (F8)", async () => {
