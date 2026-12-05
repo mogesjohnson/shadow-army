@@ -50,6 +50,12 @@ describe("army and soldier states", () => {
     expect(stateOfId(run([{ soldier: "iron", type: "session_closed", data: {} }], s), "iron").state).toBe("off");
     expect(stateOfId(run([{ type: "shutdown", data: {} }], s), "iron").state).toBe("off");
   });
+  it("trust_wait -> held with the line, until restarted", () => {
+    let s = run([opened("iron"), { soldier: "iron", type: "trust_wait", data: { line: "iron not restarted: the army waits for you to trust this folder's Shadow Army files" } }]);
+    expect(stateOfId(s, "iron")).toMatchObject({ state: "held", task: expect.stringContaining("not restarted") });
+    s = run([{ soldier: "iron", type: "restarted", data: { attempt: 1 } }], s);
+    expect(stateOfId(s, "iron").state).toBe("idle");
+  });
   it("shows prep, cold and start nowhere: stateOf has no event for them", () => {
     expect(stateOf({ id: "a", name: "A", cli: "c", model: "m", life: "idle", tokens: 0, task: "" }, false)).toBe("idle");
   });
