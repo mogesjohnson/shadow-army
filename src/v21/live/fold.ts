@@ -30,6 +30,8 @@ export interface FoldSoldier {
   fault?: Fault;
   /** Why the soldier is down, when it is. */
   reason?: string;
+  /** Set by `trust_wait`: the soldier is not restarted until the owner answers the trust card. */
+  trust?: string;
 }
 export interface FoldDecision extends Decision { requestId: string }
 export interface FoldState {
@@ -105,6 +107,7 @@ export function withArmy(s: FoldState, army: unknown): FoldState {
       tokens: keep?.tokens ?? 0, ...(window ?? keep?.window ? { window: window ?? keep!.window } : {}), task: keep && life === "work" ? keep.task : "",
       ...(keep?.session ? { session: keep.session } : {}),
       ...(keep?.fault && life !== "idle" ? { fault: keep.fault } : {}),
+      ...(keep?.trust && life !== "closed" ? { trust: keep.trust } : {}),
       ...(life === "down" ? { reason: keep?.reason ?? UNKNOWN } : {}),
     });
   }
@@ -139,7 +142,7 @@ export function fold(s: FoldState, ev: OfficeEvent, at = "--:--:--"): FoldState 
   if (ev.type === "opened") {
     const session = str(obj(data)?.session);
     const next: FoldSoldier = { ...(me ?? { id, name: id, cli: UNKNOWN, model: UNKNOWN, tokens: 0, task: "" }), life: "idle", tokens: 0, task: "", ...(session ? { session } : {}) };
-    delete next.fault; delete next.reason;
+    delete next.fault; delete next.reason; delete next.trust;
     return without({ ...s, soldiers: me ? s.soldiers.map((x) => (x.id === id ? next : x)) : [...s.soldiers, next] }, id);
   }
   if (!me || me.life === "closed") return s; // late for a closed or unknown session
@@ -190,7 +193,8 @@ export function fold(s: FoldState, ev: OfficeEvent, at = "--:--:--"): FoldState 
     case "closed": case "down":
       // The stream died or the soldier went down; a turn without turn_end ends here, and its open questions with it.
       return without(patch(s, id, { life: "down", task: "", reason: reasonText(data) }), id, "delivered");
-    case "restarted": return patch(s, id, { life: "idle", reason: undefined });
+    case "restarted": return patch(s, id, { life: "idle", reason: undefined, trust: undefined });
+    case "trust_wait": return patch(s, id, { trust: str(obj(data)?.line) ? text(obj(data)?.line, 120) : "waiting for you to trust this folder" });
     case "session_closed": case "shutdown": return without(patch(s, id, { life: "closed", task: "", fault: undefined, reason: undefined }), id, "delivered");
     case "containment_failed": return without(patch(s, id, { life: "down", reason: text(obj(data)?.message, 60) }), id, "delivered");
     default: return s; // notice (retry), raw, thinking, guard, audit...: no change to the board
@@ -201,6 +205,7 @@ export function fold(s: FoldState, ev: OfficeEvent, at = "--:--:--"): FoldState 
 export function stateOf(x: FoldSoldier, waiting: boolean): SoldierState {
   if (x.life === "closed") return "off";
   if (x.life === "down") return "down";
+  if (x.trust) return "held"; // not restarted until the owner answers the trust card
   if (x.fault?.kind === "auth") return "auth";
   if (waiting) return "wait"; // review 203 C2: an open question wins over a mid-turn error; answering it clears the fault (dropDecision)
   if (x.fault?.kind === "err") return "err";
@@ -214,7 +219,7 @@ export interface LiveView { view: ArmyView; messages: Message[]; briefs: Briefs 
 export function toView(s: FoldState, width: number, ascii = false): LiveView {
   const soldiers: Soldier[] = s.soldiers.map((x, i) => {
     const state = stateOf(x, s.decisions.some((d) => d.soldier === x.id));
-    const note = x.fault?.note ?? (x.life === "down" ? x.reason : undefined);
+    const note = x.trust ?? x.fault?.note ?? (x.life === "down" ? x.reason : undefined);
     return {
       id: x.id, name: x.name, tag: x.name.slice(0, 2).replace(/^./, (c) => c.toUpperCase()), colour: COLOURS[i % COLOURS.length]!,
       host: x.cli, queued: 0, model: x.model, state, tokensK: Math.round(x.tokens / 1000),
