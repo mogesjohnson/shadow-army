@@ -125,6 +125,73 @@ describe("the trust store", () => {
     expect((await check(d, "/r/.git", folder)).untrusted).toEqual([]);
   });
 
+  describe("stored hashes (review 237 C2)", () => {
+    const good = sha256("a");
+    const store = async (d: TrustDeps, accepted: unknown, worktrees: unknown = {}) => {
+      await mkdir(join(d.home, ".shadow-army", "trust"), { recursive: true });
+      await writeFile(recordPath(d.home, "/r/.git"), JSON.stringify({ version: 1, commonDir: "/r/.git", accepted, worktrees }));
+    };
+
+    it("treats an entry that is not a lower-case sha-256 hex digest as untrusted, so the owner is asked again", async () => {
+      const d = await deps();
+      const folder = await directory("folder");
+      await writeFile(join(folder, "agent.md"), "a");
+      for (const bad of ["x", "", good.toUpperCase(), good.slice(1), `${good}0`, ` ${good}`, `${good}
+`, 7, null, [good], { hash: good }]) {
+        await store(d, { "agent.md": [bad] });
+        const { untrusted } = await check(d, "/r/.git", folder);
+        // "new", not "changed": nothing in the record counts as a hash that was accepted for this file.
+        expect(untrusted, JSON.stringify(bad)).toEqual([{ name: "agent.md", status: "new", hash: good }]);
+        expect(isAccepted(await readRecord(d, "/r/.git"), "agent.md", good)).toBe(false);
+        expect(d.logs.pop()).toMatch(/1 entries that are not sha-256 hashes; they count as untrusted/);
+      }
+    });
+
+    it("keeps the valid entries of a store that holds a bad one, and drops a list that isn't a list", async () => {
+      const d = await deps();
+      const folder = await directory("folder");
+      await writeFile(join(folder, "agent.md"), "a");
+      await writeFile(join(folder, "rules.md"), "r");
+      await store(d, { "agent.md": ["nope", good], "rules.md": "not a list", "shadow.config.json": [sha256("c")] });
+      const record = await readRecord(d, "/r/.git");
+      expect(record?.accepted).toEqual({ "agent.md": [good], "shadow.config.json": [sha256("c")] });
+      expect((await check(d, "/r/.git", folder)).untrusted).toEqual([{ name: "rules.md", status: "new", hash: sha256("r") }]);
+      expect(d.logs.pop()).toMatch(/2 entries that are not sha-256 hashes/);
+    });
+
+    it("drops a bad last-trusted hash, and a working tree entry that is no object, keeping the good ones", async () => {
+      const d = await deps();
+      await store(d, { "agent.md": [good] }, { "/w1": { "agent.md": good, "rules.md": "x" }, "/w2": "oops", "/w3": [good] });
+      const record = await readRecord(d, "/r/.git");
+      expect(record?.worktrees).toEqual({ "/w1": { "agent.md": good } });
+      expect(d.logs.pop()).toMatch(/3 entries that are not sha-256 hashes/);
+    });
+
+    it("a valid store logs nothing, and the next acceptance writes the store back without the bad entries", async () => {
+      const d = await deps();
+      const folder = await directory("folder");
+      await writeFile(join(folder, "agent.md"), "a");
+      await store(d, { "agent.md": [good] });
+      expect((await check(d, "/r/.git", folder)).untrusted).toEqual([]);
+      expect(d.logs).toEqual([]);
+      await store(d, { "agent.md": ["x", good], "rules.md": ["y"] });
+      await writeFile(join(folder, "rules.md"), "r");
+      expect((await trust(d, "/r/.git", folder)).ok).toBe(true);
+      const written = JSON.parse(await readFile(recordPath(d.home, "/r/.git"), "utf8"));
+      expect(written.accepted).toEqual({ "agent.md": [good], "rules.md": [sha256("r")] });
+    });
+
+    it("reads a store this code wrote, whole", async () => {
+      const d = await deps();
+      const folder = await directory("folder");
+      await writeFile(join(folder, "agent.md"), "a");
+      await writeFile(join(folder, ".mcp.json"), "{}");
+      expect((await trust(d, "/r/.git", folder)).ok).toBe(true);
+      expect(await check(d, "/r/.git", folder)).toMatchObject({ untrusted: [] });
+      expect(d.logs).toEqual([]);
+    });
+  });
+
   it("accepts nothing when the record can't be written", async () => {
     const d = await deps();
     const folder = await directory("folder");
