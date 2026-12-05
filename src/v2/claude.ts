@@ -216,7 +216,9 @@ export class ClaudeChannel implements NativeChannel {
   /** PO-8: background tasks from `task_started` until their `task_notification`; ids already ended; ids with a `stop_task` pending. */
   private readonly tasks = new Set<string>();
   private readonly endedTasks = new Set<string>();
-  private readonly stoppingTasks = new Set<string>();
+  private readonly stoppingTasks = new Map<string, Promise<void>>();
+  /** Review 220 C2: wakes a `stop_task`'s wait for its task's end notification. */
+  private readonly taskEnded = new Map<string, () => void>();
   private readonly decoder = new StringDecoder("utf8");
   private buffer = "";
   private current?: PendingTurn;
@@ -439,7 +441,7 @@ export class ClaudeChannel implements NativeChannel {
     if (frame.type === "system" && typeof frame.task_id === "string") {
       // A notification before its start (out of order) keeps that start from opening the task.
       if (frame.subtype === "task_started" && !this.endedTasks.has(frame.task_id)) this.tasks.add(frame.task_id);
-      if (frame.subtype === "task_notification") { this.endedTasks.add(frame.task_id); this.tasks.delete(frame.task_id); this.stoppingTasks.delete(frame.task_id); }
+      if (frame.subtype === "task_notification") { this.endedTasks.add(frame.task_id); this.tasks.delete(frame.task_id); this.stoppingTasks.delete(frame.task_id); this.taskEnded.get(frame.task_id)?.(); }
     }
     if (frame.type === "system" && frame.subtype === "api_retry") {
       // CH-2: the CLI is backing off. A notice, not an error; the turn goes on.
@@ -654,8 +656,9 @@ export class ClaudeChannel implements NativeChannel {
     clearTimeout(this.badLineTimer);
     this.badLineTimer = setTimeout(() => {
       this.badLineTimer = undefined;
-      // A turn waiting for the owner's approval is not silent: keep the window armed instead of stopping it.
-      if (this.current === turn && this.approvals.size) this.armBadLineTimer(turn);
+      // A turn waiting for the owner's approval is not silent: keep the window armed instead of stopping it. Nor is one whose
+      // output the post office holds unread (PO-7, review 219 C3): its stop could not be read, and would count as a crash.
+      if (this.current === turn && (this.approvals.size || this.paused)) this.armBadLineTimer(turn);
       else void this.recover(turn);
     }, this.options.badLineQuietMs ?? BAD_LINE_QUIET_MS);
     this.badLineTimer.unref();
@@ -738,36 +741,45 @@ export class ClaudeChannel implements NativeChannel {
     await this.ready;
     if (this.closed) return;
     // PO-8, MSG-9: the native interrupt ends only the turn, and a turn held for its background work has ended already.
-    this.stopTasks();
+    // Review 220 C2: the stop returns once each task has ended or been reported not stopped, for the owner's stop line.
+    const tasksAnswered = this.stopTasks();
     const turn = this.current;
-    if (!turn || turn.stopped) return;
+    if (!turn || turn.stopped) { await tasksAnswered; return; }
     turn.stopped = true;
     // The native interrupt cancels its requests; dropping local ids prevents stale owner answers.
     this.approvals.clear();
     this.stopTimer = setTimeout(() => { void this.failTransport("Claude did not end the turn within 30 seconds of stop"); }, this.options.interruptTimeoutMs ?? 30_000);
     this.stopTimer.unref();
     await this.write({ type: "control_request", request_id: randomUUID(), request: { subtype: "interrupt" } });
+    await tasksAnswered;
   }
 
   /**
    * PO-8: claude's own `stop_task` for each open background task; its `task_notification` is its end, and the session
-   * stays open. A refused or unanswered request is reported naming the task, which stays open; the next stop asks again,
-   * as it does for a task claude acknowledged but never reported ended.
+   * stays open. A refused or unanswered request is reported naming the task in `task`, for the owner's stop line (review
+   * 220 C2), and the task stays open; the next stop asks again, as it does for a task claude acknowledged but never
+   * reported ended. Resolves once every pending request is answered and its task has ended or had a moment to.
    */
-  private stopTasks(): void {
+  private stopTasks(): Promise<void> {
     for (const id of this.tasks) {
       if (this.stoppingTasks.has(id)) continue;
-      this.stoppingTasks.add(id);
-      void this.control({ subtype: "stop_task", task_id: id }).then(() => { this.stoppingTasks.delete(id); }, (error: unknown) => {
+      // An acknowledged task reports its end just after, and one that ended on its own may be refused before its notification
+      // is read: only a refused one still open a moment later is reported. Nothing is said once the CLI's process is gone.
+      const answered = (why?: string): Promise<void> => new Promise<void>((done) => {
+        if (this.closed || !this.tasks.has(id)) { done(); return; }
+        const timer = setTimeout(done, STOP_TASK_REPORT_MS);
+        this.taskEnded.set(id, () => { clearTimeout(timer); done(); });
+      }).then(() => {
+        this.taskEnded.delete(id);
         this.stoppingTasks.delete(id);
-        // A task that ended on its own may be refused before its notification is read: report only one still open a moment later.
-        // Nothing is said once the CLI's process is gone, which took the task along.
-        setTimeout(() => {
-          if (this.closed || !this.tasks.has(id)) return;
-          this.emit("error", { kind: "other", message: `Claude did not stop background task ${id} (${error instanceof Error ? error.message : String(error)}); it is still running` } satisfies NativeError);
-        }, STOP_TASK_REPORT_MS).unref();
+        if (why === undefined || this.closed || !this.tasks.has(id)) return;
+        const report: NativeError & { task: string } = { kind: "other", message: `Claude did not stop background task ${id} (${why}); it is still running`, task: id };
+        this.emit("error", report);
       });
+      this.stoppingTasks.set(id, this.control({ subtype: "stop_task", task_id: id }).then(() => answered(),
+        (error: unknown) => answered(error instanceof Error ? error.message : String(error))));
     }
+    return Promise.all(this.stoppingTasks.values()).then(() => undefined);
   }
 
   async respondApproval(requestId: string, response: unknown): Promise<void> {
