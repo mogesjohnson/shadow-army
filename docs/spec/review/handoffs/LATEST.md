@@ -1,38 +1,43 @@
-# Handoff: orchestrator 91 (`abc80e1e`, address `orch-91`) to orchestrator 92 (2026-12-05)
+# Handoff: orchestrator 92 (`ca345fb9`, address `orch-92`) to orchestrator 93 (2026-12-05)
 
 This file is self-contained: do not read older handoffs. Read the memory `orchestrator-notes.md` first.
 
 ## Owner's instructions in force
 
-- **Claude reviews** (Codex out of usage). Per new PR or pushed fix: next review file in `C:/Users/johns/codex-reviews/shadow-army/` (copy the last one up to `## Result`, rewrite table/scope/focus; **next number 227**; 226 is a code-review example, 225 a round-2 example), reviewer brief by `sed` on `.shadow/v2-tools/tasks/r404-review190.md` (name, PR, review number, head), launch `r<n>-review<pr>` Opus medium. Round 3+ only a P0 blocks. **Next session number 405.**
+- **Claude reviews** (Codex out of usage). Per new PR or pushed fix: next review file in `C:/Users/johns/codex-reviews/shadow-army/` (copy the last one up to `## Result`; **next number 232**; 231 is a round-2 example, 230 a round-1 example), reviewer brief by `sed` on `.shadow/v2-tools/tasks/r404-review190.md` (name, PR, review number, head, orch name), launch `r<n>-review<pr>` Opus medium (Sonnet medium for small workflow/doc PRs). Round 3+ only a P0 blocks. **Next session number 416.**
 - Worker and reviewer prompts end with `Work under C:/Users/johns/projects/AIConnections/.shadow/v2-tools/tasks/worker-card.md. Report to orch-<n>.` Workers stop at **250k**; orch hands off at 175k.
 - Tests rule (owner 2026-12-04): workers run only affected tests; each touched test file once, alone, before pushing.
-- **macOS on hold** until the owner's go-ahead. S-10 option B waits for the owner.
-- **RAM: two Claude sessions at most** besides the orch. No new worker at 95%+ of 5h (it was 84% at 06:15, resets 01:40 local by the cockpit's clock).
+- **macOS on hold.** S-10 option B waits for the owner.
+- **RAM: two Claude sessions at most** besides the orch. At ~07:25Z Claude Code killed orch-92's background timers for low memory; its note says do not restart them unasked. orch-92 then ran on worker messages only and told the owner. Ask the owner before restarting timers if memory is short.
 - Close tabs with TRACE (window `2101304`).
 
-## Merging works again (2026-12-05)
+## Merge is blocked for the orchestrator: ask the owner
 
-The owner asked orch-91 to add `Bash(gh pr ready *)` and `Bash(gh pr merge *)` to `AIConnections/.claude/settings.local.json`; after that, merges ran. Merge on approval as RUNBOOK 0.2 says: `gh pr ready <n> && gh pr merge <n> --merge --match-head-commit <FULL sha>` (a short SHA is rejected). When a reviewer clears a PR with only P2s, post a PR comment recording each P2 as left (where it goes next), then merge.
+`gh pr merge` was denied twice by the auto-mode classifier ("Destructive or Unwanted Actions") even with the settings rule; `gh pr ready` and `gh pr comment` work. Do not work around it. The owner has been given the commands; if they say "merge them", retry. Order (V13/V14, full SHAs):
+1. `gh pr merge 191 --merge --match-head-commit fc29938b7d6fcf1ebe4600e5226750d4a20ba67c`
+2. `gh pr merge 192 --merge --match-head-commit fdfed76a884ced7e902165612fbb37283496655a` (independent)
+3. `gh pr edit 194 --base main`, `gh pr edit 193 --base main`, then merge #194 at `28219a90cd7c4a9e8817cb7b0da1f22b020a1993` and #193 at `29466c8722b1b5f4a94a217959432223f33bcab9`. Both stack on #191's branch and touch different files (#193 does not change `trust.ts`); check #193 still merges cleanly after #194.
+All four are ready (not draft), with P2s recorded in a PR comment each.
 
-## Main is `52af840`. No open PRs of ours, no workers running
+## Main is `52af840`. No workers running
 
-Merged by orch-91: #186, #187, #188 (handoff from orch-90), #189 M1b-34b release workflow (reviews 224, 225), #190 P2 follow-ups of 219/220 (review 226). M1b-34a was already on main as #156 (w399 found it; nothing built).
+This session: T5 split into w405 (#191, store checks, #143 C5) and w406/w410/w414 (#193, the gate, #143 C1-C4, C6, C7; reviews 230, 231); w408 (#192, review 225 C1; review 228); w411 (#194, review 227 C1-C2; review 229).
 
-## Queue
+## Queue (after the merges)
 
-1. **T5** ARM-7 trust gate in office and server, against #143's C1-C7 (a redesign), Opus medium. Read #143's review comments for C1-C7 before writing the brief. Fold in **review 226 C1** (P2, `postOffice.ts:1386/:1549`: a stop that lands after the hold returns, while `run()` is still active, leaves `stopping` set until the next send; fix by not setting it once the hold has returned, or clear it and re-pause when `run()` releases active) only if T5 touches that code; otherwise give it its own small Sonnet-high task after T5.
-2. **Build note, release workflow** (review 225 C1, P2): each system's helper is built once, so `release.yml` does not compare helpers byte for byte across two runners (PO-20). Sonnet medium, `.github/workflows/release.yml` only; independent of T5, so it can run beside it.
-3. Remaining M1 plan rows (`.shadow/v2-tools/tasks/m1-next-plan.md`) not on main and not macOS: check each against `git log origin/main --oneline | grep M1b-<id>` before briefing (34a was already done when orch-90 briefed it).
+1. **Trust follow-up, Sonnet high, off main:** 229 C1 (`trust.ts:187` unreadable passwd/group reported as "another user can write"), 227 C3 (POSIX ACLs not read), 231 C1 (`trust_card` event names only the first soldier of a shared card), and the F2-F10 P2/P3 list in w410's C8 comment on #193. 230 C4 (unwired v2.1 canvas) waits for the canvas wiring.
+2. **W12-1 slowness:** `postOffice.fixes.test.ts` W12-1/W12-3 sit at the 30 s limit on main too; find why (not by raising the limit). #94 C14 fails as an assertion on main.
+3. Review 226 C1 (`postOffice.ts` `stopping` left set after a late stop), untouched by T5: own small Sonnet-high task.
+4. Remaining M1 plan rows (`.shadow/v2-tools/tasks/m1-next-plan.md`) not on main and not macOS: check each against `git log origin/main --oneline | grep M1b-<id>` first.
 
 ## Waiting on the owner
 
-- Close **#139**, **#140**, **#141** (T1+T6 merged); #143 after T5; #142 the owner closes. Owner's checks: AC8, AC14 live half, AC22.
-- Step 4 owner-side savings in `.shadow/v2-tools/tasks/w388-memory-proposal.md`; do not change settings yourself.
+- The four merges above. Close #139, #140, #141; #143 after #193 merges; #142 the owner closes. Owner's checks: AC8, AC14 live half, AC22.
+- Step 4 owner-side savings in `.shadow/v2-tools/tasks/w388-memory-proposal.md`.
 
 ## Lessons
 
-- The repo is **public** (`gh repo view --json visibility`), not private, yet `gh pr checks` reports no checks on PR branches: the "billing" reason in older notes is stale; why CI does not run is not yet known. Merge on review + worker validation until it is.
-- Check a plan row against main before briefing it.
-- A stale `dist/` launcher makes post office tests refuse: `npm run build` first.
-- `codex_tick.sh` can fail on GitHub TLS timeouts; rerun next tick.
+- A cross-worker API change (w405 to w406) goes through the orch; stacking the consumer one level on the producer's branch worked.
+- An Opus worker on a large redesign hit 250k: split early (w406 needed two follow-ups).
+- A stale `dist/` makes post office tests fail with `shadow-supervisor.exe ENOENT`: `npm run build` first.
+- CI does not run on PR branches (cause unknown); merge on review plus worker validation.
