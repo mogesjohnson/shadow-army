@@ -16,7 +16,7 @@ orch-96's session: #213 (review 252, fold stale trust, w453), #210 (review 251, 
 ## Open, in this order
 
 1. **#215** `claude/63-m2-policy-core` head `06d3f64` (w457, Sonnet high): `src/v2/policy.ts` + test, the ARM-9 loader, matcher and delegate narrowing, 43 tests, 398 lines. Not reviewed: write review file 254 (round 1) and launch a reviewer. Open question in its PR comment: the default policy is a code constant, not a shipped JSON file; decide (a constant is fine if no AC needs a shipped file).
-2. **w454-test-timeouts** (`09f27dde`): load-flaky stop tests in `postOffice.backlog.test.ts` and `postOffice.trust.test.ts`. Told to wrap up and open a draft PR with what ran; check its report or its branch `claude/63-test-timeouts`, then review.
+2. **#216** `claude/63-test-timeouts` head `c1e031b` (w454): 30 s file budget for the backlog stop tests (real git work 1/3/5 s per create/open/send); the trust flake was an order assumption between concurrent opens, now order-free. Evidence partial (usage out): backlog 13/13 once, trust 4 clean runs, not the brief's 3 and 10. Review (file 255) and finish the runs.
 3. **w458-m2-s6-spike** (`469cc465`, Opus): spike S6 (how each CLI stops a turn). Told to wrap up: report in `.shadow/v2-tools/tasks/w458-s6-report.md` and a comment on #63. Fold its CH-10 wording into the spec on the review branch.
 4. **M2 next tasks** (after S6): codex, grok and agy v2 channel adapters (CH-3 to CH-5; none exist in `src/v2` yet), then wiring the policy into post office start, the trust card and ARM-6's snapshot (M2-AC12, AC13, AC15).
 5. Close the tabs of w454, w457, w458 once their reports are in.
