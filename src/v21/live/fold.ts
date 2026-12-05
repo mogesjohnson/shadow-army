@@ -192,9 +192,9 @@ export function fold(s: FoldState, ev: OfficeEvent, at = "--:--:--"): FoldState 
     }
     case "closed": case "down":
       // The stream died or the soldier went down; a turn without turn_end ends here, and its open questions with it.
-      return without(patch(s, id, { life: "down", task: "", reason: reasonText(data) }), id, "delivered");
+      return without(patch(s, id, { life: "down", task: "", reason: reasonText(data), trust: undefined }), id, "delivered");
     case "restarted": return patch(s, id, { life: "idle", reason: undefined, trust: undefined });
-    case "trust_wait": return patch(s, id, { trust: str(obj(data)?.line) ? text(obj(data)?.line, 120) : "waiting for you to trust this folder" });
+    case "trust_wait": return patch(s, id, { trust: str(obj(data)?.line) ? text(obj(data)?.line, 60) : "waiting for you to trust this folder" });
     case "session_closed": case "shutdown": return without(patch(s, id, { life: "closed", task: "", fault: undefined, reason: undefined }), id, "delivered");
     case "containment_failed": return without(patch(s, id, { life: "down", reason: text(obj(data)?.message, 60) }), id, "delivered");
     default: return s; // notice (retry), raw, thinking, guard, audit...: no change to the board
