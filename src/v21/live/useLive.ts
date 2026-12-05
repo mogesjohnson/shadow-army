@@ -1,11 +1,13 @@
 // Ink live wiring T4: what the app holds over a source. The model folds the cards (cards.ts) from the source's own events,
 // turns the board and cards into one scene, and carries the owner's keys (answer a pinned decision, stop a turn) to the office.
 import { useEffect, useState } from "react";
+import { TRUST_ANSWER } from "../../v2/cli.js";
 import type { OfficeEvent } from "../../v2/postOffice.js";
 import type { ArmyView } from "../ui/model.js";
 import type { LedgerLine } from "../ui/ledgerRows.js";
 import type { Summary } from "../ui/summaryRows.js";
 import type { TableScene } from "../ui/tableRows.js";
+import { TRUST_HINT, type TrustScene } from "../ui/trustRows.js";
 import { dropApproval, emptyCards, foldCards, toScene } from "./cards.js";
 import { emptyFinish, foldFinish, toFinish } from "./finish.js";
 import { toView } from "./fold.js";
@@ -25,6 +27,10 @@ export interface LiveModel {
   /** Clears a notice (a refusal, "stopped iron"), so the key hint comes back; the app calls it on the next key. */
   dismiss(): void;
   subscribe(listener: () => void): () => void;
+  /** The trust card while the post office waits for the owner (nothing is started and the army is not asked again), with its last words; `typed` is the owner's line so far. */
+  trust(typed?: string): TrustScene | undefined;
+  /** The owner's typed line: only exactly "Trust these files" sends the office's trust request; returns what went wrong or was not accepted. */
+  answerTrust(line: string): Promise<string | undefined>;
   /** 1-3 on the pinned decision; returns what went wrong, if anything. */
   answer(n: Answer): Promise<string | undefined>;
   /** Interrupts the working soldier; its queue stays. */
@@ -53,7 +59,7 @@ export function openLive(make: (tap: (e: OfficeEvent) => void) => Source, clock:
     async start() { await source.start(); },
     scene(width) {
       const live = toView(source.state(), width);
-      const scene = toScene({ ...cards, approvals: open() }, live, clock(), { hint: notice ?? HINT });
+      const scene = toScene({ ...cards, approvals: open() }, live, clock(), { hint: notice ?? source.lost() ?? HINT });
       // The office can exit without an event: a soldier the board shows down keeps no running clock or tool on its card.
       for (const s of live.view.soldiers) {
         const c = scene.cards[s.id];
@@ -64,6 +70,16 @@ export function openLive(make: (tap: (e: OfficeEvent) => void) => Source, clock:
     finish: () => toFinish(finish, source.state().soldiers),
     dismiss() { if (notice !== undefined) say(undefined); },
     subscribe(l) { listeners.add(l); return () => { listeners.delete(l); }; },
+    trust(typed = "") {
+      const t = source.trust();
+      return t ? { rows: t.rows, typed, hint: notice ?? TRUST_HINT } : undefined;
+    },
+    async answerTrust(line) {
+      if (!source.trust()) return undefined;
+      if (line !== TRUST_ANSWER) return say(line === "" ? "an empty line accepts nothing; the army keeps waiting" : `that is not exactly "${TRUST_ANSWER}"; nothing was accepted`);
+      try { await source.acceptTrust(); } catch (e) { return say(`could not trust: ${failure(e)}`); }
+      return say(undefined);
+    },
     async answer(n) {
       const a = open()[0];
       if (!a) return undefined;

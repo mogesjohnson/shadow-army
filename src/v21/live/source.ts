@@ -1,6 +1,7 @@
 // Ink live wiring T3: the source the v2.1 app draws from. It owns one post office through OfficeClient (live mode),
 // folds its events (fold.ts) and redraws at most once per batch; a fixture source runs the same code on recorded events.
 import { OfficeClient } from "../../v2/client.js";
+import { readTrustAnswer, type TrustRow } from "../../v2/cli.js";
 import type { OfficeEvent } from "../../v2/postOffice.js";
 import { dropDecision, emptyFold, fold, noteSend, withArmy, type FoldState } from "./fold.js";
 
@@ -19,6 +20,8 @@ export interface Office {
 export interface Wire { event(e: OfficeEvent): void; exit(line: string): void }
 /** The owner's answer to a decision card: 1 yes, 2 yes and don't ask again, 3 no. */
 export type Answer = 1 | 2 | 3;
+/** The post office's trust card (ARM-7): its identity and the rows the owner is asked about. */
+export interface TrustCard { card: string; rows: TrustRow[] }
 
 export interface Source {
   /** Starts the office and takes the first `army()`; rejects with LOCK_HELD when another owner holds the office. */
@@ -30,6 +33,12 @@ export interface Source {
   send(soldier: string, text: string): Promise<unknown>;
   answer(soldier: string, requestId: string, n: Answer): Promise<void>;
   interrupt(soldier: string): Promise<void>;
+  /** The trust card the office waits on; while it is set the army is not asked again, and nothing is started. */
+  trust(): TrustCard | undefined;
+  /** The owner typed the trust answer: sends the post office's own `trust` request for the shown card, then asks `army` once. A refusal rejects and the card stays (a stale one is replaced by the office's current card). */
+  acceptTrust(): Promise<void>;
+  /** The exit line once the office has ended without being closed. */
+  lost(): string | undefined;
   /** Ends the office; every event after it is ignored. */
   close(): Promise<void>;
 }
@@ -77,6 +86,8 @@ export function createSource(connect: (wire: Wire) => Office, options: SourceOpt
   let refreshing: Promise<void> | undefined;
   let again = false;
   let closing: Promise<void> | undefined;
+  let trust: TrustCard | undefined;
+  let exitLine: string | undefined;
 
   const flush = () => {
     timer = undefined;
@@ -89,7 +100,15 @@ export function createSource(connect: (wire: Wire) => Office, options: SourceOpt
     pending.delete(soldier);
     state = noteSend(state, soldier, brief, now());
   };
-  const refresh = (): Promise<void> => {
+  /** An `army` answer that is the trust card: it is held, and no soldier is listed meanwhile. Anything else clears the card. */
+  const takeTrust = (answer: unknown): boolean => {
+    const t = readTrustAnswer(answer)?.trust;
+    trust = t;
+    return t !== undefined;
+  };
+  const refresh = (force = false): Promise<void> => {
+    // While the office waits on the owner's trust, every `army` would pay the gate again for the same card.
+    if (trust && !force) return Promise.resolve();
     if (refreshing) { again = true; return refreshing; }
     refreshing = (async () => {
       do {
@@ -97,6 +116,9 @@ export function createSource(connect: (wire: Wire) => Office, options: SourceOpt
         const asked = seq;
         const army = await office!.request({ action: "army" }).catch(() => undefined);
         if (closed || ended || army === undefined) return;
+        let carded = false;
+        try { carded = takeTrust(army); } catch { return; }
+        if (carded) { redraw(); return; }
         // A question that arrived after army() was asked is newer than its answer: keep it while its soldier is up.
         const fresh = state.decisions.filter((d) => (askedAt.get(d.requestId) ?? 0) > asked);
         state = withArmy(state, army);
@@ -114,15 +136,17 @@ export function createSource(connect: (wire: Wire) => Office, options: SourceOpt
       if (e.soldier && !REFRESH.has(e.type)) accept(e.soldier);
       seq++;
       if (e.type === "approval") { const d = obj(e.data); if (typeof d?.request_id === "string") { requests.set(d.request_id, d.request); askedAt.set(d.request_id, seq); } }
+      if (e.type === "trust_card") { const d = obj(e.data); try { takeTrust({ trust: { card: d?.card, rows: d?.rows } }); } catch { /* a card that cannot be shown is not shown */ } }
       state = fold(state, e, now());
       if (options.tap) { try { options.tap(e); } catch { /* a tap's failure never stops the source */ } }
       for (const id of requests.keys()) if (!state.decisions.some((d) => d.requestId === id)) { requests.delete(id); askedAt.delete(id); }
       redraw();
-      if (REFRESH.has(e.type)) void refresh();
+      if (e.type === "trust_accepted" && trust && obj(e.data)?.card === trust.card) { trust = undefined; void refresh(true); }
+      else if (REFRESH.has(e.type)) void refresh();
     },
     exit(line) {
       if (closed || ended) return;
-      ended = true; pending.clear(); requests.clear(); askedAt.clear();
+      ended = true; exitLine = line; trust = undefined; pending.clear(); requests.clear(); askedAt.clear();
       state = { ...state, decisions: [], handoffs: [], soldiers: state.soldiers.map((x) => ({ ...x, life: "down" as const, reason: line })) };
       if (timer) clearTimeout(timer);
       flush();
@@ -140,7 +164,8 @@ export function createSource(connect: (wire: Wire) => Office, options: SourceOpt
       office = connect(wire);
       if (options.sigint) process.once("SIGINT", onSigint);
       try {
-        state = withArmy(state, await office.request({ action: "army" }));
+        const army = await office.request({ action: "army" });
+        if (!takeTrust(army)) state = withArmy(state, army);
       } catch (error) {
         await source.close();
         const text = error instanceof Error ? error.message : String(error);
@@ -149,6 +174,22 @@ export function createSource(connect: (wire: Wire) => Office, options: SourceOpt
       return state;
     },
     state: () => state,
+    trust: () => trust,
+    lost: () => exitLine,
+    async acceptTrust() {
+      const t = trust;
+      if (!t) throw new Error("no trust card is waiting");
+      const hashes = t.rows.flatMap((row) => row.kind === "file" ? [row.hash] : []);
+      try {
+        await live().request({ action: "trust", card: t.card, hashes });
+      } catch (error) {
+        // A card from before a restart, or one whose files changed: the office's current card (or army) replaces it.
+        if (/no longer the one waiting|not the ones the trust card showed/.test(String(error)) && !closed && !ended) void refresh(true);
+        throw error;
+      }
+      // Its trust_accepted event may have cleared the card and asked army already: ask once, not twice.
+      if (!closed && !ended && trust === t) { trust = undefined; await refresh(true); }
+    },
     subscribe(listener) { listeners.add(listener); return () => { listeners.delete(listener); }; },
     async send(soldier, text) {
       const o = live();

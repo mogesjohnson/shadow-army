@@ -24,3 +24,14 @@ export const TURN: OfficeEvent[] = [
   { soldier: "iron", type: "turn_end", data: { status: "completed", contextTokens: 112_000 } },
   delivery("iron", { costUsd: 0.41, raw: {} }),
 ];
+
+const HASH = (c: string) => c.repeat(64);
+/** The trust card the post office raises (postOffice raiseCard): a changed config, a new delegate file, a soldier set above supervised. */
+export const TRUST_ROWS = [
+  { kind: "file", name: "shadow.config.json", state: "changed", hash: HASH("a") },
+  { kind: "file", name: "orchestratorDelegate.md", state: "new", hash: HASH("b") },
+  { kind: "soldier", name: "Iron", cli: "claude", model: "sonnet", autonomy: "auto" },
+];
+export const TRUST = { trust: { card: "card-1", rows: TRUST_ROWS } };
+export const trustCard = (card = "card-1", rows: unknown[] = TRUST_ROWS): OfficeEvent => ({ type: "trust_card", data: { card, rows, line: "the army waits for you to trust this folder's Shadow Army files" } });
+export const trustAccepted = (card = "card-1"): OfficeEvent => ({ type: "trust_accepted", data: { card, hashes: [HASH("a"), HASH("b")] } });

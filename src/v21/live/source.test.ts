@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { OfficeEvent } from "../../v2/postOffice.js";
-import { ARMY_CLOSED, TURN, approval, armyWith, opened } from "./events.fixture.js";
+import { ARMY_CLOSED, TRUST, TURN, approval, armyWith, opened, trustAccepted, trustCard } from "./events.fixture.js";
 import { LOCK_HELD, createSource, fixtureSource, liveSource, nativeAnswer, type Office, type Source, type Wire } from "./source.js";
 import type { FoldState } from "./fold.js";
 
@@ -250,4 +250,65 @@ describe("T3 live source over OfficeClient (fake command)", () => {
     expect(error.message).toContain(LOCK_HELD);
     expect(error.message).toContain("pid 4242");
   }, 15_000);
+});
+
+describe("w418 trust card in the source", () => {
+  const hashes = ["a".repeat(64), "b".repeat(64)];
+  it("holds the card from army() without polling: no army request follows an opened event while it waits", async () => {
+    const m = memory(() => TRUST);
+    await m.source.start();
+    expect(m.source.trust()?.card).toBe("card-1");
+    expect(m.source.state().soldiers).toEqual([]);
+    m.wire().event(opened("iron")); m.wire().event({ soldier: "iron", type: "restarted", data: {} });
+    await tick();
+    expect(m.calls.filter((c) => c.action === "army")).toHaveLength(1);
+  });
+  it("folds a trust_card event, and the owner's answer sends the office's own trust request, then asks army once", async () => {
+    let trusted = false;
+    const m = memory(() => (trusted ? armyWith("idle") : { trust: { card: "old", rows: TRUST.trust.rows } }), (c) => { if (c.action === "trust") trusted = true; return undefined; });
+    await m.source.start();
+    m.wire().event(trustCard("card-2"));
+    expect(m.source.trust()?.card).toBe("card-2");
+    const asked = m.calls.filter((c) => c.action === "army").length;
+    await m.source.acceptTrust();
+    expect(m.calls.find((c) => c.action === "trust")).toEqual({ action: "trust", card: "card-2", hashes });
+    m.wire().event(trustAccepted("card-2")); // the event after the reply changes nothing more
+    await tick();
+    expect(m.calls.filter((c) => c.action === "army")).toHaveLength(asked + 1);
+    expect(m.source.trust()).toBeUndefined();
+    expect(m.source.state().soldiers.map((x) => x.id)).toContain("iron");
+  });
+  it("a refused store keeps the card and rejects with the office's reason", async () => {
+    const m = memory(() => TRUST, (c) => (c.action === "trust" ? "nothing was accepted: the trust store can't be trusted" : undefined));
+    await m.source.start();
+    await expect(m.source.acceptTrust()).rejects.toThrow(/trust store/);
+    expect(m.source.trust()?.card).toBe("card-1");
+  });
+  it("a stale card after a restart is replaced by the office's current card", async () => {
+    let card = "card-1";
+    const m = memory(() => ({ trust: { card, rows: TRUST.trust.rows } }), (c) => { if (c.action === "trust") { card = "card-9"; return "that trust card is no longer the one waiting; nothing was accepted"; } return undefined; });
+    await m.source.start();
+    await expect(m.source.acceptTrust()).rejects.toThrow(/no longer the one waiting/);
+    await tick();
+    expect(m.source.trust()?.card).toBe("card-9");
+  });
+  it("the office exiting with the card open drops the card and keeps the exit line; an answer then is refused", async () => {
+    const m = memory(() => TRUST);
+    await m.source.start();
+    m.wire().exit("post office exited (code 1)");
+    expect(m.source.trust()).toBeUndefined();
+    expect(m.source.lost()).toMatch(/exited/);
+    await expect(m.source.acceptTrust()).rejects.toThrow(/no trust card/);
+  });
+  it("quitting with the card open accepts nothing", async () => {
+    const m = memory(() => TRUST);
+    await m.source.start();
+    await m.source.close();
+    expect(m.calls.some((c) => c.action === "trust")).toBe(false);
+    await expect(m.source.acceptTrust()).rejects.toThrow();
+  });
+  it("a malformed trust answer is refused at start", async () => {
+    const m = memory(() => ({ trust: { card: "c", rows: [{ kind: "file", name: "x", state: "new", hash: "short" }] } }));
+    await expect(m.source.start()).rejects.toThrow(/malformed/);
+  });
 });
