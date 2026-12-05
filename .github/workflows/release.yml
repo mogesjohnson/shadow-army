@@ -2,8 +2,9 @@ name: Release
 
 # Dry run: start this by hand (Actions > Release > Run workflow). Each system's containment helper is built on a
 # runner of that system (the Windows DLL needs Windows and the .NET SDK, the Linux helpers need their own CPU), then
-# one job puts them together, builds the package twice, compares the two builds, checks licenses and advisories
-# (scripts/check-release.mjs, PO-20, M1-AC21) and uploads the result as a workflow artifact. It publishes nothing:
+# the helper-* legs and the repeat-* legs build each helper twice on separate runners and the check job compares the
+# two builds byte for byte (PO-20). One job then puts them together, builds the package twice, compares the two builds, checks licenses
+# and advisories (scripts/check-release.mjs, PO-20, M1-AC21) and uploads the result as a workflow artifact. It publishes nothing:
 # the publish job runs only for a pushed `v*` tag.
 # Not tested: macOS (on hold; the package carries no macOS helper yet, so write-checksums runs without --all and
 # the helper step below checks the four shipped files that exist). Actions were billing-blocked when this was
@@ -22,14 +23,17 @@ permissions:
 
 jobs:
   helper:
-    name: helper ${{ matrix.name }}
+    name: ${{ matrix.artifact }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { name: linux-x64, os: ubuntu-24.04, build: "node scripts/build-native.mjs", path: native/linux-x64/sa-contain }
-          - { name: linux-arm64, os: ubuntu-24.04-arm, build: "node scripts/build-native.mjs", path: native/linux-arm64/sa-contain }
-          - { name: windows, os: windows-2025, build: "node scripts/build-native-windows.mjs", path: dist/native/windows/SaContain.dll }
+          - { name: linux-x64, artifact: helper-linux-x64, os: ubuntu-24.04, build: "node scripts/build-native.mjs", path: native/linux-x64/sa-contain }
+          - { name: linux-arm64, artifact: helper-linux-arm64, os: ubuntu-24.04-arm, build: "node scripts/build-native.mjs", path: native/linux-arm64/sa-contain }
+          - { name: windows, artifact: helper-windows, os: windows-2025, build: "node scripts/build-native-windows.mjs", path: dist/native/windows/SaContain.dll }
+          - { name: linux-x64, artifact: repeat-linux-x64, os: ubuntu-24.04, build: "node scripts/build-native.mjs", path: native/linux-x64/sa-contain }
+          - { name: linux-arm64, artifact: repeat-linux-arm64, os: ubuntu-24.04-arm, build: "node scripts/build-native.mjs", path: native/linux-arm64/sa-contain }
+          - { name: windows, artifact: repeat-windows, os: windows-2025, build: "node scripts/build-native-windows.mjs", path: dist/native/windows/SaContain.dll }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     steps:
@@ -40,7 +44,7 @@ jobs:
       - run: ${{ matrix.build }}
       - uses: actions/upload-artifact@v4
         with:
-          name: helper-${{ matrix.name }}
+          name: ${{ matrix.artifact }}
           path: ${{ matrix.path }}
           if-no-files-found: error
 
@@ -62,6 +66,17 @@ jobs:
         with:
           pattern: helper-*
           path: helpers
+      # PO-20: the same helper built on two runners must be byte-identical, or the release stops here.
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: repeat-*
+          path: repeats
+      - name: Helpers are byte-identical across two runners
+        run: |
+          for pair in linux-x64/sa-contain linux-arm64/sa-contain windows/SaContain.dll; do
+            sys="${pair%%/*}"; file="${pair#*/}"
+            cmp "helpers/helper-$sys/$file" "repeats/repeat-$sys/$file" || { echo "helper $sys differs between two runners"; exit 1; }
+          done
       - name: Place the helpers
         run: |
           mkdir -p native/linux-x64 native/linux-arm64 native/windows
