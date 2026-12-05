@@ -115,3 +115,87 @@ export function loadPolicy(env: Readonly<Record<string, string | undefined>>, op
   }
   return parsePolicy(text, trimmed, adapters);
 }
+
+export type Match =
+  | { readonly ok: true; readonly entry: PolicyEntry; readonly kinds: readonly Kind[] }
+  | { readonly ok: false; readonly reason: string; readonly blocked: boolean; readonly entry?: PolicyEntry };
+
+const describeEntry = (entry: PolicyEntry): string => `soldier policy entry ${entry.cli} ${entry.model}`;
+
+/**
+ * ARM-9 Matching: the exact model name first, then the longest `*` prefix. A soldier with no model matches only its
+ * CLI's `*` entry. A blocked entry refuses; no match refuses.
+ */
+export function matchSoldier(policy: Policy, cli: string, model?: string): Match {
+  const own = policy.models.filter((entry) => entry.cli === cli);
+  let best: PolicyEntry | undefined;
+  if (model !== undefined && model !== "") {
+    best = own.find((entry) => entry.model === model);
+    if (!best) {
+      let length = -1;
+      for (const entry of own) {
+        if (!entry.model.endsWith("*")) continue;
+        const prefix = entry.model.slice(0, -1);
+        if (model.startsWith(prefix) && prefix.length > length) { best = entry; length = prefix.length; }
+      }
+    }
+  } else {
+    best = own.find((entry) => entry.model === "*");
+  }
+  const named = model === undefined || model === "" ? `${cli} (no model)` : `${cli} ${model}`;
+  if (!best) return { ok: false, blocked: false, reason: `no soldier policy entry matches ${named}` };
+  if (best.blocked) return { ok: false, blocked: true, entry: best, reason: `${describeEntry(best)} blocks ${named}` };
+  return { ok: true, entry: best, kinds: best.kinds ?? [] };
+}
+
+/** A soldier's `orchestratorDelegate.md` entry: it can only narrow the policy. */
+export interface DelegateEntry {
+  readonly roles: readonly string[];
+  readonly forbidden?: readonly string[];
+  readonly write: boolean;
+}
+
+export type Resolved =
+  | {
+      readonly ok: true;
+      readonly entry: PolicyEntry;
+      readonly kinds: readonly Kind[];
+      readonly readOnly: boolean;
+      /** Which file keeps it read-only: the policy (ARM-6's snapshot) or the delegate file (ARM-8). */
+      readonly readOnlyBy: "policy" | "delegate" | undefined;
+      readonly notes: readonly string[];
+    }
+  | { readonly ok: false; readonly reason: string; readonly blocked: boolean; readonly entry?: PolicyEntry };
+
+/**
+ * A soldier's kinds: the policy entry's, less `forbidden`, less any kind its delegate roles omit, and less build
+ * when `write` is false. A delegate entry never adds a kind. Where it allows one the policy doesn't, the narrower
+ * rule holds and a note names both files.
+ */
+export function resolveSoldier(
+  policy: Policy,
+  soldier: { readonly key: string; readonly cli: string; readonly model?: string },
+  delegate: DelegateEntry,
+): Resolved {
+  const match = matchSoldier(policy, soldier.cli, soldier.model);
+  if (!match.ok) return match;
+  const forbidden = new Set(delegate.forbidden ?? []);
+  const roles = new Set(delegate.roles);
+  const delegateAllows = (kind: Kind): boolean => roles.has(kind) && !forbidden.has(kind) && (kind !== "build" || delegate.write);
+  const kinds = match.kinds.filter(delegateAllows);
+
+  const notes: string[] = [];
+  const source = describeEntry(match.entry);
+  for (const kind of KINDS) {
+    if (delegateAllows(kind) && !match.kinds.includes(kind)) {
+      notes.push(`${soldier.key}: orchestratorDelegate.md allows ${kind}, but the ${source} doesn't, so the policy holds and it takes no ${kind}`);
+    }
+  }
+  const policyBuilds = match.kinds.includes("build");
+  if (policyBuilds && !kinds.includes("build")) {
+    const why = !delegate.write ? "write: false" : forbidden.has("build") ? "build forbidden" : "no build role";
+    notes.push(`${soldier.key}: the ${source} gives it build, but orchestratorDelegate.md says ${why}, so it is read-only`);
+  }
+  const readOnly = !kinds.includes("build");
+  return { ok: true, entry: match.entry, kinds, readOnly, readOnlyBy: !readOnly ? undefined : policyBuilds ? "delegate" : "policy", notes };
+}
