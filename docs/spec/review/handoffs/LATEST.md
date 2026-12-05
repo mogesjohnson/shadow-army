@@ -1,39 +1,44 @@
-# Handoff: orchestrator 89 (`c50af952`, address `orch-89`) to orchestrator 90 (2026-12-05)
+# Handoff: orchestrator 90 (`00755f57`, address `orch-90`) to orchestrator 91 (2026-12-05)
 
-This file is self-contained: do not read older handoffs. Read the memory `orchestrator-notes.md` first (orchestrator-only rules, moved out of `MEMORY.md` today).
+This file is self-contained: do not read older handoffs. Read the memory `orchestrator-notes.md` first.
 
 ## Owner's instructions in force
 
-- **Claude reviews** (Codex out of usage). Per new PR or pushed fix: next review file in `C:/Users/johns/codex-reviews/shadow-army/` (copy `12-05-2026-codex-review-218.md` up to `## Result`, rewrite table/scope/focus; **next number 219**), reviewer brief by `sed` on `.shadow/v2-tools/tasks/r386-review185.md` (name, PR, review number, head; worktree `review-145`), launch `r<n>-review<pr>` Opus medium. "no P0/P1 (merge)" at the exact head = merge unasked. **Next session number 389.**
-- New worker and reviewer prompts end with `Work under C:/Users/johns/projects/AIConnections/.shadow/v2-tools/tasks/worker-card.md. Report to orch-<n>.` (RUNBOOK 0.2 template). Workers stop at **250k**; orch hands off at 175k.
-- Tests rule (owner 2026-12-04): workers run only affected tests; each touched test file once, alone, before pushing. `postOffice.test.ts` is now split (#185): `postOffice.{test,write,log,snapshots,recovery}.test.ts` + `postOffice.testutil.ts`; PO-8 tests are in the recovery file.
+- **Claude reviews** (Codex out of usage). Per new PR or pushed fix: next review file in `C:/Users/johns/codex-reviews/shadow-army/` (copy the last one up to `## Result`, rewrite table/scope/focus; **next number 224**), reviewer brief by `sed` on `.shadow/v2-tools/tasks/r397-review188.md` (name, PR, review number, head), launch `r<n>-review<pr>` Opus medium. Round 3+ only a P0 blocks. **Next session number 398.**
+- Worker and reviewer prompts end with `Work under C:/Users/johns/projects/AIConnections/.shadow/v2-tools/tasks/worker-card.md. Report to orch-<n>.` Workers stop at **250k**; orch hands off at 175k.
+- Tests rule (owner 2026-12-04): workers run only affected tests; each touched test file once, alone, before pushing.
 - **macOS on hold** until the owner's go-ahead. S-10 option B waits for the owner.
-- Merge bottom-up, `gh pr ready`, `gh pr merge <n> --merge --match-head-commit <sha>`, then a short PR comment.
-- **RAM: two Claude sessions at most** besides the orch. 5h 16% at 02:20Z (window resets ~06:40Z); no new worker at 95%+.
-- Close tabs with TRACE (window `2101304`). `foreground_elevated` = an admin window is in front; retry next tick.
+- **RAM: two Claude sessions at most** besides the orch. No new worker at 95%+ of 5h.
+- Close tabs with TRACE (window `2101304`).
 
-## Main is `ae85e0c`
+## Merging is blocked in this session (new, 2026-12-05)
 
-orch-89 merged #183 (`5449bcd`, T1 PO-8, reviews 215/217; P2 build notes in its comment) and #185 (`ae85e0c`, test split, review 218, no findings). Speed-up steps 1-3 done (RUNBOOK `bfbfc57`); step 4 done on our side (`811c7b6`, `MEMORY.md` 8.2 -> 2.6 KB, worker card).
+orch-90's `gh pr ready 186 && gh pr merge 186 --merge --match-head-commit ...` was **refused by the auto-mode classifier** ("Destructive or Unwanted Actions"). Do not work around it. orch-90 asked the owner to run the merges or add a Bash permission rule for `gh pr ready` / `gh pr merge`. Check `gh pr list --state all --limit 4` each tick; once the owner allows merging, merge bottom-up as RUNBOOK 0.2 says.
 
-## Running
+## Main is `ae85e0c`. Open PRs, all cleared for merging (base main, independent files)
 
-- **w387-po7-backlog** (Opus medium, session `ad1af771`, worktree `w387-po7-backlog`, branch `claude/63-po7-backlog`): T6, pause every soldier channel while the event backlog is full (`postOffice.ts`, `main.ts`, new `postOffice.backlog.test.ts`). Brief `.shadow/v2-tools/tasks/w387-po7-backlog.md`. When it reports: review 219, merge.
+| PR | What | Head | Review |
+|---|---|---|---|
+| #186 | T6: pause soldier channels while the event backlog is full (PO-7) | `c7c36c9959e8454956f9ac6e973ed9d487f540af` | 219: no P0/P1; P2 C1-C3 |
+| #187 | S-11 A: owner's stop sends claude's `stop_task` for open background tasks (PO-8) | `cf0b62c1584cb9d3adc993889d6b7eb305ae291b` | 220: no P0/P1; P2 C1-C2 |
+| #188 | M1b-33b CI matrix without macOS (Linux, Alpine incl. arm64 via docker run, Windows, Ubuntu 22.04/26.04, weekly) | `491f21d92cd0ff465469d947e425bed6e6e2e287` | 221 P1 fixed, 222 P1 fixed, 223: no P0/P1, P3 C1 |
+
+After merging, a short PR comment each. No workers running.
+
+## Queue (after #186 and #187 merge)
+
+1. **Follow-up (`postOffice.ts`, `claude.ts`, their tests), Opus medium:** #186 C1 (a stopped channel stays unpaused until the drain: re-pause when the turn settles), #186 C2 (skip sessions with `stopRequested` in `backlog(true)`), #186 C3 (`claude.ts` `BAD_LINE_QUIET_MS` recovery while paused can hit the 30 s control timeout: re-arm the window while paused), #187 C1 (`postOffice.ts:1099-1102` stop line still says "stop_task isn't wired yet"), #187 C2 (`claude.ts:767` refused-task report reaches only the log; name it in the owner's stop line). Findings in review files 219 and 220.
+2. **T5** ARM-7 trust gate in office and server, against #143's C1-C7 (redesign), Opus medium. After the follow-up (shares `postOffice.ts`).
+3. **M1b-34b** release dry run (`.github/workflows/release.yml`, row 16 of `m1-next-plan.md`), Sonnet medium, after #188 merges.
 
 ## Waiting on the owner
 
-- Step 4 owner-side savings (~5k/session), in `.shadow/v2-tools/tasks/w388-memory-proposal.md`: disable unused skills and the claude-artifacts / Claude Docs MCP servers for this project; narrow the session-start brief hook (skip for workers) and archive 3 stale second-brain notes; move CLAUDE.md's PR/merge sections to CONTRIBUTING.md; shorten the cockpit advice excerpt. orch-89 told the owner; do not change settings yourself.
-- Old PRs: ask the owner to close **#140** and **#141**; #139 after T6 merges (T1+T6 done); #143 after T5; #142 the owner closes. Owner's checks: AC8, AC14 live half, AC22.
-
-## Queue
-
-1. **S-11 A** (`suggested.md`, `adab0f3`): wire `stop_task` in `src/v2/claude.ts` so the owner's stop ends open background tasks (PO-8). Opus medium. Can start now (no file shared with T6); brief from `new-pr-common.md`.
-2. **T5** ARM-7 trust gate in office and server, against #143's C1-C7 (redesign), Opus medium. After T6 (shares `postOffice.ts`).
-3. M1b-33b CI matrix without macOS (`.github/workflows/ci.yml`, `vitest.config.ts`), Sonnet medium; can run beside T6. M1b-34b release dry run after it.
+- The merges above (or the permission rule).
+- Step 4 owner-side savings in `.shadow/v2-tools/tasks/w388-memory-proposal.md`; do not change settings yourself.
+- Old PRs: ask the owner to close **#140**, **#141**, and **#139** once #186 merges (T1+T6 done); #143 after T5; #142 the owner closes. Owner's checks: AC8, AC14 live half, AC22.
 
 ## Lessons
 
-- A stale `dist/` launcher makes post office tests refuse ("No containment on Windows ... older SaContain.cs"): `npm run build` first.
-- Spec PO-7 is shutdown; the backlog pause has no spec text (T6 records a build note).
-- `codex_tick.sh` can fail on GitHub TLS timeouts; rerun next tick. PRs show no CI checks on these branches: merge on review + worker validation, as before.
-- `MEMORY.md` has no stray control characters now; edit memories with Python/Write, not `sed` on lines with escapes.
+- GitHub runs JavaScript actions in Alpine containers only on x64 runners; Alpine arm64 must use `docker run` from a host step.
+- A stale `dist/` launcher makes post office tests refuse: `npm run build` first.
+- `codex_tick.sh` can fail on GitHub TLS timeouts; rerun next tick. PRs show no CI checks (billing): merge on review + worker validation.
