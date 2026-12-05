@@ -4,7 +4,7 @@ import { execFile } from "node:child_process";
 import { readFile, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { promisify } from "node:util";
-import { PostOffice, type LeaseEndReason, type OfficeOptions } from "./postOffice.js";
+import { PostOffice, TrustNeeded, type LeaseEndReason, type OfficeOptions } from "./postOffice.js";
 import type { TurnResult } from "./channel.js";
 import { redact } from "./logs.js";
 import { assertSessionId, SessionLease, type LeaseClock, type LeaseOptions } from "./lease.js";
@@ -105,6 +105,12 @@ async function takeLegacyMarker(root: string): Promise<() => Promise<void>> {
   }
 }
 
+/** ARM-7: a use refused for trust answers with the card (its identity and rows) instead of an error; any other error stays one. */
+function trustAnswer(error: unknown): unknown {
+  if (error instanceof TrustNeeded) return error.answer;
+  throw error;
+}
+
 /** `/send --claim` arrives as `claims`: a nonempty list of non-empty path patterns, or nothing. */
 function turnOptions(claims: unknown): { claims?: string[] } {
   if (claims === undefined) return {};
@@ -202,8 +208,10 @@ export async function startOfficeServer(options: ServerOptions): Promise<OfficeS
               lease.release(command.session);
               office.leaseEnded(lease.session, ended);
               value = { ok: true }; break;
-            case "army": value = office.army(); break;
-            case "open": value = await office.open(key, turnOptions(command.claims)); break;
+            // ARM-7: while a policy file is untrusted, army, open and send start nothing and answer with the trust card.
+            case "army": value = await office.armyTrusted().catch(trustAnswer); break;
+            case "open": value = await office.open(key, turnOptions(command.claims)).catch(trustAnswer); break;
+            case "trust": value = await office.trust(command.card, command.hashes); break;
             case "send": {
               if (typeof command.text !== "string") throw new Error("send requires text");
               const options = turnOptions(command.claims);
@@ -213,7 +221,8 @@ export async function startOfficeServer(options: ServerOptions): Promise<OfficeS
               const held = office.held(key);
               if (options.claims && held && !held.used && !held.writer) await office.closeSession(key, held.session);
               // `exact`: the office checks the claims against the session it selects, so an overlapping request cannot skip them.
-              value = sendResponse(await office.send(key, command.text, { ...options, exact: true }));
+              const sent = await office.send(key, command.text, { ...options, exact: true }).catch(trustAnswer);
+              value = sent instanceof Object && "trust" in sent ? sent : sendResponse(sent as Awaited<ReturnType<PostOffice["send"]>>);
               break;
             }
             case "interrupt": await office.interrupt(key); value = { ok: true }; break;
