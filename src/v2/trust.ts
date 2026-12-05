@@ -30,6 +30,8 @@ export interface TrustDeps {
   inspect?: StoreInspector;
   /** The passwd and group files' text, for the POSIX check's private group. Defaults to `/etc/passwd` and `/etc/group`; null: unreadable. */
   accounts?: () => Promise<AccountDb | null>;
+  /** One path's POSIX ACL, as `getfacl -n` prints it; null: none offered. Defaults to running `getfacl` on Linux. */
+  acls?: (path: string) => Promise<string | null>;
 }
 /** May answer later: the Windows check runs PowerShell, and the gate awaits it rather than block the event loop. */
 export type StoreInspector = (paths: string[]) => FolderFacts[] | Promise<FolderFacts[]>;
@@ -140,7 +142,7 @@ async function verifyStore(deps: TrustDeps, record: string, gate: Gate): Promise
   const unchecked = present.filter((path) => gate.get(path) !== identity.get(path));
   if (unchecked.length === 0) return found;
   const platform = deps.platform ?? process.platform;
-  const inspect = deps.inspect ?? (platform === "win32" ? (paths: string[]) => aclFacts(paths) : (paths: string[]) => posixFacts(paths, deps.accounts ?? readAccounts));
+  const inspect = deps.inspect ?? (platform === "win32" ? (paths: string[]) => aclFacts(paths) : (paths: string[]) => posixFacts(paths, deps.accounts ?? readAccounts, deps.acls ?? ((path: string) => readAcl(path, platform))));
   let facts: FolderFacts[];
   try { facts = await inspect(unchecked); } catch (error) { throw unsafe(`the owner and permissions of ${unchecked.at(-1)} can't be checked (${describe(error)})`); }
   unchecked.forEach((path, i) => {
@@ -172,19 +174,50 @@ export function isPrivateGroup(db: AccountDb, uid: number, gid: number): boolean
     .every((fields) => fields[3].split(",").every((member) => member === "" || member === me.name));
 }
 
+/** Reads one path's POSIX ACL as `getfacl -n` prints it; null when the machine has no `getfacl`, or isn't Linux (macOS is on hold). */
+export async function readAcl(path: string, platform: NodeJS.Platform = process.platform): Promise<string | null> {
+  if (platform !== "linux") return null;
+  try { return (await execa("getfacl", ["--absolute-names", "--numeric", "--", path], { timeout: 5_000 })).stdout; } catch (error) {
+    if (code(error) === "ENOENT") return null;
+    throw error;
+  }
+}
 /**
- * POSIX facts of the store's paths: the owner by uid, and writable by others when another user's write bit is set: the
- * `other` bit, or the `group` bit unless the group is the owner's private group (isPrivateGroup).
+ * The users and groups an ACL names beside the owner, owning group and others, whose access (after the mask) includes
+ * write. A named line that can't be understood throws, so it never counts as "no writer". Default entries are left out:
+ * they shape files made later, and the store makes its files owner-only.
  */
-async function posixFacts(paths: string[], accounts: () => Promise<AccountDb | null>): Promise<FolderFacts[]> {
+export function aclWriters(text: string): { kind: "user" | "group"; id: number }[] {
+  const writers: { kind: "user" | "group"; id: number }[] = [];
+  for (const line of text.split(/\r?\n/)) {
+    if (line.trim() === "" || line.startsWith("#") || line.startsWith("default:")) continue;
+    if (!/^(user|group):[^:]+:/.test(line)) continue; // `user::`, `group::`, `mask::`, `other::`: the mode bits already report them
+    const match = /^(user|group):(\d+):([r-][w-][x-])\s*(?:#effective:([r-][w-][x-]))?\s*$/.exec(line);
+    if (!match) throw new Error(`the ACL line ${JSON.stringify(line.slice(0, 80))} can't be read`);
+    if ((match[4] ?? match[3]).includes("w")) writers.push({ kind: match[1] as "user" | "group", id: Number(match[2]) });
+  }
+  return writers;
+}
+
+/**
+ * POSIX facts of the store's paths: the owner by uid, and writable by others when another user's write bit is set (the
+ * `other` bit, or the `group` bit unless the group is the owner's private group, isPrivateGroup), or the path's ACL
+ * (read where `getfacl` is offered) gives another user or group write. A passwd or group file or an ACL that can't be
+ * read throws: the store's safety is then unknown, which is not the same as unsafe.
+ */
+async function posixFacts(paths: string[], accounts: () => Promise<AccountDb | null>, acls: (path: string) => Promise<string | null>): Promise<FolderFacts[]> {
   const uid = process.getuid?.();
-  let db: AccountDb | null | undefined;
+  if (uid === undefined) throw new Error("the user id is not known");
+  let known: Promise<AccountDb> | undefined;
+  const db = () => known ??= accounts().then((read) => { if (!read) throw new Error("the passwd and group files can't be read"); return read; });
   return Promise.all(paths.map(async (path): Promise<FolderFacts> => {
     const info = await lstat(path);
     let writable = (info.mode & 0o002) !== 0;
-    if (!writable && (info.mode & 0o020) !== 0) {
-      db ??= await accounts();
-      writable = uid === undefined || !db || !isPrivateGroup(db, uid, info.gid);
+    if (!writable && (info.mode & 0o020) !== 0) writable = !isPrivateGroup(await db(), uid, info.gid);
+    const acl = writable ? null : await acls(path);
+    for (const who of acl === null ? [] : aclWriters(acl)) {
+      if (writable) break;
+      writable = who.kind === "user" ? who.id !== uid && who.id !== 0 : !isPrivateGroup(await db(), uid, who.id);
     }
     return { owner: info.uid === uid ? "owner" : info.uid === 0 ? "trusted" : "other", writableByOthers: writable };
   }));
