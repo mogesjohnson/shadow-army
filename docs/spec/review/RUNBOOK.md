@@ -12,7 +12,7 @@ The orchestrator (`orch-<n>`) opens one terminal tab per task. Each worker (`w<n
 
 1. **Hi timer (mandatory).** First, run `sleep 3000` in the Bash tool with `run_in_background: true`. When it ends, reply `hi` and start it again, until your tab closes.
 2. **Name your task** in the cockpit's task file, as its prompt hook asks.
-3. **Context:** read your line in `~/.claude/cockpit/current-context/<session id>.txt`; never estimate. Workers stop at 150k, the orchestrator at 175k.
+3. **Context:** read your line in `~/.claude/cockpit/current-context/<session id>.txt`; never estimate. Workers stop at 250k (the owner, 2026-12-04; was 150k), the orchestrator at 175k.
 4. **Git:** `git fetch origin` first; `git pull --rebase=merges origin <branch>` before every push; never force-push, `--no-verify` or `git add -A`. CLAUDE.md's rules apply (V6 sizes, `#63` subjects, the trailer).
 5. **Read only what your task needs.** Every line you read stays in your context: read files in parts, diffs by path, and long tool output through `head` or `cut`.
 
@@ -37,7 +37,7 @@ Get-ChildItem Env:CLAUDE* | ForEach-Object { Remove-Item "Env:$($_.Name)" }; $en
 For an orchestrator, replace `$env:NO_COLOR=1;` with `Remove-Item Env:NO_COLOR;` so it starts in colour. The TRACE + button route (orch-10's recipe in the old runbook) also works, at more context.
 
 **Watch every 5 minutes.** When `sleep 300` ends:
-1. `python C:/Users/johns/projects/AIConnections/.shadow/v2-tools/tools/check_workers.py <your session id prefix>`: one line per worker (state, context, idle minutes, last words). Remind a busy worker at 145k.
+1. `python C:/Users/johns/projects/AIConnections/.shadow/v2-tools/tools/check_workers.py <your session id prefix>`: one line per worker (state, context, idle minutes, last words). Remind a busy worker at 245k.
 2. **Codex check (the owner, 2026-11-25):** `bash C:/Users/johns/projects/AIConnections/.shadow/v2-tools/tools/codex_tick.sh <last tick ISO>` prints new reviews and comments on the open PRs and #63.
 3. A stopped worker that has not reported: a usage limit resumes by its hi timer; a cockpit hold means re-plan; anything else, fix the cause, close it and launch a fresh worker on what is left.
 4. Start the timer again. With nothing to do, end the turn at once (a quiet tick costs about 1.5k).
@@ -58,12 +58,13 @@ For an orchestrator, replace `$env:NO_COLOR=1;` with `Remove-Item Env:NO_COLOR;`
 3. Update both `STATE.md` files: each is a **short current state (under 3 KB)**, not a log.
 4. Second brain: one short capture (`--agent claude-code`, `--supersedes <previous handoff id>`): two or three sentences, then `Next: docs/spec/review/handoffs/LATEST.md at <sha>`. Archive any note in the brief that is outdated.
 5. Launch `orch-<n+1>` as above, with this prompt:
-   `You are orchestrator <n+1> for Shadow Army. Follow section 0 of C:/Users/johns/projects/AIConnections-worktrees/review/docs/spec/review/RUNBOOK.md, then handoffs/LATEST.md there. Workers stop at 150k and you hand off at 175k. First start your hi timer and the 5-minute watch, then close the tab of orch-<n> once the cockpit marks it parked.`
+   `You are orchestrator <n+1> for Shadow Army. Follow section 0 of C:/Users/johns/projects/AIConnections-worktrees/review/docs/spec/review/RUNBOOK.md, then handoffs/LATEST.md there. Workers stop at 250k and you hand off at 175k. First start your hi timer and the 5-minute watch, then close the tab of orch-<n> once the cockpit marks it parked.`
 6. Until it closes your tab, check it every 5 minutes: with TRACE, click its tab and take one `screenshot: "scaled"`. If the cockpit's block dialog shows, pick "Take over now" and press `Enter`. Keep each check short and end the turn at once (the cockpit counts you parked only between turns). Pass any report that reaches you on to it.
 
 ### 0.3 A worker
 
 - **One task:** the one in its brief, in the branch or worktree it names, touching only its files. If the cockpit holds an edit or flags an overlap, stop and report it.
 - **Done:** commit and push; SendMessage the orchestrator one line, `<PR>:<sha> <files> <one line>`; then wait with the hi timer running until your tab is closed. Take no second task.
-- **At 150k:** commit and push what is done, write what is left at the end of your brief under `## Left`, report that, and wait.
+- **At 250k:** commit and push what is done, write what is left at the end of your brief under `## Left`, report that, and wait.
+- **Tests (the owner, 2026-12-04):** while building, run only the tests your change affects (`-t` or your area's `postOffice.*.test.ts` file); before pushing, each touched test file once, alone, in the foreground. CI runs the rest.
 - **Subagents** only as the brief allows.
