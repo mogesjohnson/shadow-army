@@ -143,8 +143,18 @@ describe("the trust store", () => {
         // "new", not "changed": nothing in the record counts as a hash that was accepted for this file.
         expect(untrusted, JSON.stringify(bad)).toEqual([{ name: "agent.md", status: "new", hash: good }]);
         expect(isAccepted(await readRecord(d, "/r/.git"), "agent.md", good)).toBe(false);
-        expect(d.logs.pop()).toMatch(/1 entries that are not sha-256 hashes; they count as untrusted/);
+        expect(d.logs.pop()).toMatch(/1 entry that is not a sha-256 hash; it counts as untrusted/);
       }
+    });
+
+    it("logs the dropped-entry note once per store content, not on every load", async () => {
+      const d = await deps();
+      await store(d, { "agent.md": ["x"] });
+      for (let i = 0; i < 3; i++) await readRecord(d, "/r/.git");
+      expect(d.logs.filter((line) => /not a sha-256 hash/.test(line))).toHaveLength(1);
+      await store(d, { "agent.md": ["x", "y"] });
+      await readRecord(d, "/r/.git");
+      expect(d.logs.pop()).toMatch(/2 entries that are not sha-256 hashes; they count/);
     });
 
     it("keeps the valid entries of a store that holds a bad one, and drops a list that isn't a list", async () => {

@@ -259,6 +259,9 @@ async function posixFacts(paths: string[], accounts: () => Promise<AccountDb | n
   }));
 }
 
+/** Stores whose dropped-entry note was already logged (path and bytes): each load of the same store would repeat it. */
+const noted = new Set<string>();
+
 async function load(deps: TrustDeps, commonDir: string, gate: Gate): Promise<Loaded> {
   const path = recordPath(deps.home, commonDir);
   if (!await verifyStore(deps, path, gate)) return { record: null, raw: null };
@@ -279,8 +282,14 @@ async function load(deps: TrustDeps, commonDir: string, gate: Gate): Promise<Loa
   }
   const accepted = readAccepted(result.data.accepted);
   const worktrees = readWorktrees(result.data.worktrees);
-  if (accepted.dropped + worktrees.dropped > 0) {
-    note(deps, `trust record ${path} holds ${accepted.dropped + worktrees.dropped} entries that are not sha-256 hashes; they count as untrusted`);
+  const dropped = accepted.dropped + worktrees.dropped;
+  if (dropped > 0 && !noted.has(`${path}
+${raw}`)) {
+    if (noted.size >= 256) noted.clear();
+    noted.add(`${path}
+${raw}`);
+    const one = dropped === 1;
+    note(deps, `trust record ${path} holds ${dropped} ${one ? "entry that is not a sha-256 hash; it counts" : "entries that are not sha-256 hashes; they count"} as untrusted`);
   }
   return { record: { version: 1, commonDir: result.data.commonDir, accepted: accepted.value, worktrees: worktrees.value }, raw };
 }
