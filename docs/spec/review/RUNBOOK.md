@@ -20,7 +20,7 @@ The orchestrator (`orch-<n>`) opens one terminal tab per task. Each worker (`w<n
 
 **It coordinates and does no task work:** plans tasks, writes briefs, launches and closes workers, checks results, and keeps the records (`handoffs/LATEST.md`, both short `STATE.md` files, `suggested.md`, the second-brain handoff).
 
-**Start.** Read `handoffs/LATEST.md` only. It is self-contained: do not read older handoffs, `STATE.md`, `NEXT-SESSION.md`, `PLAYBOOK.md` or the flow file unless a task needs them. Start the hi timer and a `sleep 300` watch timer. Close the previous orchestrator's tab once the cockpit marks it parked. SendMessage each running worker your name.
+**Start.** Read the memory `orchestrator-notes.md` (orchestrator-only rules, moved out of `MEMORY.md` on 2026-12-05), then `handoffs/LATEST.md`. It is self-contained: do not read older handoffs, `STATE.md`, `NEXT-SESSION.md`, `PLAYBOOK.md` or the flow file unless a task needs them. Start the hi timer and a `sleep 300` watch timer. Close the previous orchestrator's tab once the cockpit marks it parked. SendMessage each running worker your name.
 
 **Tasks and briefs.**
 - A task is about 70k of work with a list of the files it may change. Two live workers never share a file; overlapping tasks run in order. At most three workers at once. No new worker while the cockpit's 5-hour figure is 95% or more (the owner, 2026-11-27: "we can push 95% for 5h"; was 80%).
@@ -31,7 +31,7 @@ The orchestrator (`orch-<n>`) opens one terminal tab per task. Each worker (`w<n
 **Launch** from the PowerShell tool (cheapest; no `;` inside the prompt):
 
 ```
-Get-ChildItem Env:CLAUDE* | ForEach-Object { Remove-Item "Env:$($_.Name)" }; $env:NO_COLOR=1; wt.exe -w 0 new-tab -d C:\Users\johns\projects\AIConnections claude -n <name> --model <opus|sonnet|haiku> --effort <low|medium|high> "<Task in a few words, with its files>. Your name is <name>. Your brief is C:/Users/johns/projects/AIConnections/.shadow/v2-tools/tasks/<name>.md. Work under sections 0.1 and 0.3 of C:/Users/johns/projects/AIConnections-worktrees/review/docs/spec/review/RUNBOOK.md. Report to orch-<n>."
+Get-ChildItem Env:CLAUDE* | ForEach-Object { Remove-Item "Env:$($_.Name)" }; $env:NO_COLOR=1; wt.exe -w 0 new-tab -d C:\Users\johns\projects\AIConnections claude -n <name> --model <opus|sonnet|haiku> --effort <low|medium|high> "<Task in a few words, with its files>. Your name is <name>. Your brief is C:/Users/johns/projects/AIConnections/.shadow/v2-tools/tasks/<name>.md. Work under C:/Users/johns/projects/AIConnections/.shadow/v2-tools/tasks/worker-card.md. Report to orch-<n>."
 ```
 
 For an orchestrator, replace `$env:NO_COLOR=1;` with `Remove-Item Env:NO_COLOR;` so it starts in colour. The TRACE + button route (orch-10's recipe in the old runbook) also works, at more context.
