@@ -1,12 +1,13 @@
 // ARM-7's trust store: the hashes the owner accepted for a folder's own policy files, kept per repository in
 // `~/.shadow-army/trust/`, never in the folder. Nothing here shows the card; it hashes, compares and records.
+import type { BigIntStats } from "node:fs";
 import { createHash, randomBytes } from "node:crypto";
 import { link, lstat, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { hostname } from "node:os";
 import { dirname, join } from "node:path";
 import { execa } from "execa";
 import { z } from "zod";
-import { posixInspect, type FolderFacts } from "./snapshot.js";
+import type { FolderFacts } from "./snapshot.js";
 import { aclFacts } from "./winAcl.js";
 
 export const POLICY_FILES = ["shadow.config.json", "orchestratorDelegate.md", "rules.md", "agent.md", ".mcp.json"] as const;
@@ -27,8 +28,11 @@ export interface TrustDeps {
   lockWaitMs?: number;
   /** The owner and write facts of existing store paths, in the order given. Defaults to the platform's own check. */
   inspect?: StoreInspector;
+  /** The passwd and group files' text, for the POSIX check's private group. Defaults to `/etc/passwd` and `/etc/group`; null: unreadable. */
+  accounts?: () => Promise<AccountDb | null>;
 }
-export type StoreInspector = (paths: string[]) => FolderFacts[];
+/** May answer later: the Windows check runs PowerShell, and the gate awaits it rather than block the event loop. */
+export type StoreInspector = (paths: string[]) => FolderFacts[] | Promise<FolderFacts[]>;
 
 /**
  * The store failed its owner, ACL or link check, or the check couldn't run. Nothing in it counts as consent, and the
@@ -97,46 +101,98 @@ export function recordPath(home: string, commonDir: string): string {
 }
 interface Loaded { record: TrustRecord | null; raw: string | null }
 
+/** What one gate has already checked: each path's identity when it passed. A path whose identity differs is checked again. */
+type Gate = Map<string, string>;
+const identityOf = (info: BigIntStats) => [info.dev, info.ino, info.uid, info.gid, info.mode, info.size, info.mtimeNs, info.ctimeNs].join(":");
+
 /**
  * Gates every read and write of the store (C5). The home, its `.shadow-army` and `trust` folders and the record, those
  * that exist, must be plain (no symbolic link or junction; the record a file with one link), owned by the user or the
  * system, and open to no other user's writes. The lock and temp files live in the checked `trust` folder, which no
  * other user can add to. Throws TrustStoreUnsafe on any failure, the check's own included; else tells if the record is there.
+ *
+ * The owner and ACL check can be slow (PowerShell), so one gate runs it once for a path whose identity (device, file
+ * id, owner, mode, size, times; a permission change moves the change time) is the same as when it last passed. Only a
+ * pass is kept, so a failure or an error is never reused, and any change to the path runs the check again.
  */
-async function verifyStore(deps: TrustDeps, record: string): Promise<boolean> {
+async function verifyStore(deps: TrustDeps, record: string, gate: Gate): Promise<boolean> {
   const unsafe = (why: string) => new TrustStoreUnsafe(`the trust store can't be trusted: ${why}; nothing in it counts as consent`);
   const trustDir = dirname(record);
   const present: string[] = [];
+  const identity = new Map<string, string>();
   let found = false;
   for (const path of [deps.home, dirname(trustDir), trustDir, record]) {
     let info;
-    try { info = await lstat(path); } catch (error) {
+    try { info = await lstat(path, { bigint: true }); } catch (error) {
       if (code(error) === "ENOENT") break;
       throw unsafe(`${path} can't be checked (${describe(error)})`);
     }
     if (info.isSymbolicLink()) throw unsafe(`${path} is a link`);
     if (path === record) {
       if (!info.isFile()) throw unsafe(`${path} is not a file`);
-      if (info.nlink !== 1) throw unsafe(`${path} has ${info.nlink} hard links`);
+      if (info.nlink !== 1n) throw unsafe(`${path} has ${info.nlink} hard links`);
       found = true;
     } else if (!info.isDirectory()) throw unsafe(`${path} is not a folder`);
     present.push(path);
+    identity.set(path, identityOf(info));
   }
   if (present.length === 0) return false;
-  const inspect = deps.inspect ?? ((deps.platform ?? process.platform) === "win32" ? (paths: string[]) => aclFacts(paths) : (paths: string[]) => paths.map(posixInspect));
+  const unchecked = present.filter((path) => gate.get(path) !== identity.get(path));
+  if (unchecked.length === 0) return found;
+  const platform = deps.platform ?? process.platform;
+  const inspect = deps.inspect ?? (platform === "win32" ? (paths: string[]) => aclFacts(paths) : (paths: string[]) => posixFacts(paths, deps.accounts ?? readAccounts));
   let facts: FolderFacts[];
-  try { facts = inspect(present); } catch (error) { throw unsafe(`the owner and permissions of ${present.at(-1)} can't be checked (${describe(error)})`); }
-  present.forEach((path, i) => {
+  try { facts = await inspect(unchecked); } catch (error) { throw unsafe(`the owner and permissions of ${unchecked.at(-1)} can't be checked (${describe(error)})`); }
+  unchecked.forEach((path, i) => {
     if (!facts[i]) throw unsafe(`the owner and permissions of ${path} were not read`);
     if (facts[i].owner === "other") throw unsafe(`another user owns ${path}`);
     if (facts[i].writableByOthers) throw unsafe(`another user can write ${path}`);
+    gate.set(path, identity.get(path) as string);
   });
   return found;
 }
 
-async function load(deps: TrustDeps, commonDir: string): Promise<Loaded> {
+/** The passwd and group databases' text, as `getpwuid` and `getgrgid` would read them on a plain machine. */
+export interface AccountDb { passwd: string; group: string }
+export async function readAccounts(): Promise<AccountDb | null> {
+  try { return { passwd: await readFile("/etc/passwd", "utf8"), group: await readFile("/etc/group", "utf8") }; } catch { return null; }
+}
+/**
+ * Whether group `gid` is the user's own private group (the one many Linux systems give each user, with umask 002): the
+ * user's primary group, which no other account has as its primary group and no other account is a member of. Its
+ * write bit then lets no other user write. A user or group this can't find, as on a directory service, is not private.
+ */
+export function isPrivateGroup(db: AccountDb, uid: number, gid: number): boolean {
+  const entries = (text: string) => text.split(/\r?\n/).map((line) => line.split(":")).filter((fields) => fields.length >= 4);
+  const users = entries(db.passwd).map(([name, , id, group]) => ({ name, uid: Number(id), gid: Number(group) }));
+  const me = users.find((user) => user.uid === uid);
+  if (!me || me.gid !== gid) return false;
+  if (users.some((user) => user.gid === gid && user.uid !== uid)) return false;
+  return entries(db.group).filter((fields) => Number(fields[2]) === gid)
+    .every((fields) => fields[3].split(",").every((member) => member === "" || member === me.name));
+}
+
+/**
+ * POSIX facts of the store's paths: the owner by uid, and writable by others when another user's write bit is set: the
+ * `other` bit, or the `group` bit unless the group is the owner's private group (isPrivateGroup).
+ */
+async function posixFacts(paths: string[], accounts: () => Promise<AccountDb | null>): Promise<FolderFacts[]> {
+  const uid = process.getuid?.();
+  let db: AccountDb | null | undefined;
+  return Promise.all(paths.map(async (path): Promise<FolderFacts> => {
+    const info = await lstat(path);
+    let writable = (info.mode & 0o002) !== 0;
+    if (!writable && (info.mode & 0o020) !== 0) {
+      db ??= await accounts();
+      writable = uid === undefined || !db || !isPrivateGroup(db, uid, info.gid);
+    }
+    return { owner: info.uid === uid ? "owner" : info.uid === 0 ? "trusted" : "other", writableByOthers: writable };
+  }));
+}
+
+async function load(deps: TrustDeps, commonDir: string, gate: Gate): Promise<Loaded> {
   const path = recordPath(deps.home, commonDir);
-  if (!await verifyStore(deps, path)) return { record: null, raw: null };
+  if (!await verifyStore(deps, path, gate)) return { record: null, raw: null };
   let raw: string;
   try { raw = await readFile(path, "utf8"); } catch (error) {
     if (code(error) !== "ENOENT") note(deps, `trust record ${path} can't be read (${code(error) ?? String(error)}); it counts as none`);
@@ -157,7 +213,7 @@ async function load(deps: TrustDeps, commonDir: string): Promise<Loaded> {
 
 /** The record, or null when there is none or it can't be read or parsed. Throws TrustStoreUnsafe when the store fails its checks. */
 export async function readRecord(deps: TrustDeps, commonDir: string): Promise<TrustRecord | null> {
-  return (await load(deps, commonDir)).record;
+  return (await load(deps, commonDir, new Map())).record;
 }
 /**
  * The files the card must show for one working tree: present files whose hash was accepted in no working tree of
@@ -236,11 +292,12 @@ async function commit(deps: TrustDeps, commonDir: string, change: (base: TrustRe
     ? { ok: false, kind: "unsafe", reason: error.message }
     : { ok: false, kind: "failed", reason: `the trust record can't be written: ${describe(error)}` };
   // Checked before the folders are made, so mkdir never follows a link; each attempt's load checks them again.
-  try { await verifyStore(deps, path); } catch (error) { return failed(error); }
+  const gate: Gate = new Map();
+  try { await verifyStore(deps, path, gate); } catch (error) { return failed(error); }
   try { await mkdir(dirname(path), { recursive: true, mode: 0o700 }); } catch (error) { return failed(error); }
   for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
     let before: Loaded;
-    try { before = await load(deps, commonDir); } catch (error) { return failed(error); }
+    try { before = await load(deps, commonDir, gate); } catch (error) { return failed(error); }
     const record = change(before.record);
     if (!record) return { ok: true, record: before.record };
     const temp = `${path}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
