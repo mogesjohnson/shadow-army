@@ -909,7 +909,8 @@ async function repoRoot($: EngineInterface, cwd: string): Promise<string> {
 
 /**
  * ARM-7: #140's trust answer. While a policy file is untrusted the post office answers `open` and `send` with it
- * instead of their result and starts nothing (#143); `trust` with exactly the card's file hashes accepts them.
+ * instead of their result and starts nothing (#143); `trust` naming the card's identity with exactly its file hashes
+ * accepts them (#143 C4), so an answer to a card that was replaced meanwhile is refused.
  */
 type TrustRow =
   | { kind: "file"; name: string; state: "new" | "changed" | "gone"; hash: string; soldier?: string }
@@ -938,12 +939,12 @@ function isTrustRow(value: unknown): value is TrustRow {
   return row.kind === "server" && isText(row.file) && isText(row.name) && isText(row.target);
 }
 
-/** The card's rows when `result` is a trust answer, else `undefined`. A malformed answer throws: nothing is shown or accepted on a guess. */
-function trustRows(result: unknown): TrustRow[] | undefined {
+/** The card's identity and rows when `result` is a trust answer, else `undefined`. A malformed answer throws: nothing is shown or accepted on a guess. */
+function trustCard(result: unknown): { card: string; rows: TrustRow[] } | undefined {
   if (!result || typeof result !== "object" || !("trust" in result)) return undefined;
-  const rows = ((result as { trust: unknown }).trust as { rows?: unknown } | null)?.rows;
-  if (!Array.isArray(rows) || !rows.every(isTrustRow) || !rows.some((row) => row.kind === "file")) throw new Error(`the post office's trust answer is malformed; nothing was accepted and nothing started`);
-  return rows;
+  const { card, rows } = ((result as { trust: unknown }).trust ?? {}) as { card?: unknown; rows?: unknown };
+  if (typeof card !== "string" || !/^[\w-]{1,64}$/.test(card) || !Array.isArray(rows) || !rows.every(isTrustRow) || !rows.some((row) => row.kind === "file")) throw new Error(`the post office's trust answer is malformed; nothing was accepted and nothing started`);
+  return { card, rows };
 }
 
 const cardKey = (rows: TrustRow[]) => rows.map((row) => row.kind === "file" ? `${row.name}:${row.hash}` : "").filter(Boolean).join();
@@ -953,7 +954,7 @@ const cardKey = (rows: TrustRow[]) => rows.map((row) => row.kind === "file" ? `$
  * Only the exact answer `Trust these files` accepts, and it sends exactly the file hashes shown. Not now, text typed
  * under Other, a dismissed or rejecting dialog, an army that ended meanwhile and a refused accept each start nothing.
  */
-async function showCard($: EngineInterface, runtime: Runtime, rows: TrustRow[], refreshed: boolean): Promise<CardOutcome> {
+async function showCard($: EngineInterface, runtime: Runtime, { card, rows }: { card: string; rows: TrustRow[] }, refreshed: boolean): Promise<CardOutcome> {
   if (refreshed) $.ui.log("Shadow Army · trust · the files changed while the question was open; these are their new hashes");
   for (const row of rows) {
     $.ui.log(show(row.kind === "file" ? `Shadow Army · trust · ${row.state} · ${row.name}${row.soldier ? ` (${row.soldier})` : ""}${row.hash ? ` · ${row.hash.slice(0, 12)}` : ""}`
@@ -967,7 +968,7 @@ async function showCard($: EngineInterface, runtime: Runtime, rows: TrustRow[], 
   if (runtime.closing) return { accepted: false, reason: "Nothing started: the army ended while the question was open; nothing was accepted." };
   const hashes = rows.flatMap((row) => row.kind === "file" ? [row.hash] : []);
   let result: unknown;
-  try { result = await post($, runtime, { action: "trust", hashes }); }
+  try { result = await post($, runtime, { action: "trust", card, hashes }); }
   catch (error) {
     // HOST-2: Claude Code refused the fetch and `post` retired the army; that is not a stale card, so nothing more is posted.
     if (runtime.closing) return { accepted: false, reason: show(`Nothing started: nothing was accepted, the army ended: ${safeText(error instanceof Error ? error.message : error, runtime.credential)}.`) };
@@ -996,15 +997,16 @@ async function gated($: EngineInterface, runtime: Runtime, command: Record<strin
     runtime.uses.add(use);
     let value: unknown;
     try { value = await post($, runtime, command); } finally { runtime.uses.delete(use); }
-    const rows = trustRows(value);
-    if (!rows) return { value };
+    const shown = trustCard(value);
+    if (!shown) return { value };
+    const { rows } = shown;
     if (use.met) {
       const outcome = await use.met.outcome;
       if (!outcome.accepted) return { held: outcome.reason };
       continue;
     }
     if (refused && refused.key === cardKey(rows)) return { held: refused.reason };
-    const card: Card = { outcome: showCard($, runtime, rows, refused !== undefined), settled: false };
+    const card: Card = { outcome: showCard($, runtime, shown, refused !== undefined), settled: false };
     card.outcome = card.outcome.finally(() => { card.settled = true; });
     runtime.card = card;
     for (const other of runtime.uses) other.met ??= card;
@@ -1021,7 +1023,10 @@ async function send($: EngineInterface, args: string): Promise<string> {
   if (!name || !brief) return "Usage: /send <soldier> --claim <path-or-glob> <brief>";
   if (!claims.length) return "Nothing sent: /send needs at least one --claim <path-or-glob>, so the soldier's changes can be audited.";
   const runtime = await ensure($);
-  const soldiers = await post($, runtime, { action: "army" }) as Soldier[];
+  // ARM-7: army answers with the trust card too while a policy file is untrusted.
+  const army = await gated($, runtime, { action: "army" });
+  if ("held" in army) return army.held;
+  const soldiers = army.value as Soldier[];
   if (!Array.isArray(soldiers)) throw new Error("invalid army response");
   const soldier = soldiers.find((item) => item.key.toLowerCase() === name.toLowerCase() || item.name.toLowerCase() === name.toLowerCase());
   if (!soldier) return "Nothing sent: unknown soldier.";
