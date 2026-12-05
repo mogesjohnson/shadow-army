@@ -2,12 +2,12 @@
 
 A short current state, rewritten at each orchestrator handoff. The working detail is in [`handoffs/LATEST.md`](handoffs/LATEST.md). The log up to 2026-11-25 is in git: `git show 013be2e:docs/spec/review/STATE.md`.
 
-Updated by orch-88, 2026-12-04 16:40Z.
+Updated by orch-90, 2026-12-05.
 
-- **Main:** `de59a1b`. Today orch-88 merged #180 (build notes 208-210), #181 and #182 (T4 `sa live` trust question, replaces #140), #184 (M1b-20b PO-14 Windows steps).
+- **Main:** `ae85e0c` (#183 T1 PO-8 and #185 test split merged by orch-89).
 - **Reviews:** Claude reviewer sessions while Codex is out of usage (owner, 2026-12-03).
-- **In progress:** #183 (T1 PO-8 background-task hold): review 215 found C1-C2 [P1]; w383 fixing.
-- **Owner's speed-up (2026-12-04), one at a time:** split `postOffice.test.ts`, affected-tests-only rule, worker stop 250k, then trim new-session context via the second brain. Detail in `handoffs/LATEST.md`.
-- **On hold by the owner:** macOS (plan rows 8, 11, 12, the macOS half of 13); S-10 option B. #142 waits for the owner to close it; #140 and #141 can close (owner's yes).
-- **Next:** #183 merge, the test split, T6 then T5 (serial on `postOffice.ts`), M1b-33b CI, M1b-34b release.
-- **Orchestrator:** orch-89.
+- **Cleared, waiting for the owner to merge** (the auto-mode classifier refused the orchestrator's `gh pr merge`): #186 T6 backlog pause (PO-7), #187 S-11 A `stop_task` on stop (PO-8), #188 M1b-33b CI matrix without macOS.
+- **In progress:** w398 the P2 build notes of reviews 219/220 (stacked on #186+#187); w399 M1b-34a release check script.
+- **On hold by the owner:** macOS (plan rows 8, 11, 12, the macOS half of 13); S-10 option B. #142 waits for the owner; #140, #141 and (after #186) #139 can close.
+- **Next:** T5 (ARM-7 trust gate) after w398; M1b-34b after #188 and 34a.
+- **Orchestrator:** orch-91.
