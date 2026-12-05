@@ -7,7 +7,7 @@ This file is self-contained: do not read older handoffs. Read the memory `orches
 - **Claude reviews** (Codex out of usage). Per new PR: next review file in `C:/Users/johns/codex-reviews/shadow-army/` (**next number 245**; 241-244 are good templates). Reviewer brief: `sed` on `.shadow/v2-tools/tasks/r441-review206.md` (names, PR, head, review number); each reviewer gets **its own worktree**, never `review-145`. **Next session number 443.**
 - Worker and reviewer prompts end with `Work under .../worker-card.md. Report to orch-<n>.` Workers stop at 250k; orch hands off at 175k.
 - **M2 design (owner, 2026-12-05):** each model's rules from an owner JSON policy (`SHADOW_POLICY`), not code; Gemini/agy read-only and Grok no-review by default; never edit vendors' global config. Memory `soldier-rules-configurable.md`. Spec #199 (ARM-9) is merged into `claude/63-ultimate-spec-review`.
-- **Merges:** `gh pr merge` is denied by the auto-mode classifier unless the owner has just typed "merge"; then it works for the PRs listed to them (orch-94 merged 9 that way). Ask the owner with a table of PR, head, what.
+- **Merges (owner, 2026-12-05):** "i aprove all merges, stop asking me, if it passes what we have in place then merge." Merge every PR approved at its exact head with `Validation:` passing, bottom-up, unasked. orch-95 merged #205, #206, #207 (main `ba470fe`).
 - 5h budget 43% at handoff. macOS on hold. Close tabs with TRACE (window `2101304`).
 
 ## Main is `e4cb085`. Ready, waiting for the owner's "merge"
