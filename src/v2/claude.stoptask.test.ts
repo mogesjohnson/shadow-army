@@ -127,6 +127,32 @@ describe("PO-8 stop_task on the owner's stop", () => {
     expect(notices()).toEqual([]);
   });
 
+  it("says nothing when claude refuses the stop_task of a task whose own end notification follows", async () => {
+    const { channel, requests, answer, ended, notices, held } = await protocol();
+    await held("b3333333b");
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    await channel.interrupt();
+    await until(() => requests("stop_task").length === 1);
+    answer(requests("stop_task")[0]!, "task is not running");
+    await settle();
+    ended("b3333333b", "completed");
+    await settle();
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(notices()).toEqual([]);
+  });
+
+  it("asks again on the next stop when claude acknowledged a stop_task but never reported the task ended", async () => {
+    const { channel, requests, answer, notices, held } = await protocol();
+    await held("b3333333c");
+    await channel.interrupt();
+    await until(() => requests("stop_task").length === 1);
+    answer(requests("stop_task")[0]!);
+    await settle();
+    await channel.interrupt();
+    await until(() => requests("stop_task").length === 2);
+    expect(notices()).toEqual([]);
+  });
+
   it("names a task whose stop_task claude refuses, and the next stop asks again", async () => {
     const { channel, requests, answer, notices, held } = await protocol();
     await held("b4444444a");
@@ -146,6 +172,8 @@ describe("PO-8 stop_task on the owner's stop", () => {
     await channel.interrupt();
     await until(() => requests("stop_task").length === 1);
     await vi.advanceTimersByTimeAsync(30_000);
+    expect(notices()).toEqual([]);
+    await vi.advanceTimersByTimeAsync(1_000);
     await until(() => notices().length === 1);
     expect(notices()[0]).toMatch(/background task b5555555a \(Claude stop_task control request timed out\); it is still running/);
   });

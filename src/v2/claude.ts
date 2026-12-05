@@ -115,6 +115,8 @@ const MANAGED_REFUSAL = /managed settings|disableBypassPermissionsMode|disabled 
 const SIDELOAD_REFUSAL = /disableSideloadFlags|--mcp-config/i;
 /** A turn quiet this long after an unparseable line may have lost its result; long tool runs emit no frames. */
 const BAD_LINE_QUIET_MS = 10 * 60_000;
+/** PO-8: how long a refused or unanswered `stop_task` waits for its task's own end notification before the task is named still running. */
+const STOP_TASK_REPORT_MS = 1_000;
 
 interface PendingTurn {
   id: string;
@@ -749,17 +751,21 @@ export class ClaudeChannel implements NativeChannel {
 
   /**
    * PO-8: claude's own `stop_task` for each open background task; its `task_notification` is its end, and the session
-   * stays open. A refused or unanswered request is reported naming the task, which stays open; the next stop asks again.
+   * stays open. A refused or unanswered request is reported naming the task, which stays open; the next stop asks again,
+   * as it does for a task claude acknowledged but never reported ended.
    */
   private stopTasks(): void {
     for (const id of this.tasks) {
       if (this.stoppingTasks.has(id)) continue;
       this.stoppingTasks.add(id);
-      void this.control({ subtype: "stop_task", task_id: id }).catch((error: unknown) => {
+      void this.control({ subtype: "stop_task", task_id: id }).then(() => { this.stoppingTasks.delete(id); }, (error: unknown) => {
         this.stoppingTasks.delete(id);
-        // It ended on its own meanwhile, or the CLI's process is gone and took it along.
-        if (this.closed || !this.tasks.has(id)) return;
-        this.emit("error", { kind: "other", message: `Claude did not stop background task ${id} (${error instanceof Error ? error.message : String(error)}); it is still running` } satisfies NativeError);
+        // A task that ended on its own may be refused before its notification is read: report only one still open a moment later.
+        // Nothing is said once the CLI's process is gone, which took the task along.
+        setTimeout(() => {
+          if (this.closed || !this.tasks.has(id)) return;
+          this.emit("error", { kind: "other", message: `Claude did not stop background task ${id} (${error instanceof Error ? error.message : String(error)}); it is still running` } satisfies NativeError);
+        }, STOP_TASK_REPORT_MS).unref();
       });
     }
   }
