@@ -67,6 +67,12 @@ function written(w: Record<string, unknown> | undefined, logFailure: string | un
     applied = `not applied: ${safe(a?.reason ?? w.reason, 80) ?? "unknown"}`;
     tail = "not applied";
   }
+  // #206 C14: a temporary patch folder the apply could not remove is a warning of its own, and the tail never says a clean "applied ✓".
+  const cleanup = safe(a?.cleanup, 160);
+  if (cleanup) {
+    applied += `; ⚠ cleanup left behind: ${cleanup}`;
+    tail = tail === "applied ✓" ? "applied, ⚠ cleanup failed" : `${tail}, ⚠ cleanup failed`;
+  }
   const failure = safe(logFailure, 60);
   if (failure) applied += `; log failed: ${failure}`;
   return { files, branch, applied, line: `${plural(files, "file")}${branch ? ` on ${branch}` : ""} · ${tail}` };
