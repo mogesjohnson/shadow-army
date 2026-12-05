@@ -39,7 +39,7 @@ export class TrustNeeded extends Error {
 /** F6: a restart's gate that could not run (the trust store unreadable, unsafe or busy): held for the next use, never down. */
 class GateFailed extends Error {}
 /** The card as shown (C4): its identity, rows and the hashes an acceptance must name, fixed when it is made. */
-interface TrustCard { id: string; print: string; shown: Untrusted[]; current: { name: PolicyFile; hash: string }[]; hashes: string[]; rows: TrustRow[] }
+interface TrustCard { id: string; print: string; folder: boolean; shown: Untrusted[]; current: { name: PolicyFile; hash: string }[]; hashes: string[]; rows: TrustRow[] }
 /** A gate's outcome: the record and the bytes it checked, and the roster parsed from those same bytes (C1). */
 interface Trusted { commonDir: string; record: TrustRecord | null; files: PolicyFileRead[]; roster: Roster; names: ReadonlyMap<string, string> }
 
@@ -75,6 +75,11 @@ function aboveSupervised(bytes: Buffer): TrustRow[] {
   if (!soldiers || typeof soldiers !== "object") return [];
   return Object.entries(soldiers as Record<string, { cli?: unknown; model?: unknown; autonomy?: unknown } | null>).flatMap(([key, one]) =>
     one?.autonomy !== undefined && one.autonomy !== "supervised" ? [{ kind: "soldier" as const, name: shadowName(key), cli: String(one.cli), model: String(one.model), autonomy: String(one.autonomy) }] : []);
+}
+/** F10: the most rows of one kind (soldiers, servers) a card lists; the last place says how many more the file holds. */
+const CARD_ROWS = 20;
+function capped<T extends TrustRow>(rows: T[], more: (count: number) => T): T[] {
+  return rows.length > CARD_ROWS ? [...rows.slice(0, CARD_ROWS - 1), more(rows.length - CARD_ROWS + 1)] : rows;
 }
 const EMPTY_ROSTER: Roster = { monarch: { default: "" }, soldiers: new Map(), guide: "", rules: { all: "", perSoldier: new Map() } };
 
@@ -895,6 +900,10 @@ export class PostOffice {
     });
     const untrusted = untrustedFiles(record, worktree, files);
     if (untrusted.length) throw this.raiseCard(record, untrusted, files);
+    // F7: a card whose gate now passes accepts nothing more: the folder's once its files are accepted (or put back), a
+    // checkout's `.mcp.json` once its bytes were accepted elsewhere.
+    const card = this.card;
+    if (card && (card.folder || card.shown.every((file) => !!file.hash && isAccepted(record, file.name, file.hash)))) { this.card = undefined; this.cardSoldiers = []; }
     const loaded = this.options.roster ? { roster: this.roster, names: this.names } : rosterFromFiles(files);
     const listed = record?.worktrees[worktree] ?? {};
     if (files.some((file) => listed[file.name] !== file.hash)) {
@@ -917,14 +926,17 @@ export class PostOffice {
     const rows: TrustRow[] = shown.map((file) => ({ kind: "file", name: file.name, state: file.status, hash: file.hash ?? "" }));
     const bytesOf = (name: PolicyFile) => shown.some((file) => file.name === name && file.status !== "gone") ? current.find((file) => file.name === name)?.bytes : undefined;
     const config = soldier ? undefined : bytesOf("shadow.config.json");
-    if (config) rows.push(...aboveSupervised(config));
+    // F10: every server stays counted, but the card lists at most CARD_ROWS of each kind, and a secret in a command line or URL is redacted.
+    if (config) rows.push(...capped(aboveSupervised(config), (count) => ({ kind: "soldier", name: `+${count} more`, cli: "-", model: "-", autonomy: "see shadow.config.json" })));
     const servers = mcp ?? bytesOf(".mcp.json");
-    if (servers) rows.push(...mcpServers(servers).map((server) => ({ kind: "server" as const, file: ".mcp.json", name: server.name, target: server.target })));
+    const clean = (text: string) => String(redact(text, this.secrets));
+    if (servers) rows.push(...capped(mcpServers(servers).map((server) => ({ kind: "server" as const, file: ".mcp.json", name: clean(server.name), target: clean(server.target) })),
+      (count) => ({ kind: "server", file: ".mcp.json", name: `+${count} more`, target: "see .mcp.json; its hash covers them" })));
     const fixed = { shown, current: current.map(({ name, hash }) => ({ name, hash })), hashes: rows.flatMap((row) => row.kind === "file" ? [row.hash] : []), rows };
     const print = JSON.stringify(fixed);
     const named = (list: TrustRow[]) => soldier ? list.map((row) => row.kind === "file" ? { ...row, soldier } : row) : list;
     const fresh = this.card?.print !== print;
-    if (fresh) { this.card = Object.freeze({ id: randomUUID(), print, ...fixed }); this.cardSoldiers = []; }
+    if (fresh) { this.card = Object.freeze({ id: randomUUID(), print, folder: !soldier, ...fixed }); this.cardSoldiers = []; }
     const shownCard = this.card!;
     const joined = !!soldier && !this.cardSoldiers.includes(soldier);
     if (joined) this.cardSoldiers.push(soldier);

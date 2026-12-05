@@ -251,4 +251,36 @@ describe("the trust gate (ARM-7)", () => {
     expect((await t.office.send("scout", "hello")).status).toBe("completed");
     expect(t.started).toHaveLength(2);
   });
+
+  it("refuses a card once its gate passes, so a file put back can't be accepted from it (F7)", async () => {
+    const t = await folder({ "shadow.config.json": config(), "orchestratorDelegate.md": DELEGATE, "agent.md": "" });
+    const first = await card(t.office.open("scout"));
+    await t.office.trust(first.card, fileHashes(first));
+    await t.office.open("scout");
+    await t.office.closeSession("scout");
+    await writeFile(join(t.repo.dir, "shadow.config.json"), config("full"));
+    const stale = await card(t.office.open("scout"));
+    await writeFile(join(t.repo.dir, "shadow.config.json"), config());
+    await t.office.open("scout");
+    await expect(t.office.trust(stale.card, fileHashes(stale))).rejects.toThrow("no longer the one waiting");
+    expect((await accepted(t.home, t.repo.dir))!.accepted["shadow.config.json"]).toEqual([sha256(config())]);
+  });
+
+  it("lists at most 20 soldiers and 20 servers on a card, the last saying how many more, with secrets redacted (F10)", async () => {
+    const servers: Record<string, unknown> = { remote: { url: "https://bot:hunter2secret@example.com/mcp" } };
+    for (let at = 0; at < 29; at++) servers[`tool${at}`] = { command: "node", args: [`s${at}.js`] };
+    const soldiers = Object.fromEntries(Array.from({ length: 25 }, (_, at) => [`s${at}`, { cli: "claude", model: "m", autonomy: "auto" }]));
+    const t = await folder({ "shadow.config.json": JSON.stringify({ soldiers }), "orchestratorDelegate.md": DELEGATE, "agent.md": "", ".mcp.json": JSON.stringify({ mcpServers: servers }) });
+    const shown = await card(t.office.open("scout"));
+    const of = (kind: string) => shown.rows.filter((row) => row.kind === kind) as Array<{ name: string; target?: string }>;
+    expect(of("soldier")).toHaveLength(20);
+    expect(of("soldier").at(-1)!.name).toBe("+6 more");
+    expect(of("server")).toHaveLength(20);
+    expect(of("server").at(-1)!.name).toBe("+11 more");
+    expect(of("server")[0]!.target).toContain("example.com/mcp");
+    expect(JSON.stringify(shown.rows)).not.toContain("hunter2secret");
+    // The hashes still cover every server: accepting the capped card trusts the whole file.
+    await t.office.trust(shown.card, fileHashes(shown));
+    expect((await accepted(t.home, t.repo.dir))!.accepted[".mcp.json"]).toEqual([sha256(JSON.stringify({ mcpServers: servers }))]);
+  });
 });
