@@ -313,6 +313,8 @@ export class PostOffice {
   private readonly factory: ChannelFactory;
   private closed = false;
   private closePromise?: Promise<void>;
+  /** PO-7: the event writer's backlog is full, so soldiers' output stays unread; a channel started meanwhile starts paused. */
+  private backlogFull = false;
   private logPending = Promise.resolve();
   private logFailure?: Error;
   /** Session id to its held tool input, by block (C10). */
@@ -1210,6 +1212,8 @@ export class PostOffice {
         }
       },
     });
+    // PO-7: a session opened, restarted or reconnected while the backlog is full starts with its output unread.
+    if (this.backlogFull) session.channel.pause?.();
   }
 
   private restart(session: Session): void {
@@ -1519,6 +1523,9 @@ export class PostOffice {
     if (session.active) session.stopRequested = true;
     // PO-8: a turn held for background work ends now; its line says the work was not stopped.
     if (session.holding) session.settle?.();
+    // PO-7: a stopped turn's end must be read, or claude's 30 s stop timer takes the paused channel for a crash. That one
+    // channel reads on while the backlog stays full; the next drain resumes the rest.
+    if (this.backlogFull) session.channel?.resume?.();
     await session.channel?.interrupt();
   }
 
@@ -1599,6 +1606,20 @@ export class PostOffice {
     const next = this.applying.then(fn);
     this.applying = next.then(() => {}, () => {});
     return next;
+  }
+
+  /**
+   * PO-7: while the event writer's backlog is full, every open channel stops reading its soldier's output; once drained,
+   * each reads on. Only a change acts, so a repeated call does nothing. A channel without `pause` is skipped, and a
+   * closing or crashed one (down, or awaiting its restart) is never paused: its CLI must not block on a full pipe.
+   */
+  backlog(full: boolean): void {
+    if (full === this.backlogFull) return;
+    this.backlogFull = full;
+    for (const session of this.sessions.values()) {
+      if (!full) session.channel?.resume?.();
+      else if (!this.closed && !session.down && !session.restartPending) session.channel?.pause?.();
+    }
   }
 
   /** Appends a record to post-office.jsonl through the office's one writer, redacted, without an event to the caller. */
