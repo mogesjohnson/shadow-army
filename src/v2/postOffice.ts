@@ -250,6 +250,8 @@ interface Session {
   lostWork?: string;
   /** PO-7 (review 219 C1, C2): the owner stopped the running turn and its end is still being read, so the channel is not paused. */
   stopping?: boolean;
+  /** Review 226 C1: the stopped end was read (or the turn needs none); a stop after it is late and leaves `stopping` clear. */
+  stopRead?: boolean;
   /** PO-8 (review 220): the channel's stop is still answering, the tasks open at the stop, and the adapter's report for each it did not stop. */
   answering?: boolean;
   stopAsked?: Set<string>;
@@ -373,6 +375,8 @@ export class PostOffice {
   private names: ReadonlyMap<string, string>;
   /** ARM-7 (C4): the folder's one card as last shown; an acceptance must name its identity. */
   private card?: TrustCard;
+  /** Review 231 C1: every soldier that has met the current card, in the order they did; the card event names them all. */
+  private cardSoldiers: string[] = [];
   private commonDir?: Promise<string>;
   private readonly logs: SessionLogs;
   private readonly sessions = new Map<string, Session>();
@@ -915,11 +919,19 @@ export class PostOffice {
     const fixed = { shown, current: current.map(({ name, hash }) => ({ name, hash })), hashes: rows.flatMap((row) => row.kind === "file" ? [row.hash] : []), rows };
     const print = JSON.stringify(fixed);
     const named = (list: TrustRow[]) => soldier ? list.map((row) => row.kind === "file" ? { ...row, soldier } : row) : list;
-    if (this.card?.print !== print) {
-      this.card = Object.freeze({ id: randomUUID(), print, ...fixed });
-      this.record({ type: "trust_card", data: { card: this.card.id, rows: named(rows), line: TRUST_WAIT } });
+    const fresh = this.card?.print !== print;
+    if (fresh) { this.card = Object.freeze({ id: randomUUID(), print, ...fixed }); this.cardSoldiers = []; }
+    const shownCard = this.card!;
+    const joined = !!soldier && !this.cardSoldiers.includes(soldier);
+    if (joined) this.cardSoldiers.push(soldier);
+    // Review 231 C1: a soldier that meets a card already shown joins it, and the event is sent again under the same identity,
+    // with one file row per soldier, so a reader of the log sees every soldier the one acceptance covers.
+    if (fresh || joined) {
+      const who = this.cardSoldiers;
+      const shownRows = who.length > 1 ? rows.flatMap((row): TrustRow[] => row.kind === "file" ? who.map((one) => ({ ...row, soldier: one })) : [row]) : named(rows);
+      this.record({ type: "trust_card", data: { card: shownCard.id, rows: shownRows, ...(who.length ? { soldiers: [...who] } : {}), line: TRUST_WAIT } });
     }
-    return new TrustNeeded({ trust: { card: this.card.id, rows: named(this.card.rows) } });
+    return new TrustNeeded({ trust: { card: shownCard.id, rows: named(shownCard.rows) } });
   }
 
   /**
@@ -1523,7 +1535,7 @@ export class PostOffice {
     // and an interrupt during the lease renewal is kept for run().
     session.stopRequested = false;
     // Review 219 C1: a channel a stop resumed while no turn ran reads no new turn into a full backlog.
-    session.stopping = false;
+    session.stopping = session.stopRead = false;
     this.pauseIfFull(session);
     // PO-8: work an earlier process took with it was that turn's, never this one's (review 215 self-review).
     session.lostWork = undefined;
@@ -1538,6 +1550,9 @@ export class PostOffice {
     session.active = next;
     try { return await next; } finally {
       session.active = undefined;
+      // Review 226 C1: every way a turn ends (a throw, a lost lease, a restart) ends its stop too.
+      session.stopRead = true;
+      if (session.stopping) { session.stopping = false; this.pauseIfFull(session); }
       // C29: a send that ended before its opening could account for a held gap (a lost lease) reports it unmarked now.
       this.releaseHeldGap(session.id);
       if (session.restartPending) this.restart(session);
@@ -1622,6 +1637,7 @@ export class PostOffice {
     // PO-8: the turn is not over at its end event while a background task claude reported still runs; its guard stays open.
     const stopped = await this.holdForTasks(session, atEnd ?? []);
     // Review 219 C1: the stopped turn's end has been read; while the backlog is still full, its channel waits for the drain.
+    session.stopRead = true;
     if (session.stopping) { session.stopping = false; this.pauseIfFull(session); }
     if (stopped) result = { ...result, status: "interrupted", error: { kind: result.error?.kind ?? "other", message: result.error ? `${result.error.message}\n${stopped}` : stopped } };
     // PO-15 (C5): while a process the failed containment named still runs, the guard stays open; with none named it is cut
@@ -1785,14 +1801,18 @@ export class PostOffice {
     const session = this.sessions.get(key);
     if (!session) throw new Error(`no open session for ${key}`);
     if (session.active) {
-      session.stopRequested = session.stopping = session.answering = true;
+      session.stopRequested = session.answering = true;
+      // Review 226 C1: a stop that lands after the stopped end was read (containment, write finalize still running) has none to wait for.
+      if (!session.stopRead) session.stopping = true;
       // Review 220: the tasks the channel's stop covers (claude's stop_task); one it did not stop is reported before it returns.
       session.stopAsked = new Set(session.tasks);
       session.refusedTasks?.clear();
     }
     // PO-7: a stopped turn's end must be read, or claude's 30 s stop timer takes the paused channel for a crash. That one
     // channel reads on while the backlog stays full, until its turn settles; the next drain resumes the rest.
-    if (this.backlogFull) session.channel?.resume?.();
+    // Review 226 C1: a stop after that end was read (the turn's guard and audit still running) has nothing to read, so the channel
+    // stays paused, unless a background task is still open: its stop_task answer has to be read.
+    if (this.backlogFull && !(session.active && session.stopRead && !session.tasks?.size)) session.channel?.resume?.();
     try { await session.channel?.interrupt(); } finally {
       // PO-8: a turn held for background work ends once the stop is answered; its line names each task not stopped.
       session.answering = false;
