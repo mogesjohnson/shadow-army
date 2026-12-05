@@ -194,6 +194,12 @@ interface Session {
   pastEnd?: boolean;
   /** PO-8: the work a turn still had open when the CLI's process ended or the session closed, named for its line. */
   lostWork?: string;
+  /** PO-7 (review 219 C1, C2): the owner stopped the running turn and its end is still being read, so the channel is not paused. */
+  stopping?: boolean;
+  /** PO-8 (review 220): the channel's stop is still answering, the tasks open at the stop, and the adapter's report for each it did not stop. */
+  answering?: boolean;
+  stopAsked?: Set<string>;
+  refusedTasks?: Map<string, string>;
 }
 
 /** The owner's one-line notice for a CLI backing off before an API retry. */
@@ -1065,12 +1071,14 @@ export class PostOffice {
    * PO-8: past its end event, a turn stays open, and its guard with it, while a background task claude reported with
    * `task_started` has had no `task_notification`. Meanwhile the tree is listed again at each poll, so a process the work
    * starts is recorded (PO-11). A process is known by its whole identity, so a reused pid is a new process, never the
-   * service that had it. The hold ends when the last task reports, the CLI's process ends, the session closes or the owner
-   * stops the turn; only the last returns a line, and its tasks stay open, so the soldier's next turn waits for them.
+   * service that had it. The hold ends when the last task reports, the CLI's process ends, the session closes or the owner's
+   * stop has been answered for each task; only the last returns a line, naming each task claude did not stop, and those
+   * stay open, so the soldier's next turn waits for them.
    */
   private async holdForTasks(session: Session, atEnd: readonly Identity[]): Promise<string | undefined> {
     const tasks = session.tasks ??= new Set();
-    const working = (): boolean => tasks.size > 0 || session.followUp === true, open = (): boolean => working() && !session.stopRequested;
+    // Review 220: past the owner's stop, the hold lasts until the channel's stop has answered for each task (claude's stop_task).
+    const working = (): boolean => tasks.size > 0 || session.followUp === true, open = (): boolean => working() && (!session.stopRequested || session.answering === true);
     // Review 215 C1: the CLI's process may end, clearing the work, before this hold begins; its turn is still not completed.
     if (!working()) return this.lostLine(session);
     const known = new Set(atEnd.map(identityKey)), joined: Identity[] = [], poll = this.options.backgroundPollMs ?? BACKGROUND_POLL_MS;
@@ -1098,13 +1106,18 @@ export class PostOffice {
     if (lost) return lost;
     // The adapter's interrupt reaches no follow-up turn (it has no turn of its own then), so that turn runs on and the next
     // turn waits for its result, as for an open task.
+    // Review 220 C1, C2: the line names each task claude did not stop, with the adapter's reason.
+    const asked = [...session.stopAsked ?? []];
+    session.stopAsked = undefined;
     if (tasks.size) {
-      const open = [...tasks], named = `background task${open.length === 1 ? "" : "s"} ${open.join(", ")}`;
-      return `${named} ${open.length === 1 ? "was" : "were"} still running when the turn was stopped; `
-        + "stopping a claude task (stop_task) isn't wired yet, so it may still change files, and the soldier's next turn waits for it; nothing is applied";
+      const open = [...tasks], one = open.length === 1, why = open.flatMap((id) => session.refusedTasks?.get(id) ?? []);
+      return `background task${one ? "" : "s"} ${open.join(", ")} ${one ? "was" : "were"} still running when the turn was stopped${why.length ? ` (${why.join("; ")})` : ""}; `
+        + `${one ? "it" : "they"} may still change files, and the soldier's next turn waits for ${one ? "it" : "them"}; nothing is applied`;
     }
-    return session.followUp ? "the turn was stopped during the turn claude took after its background work; that turn can't be stopped yet, "
-      + "so it may still change files, and the soldier's next turn waits for it; nothing is applied" : undefined;
+    if (session.followUp) return "the turn was stopped during the turn claude took after its background work; that turn can't be stopped yet, "
+      + "so it may still change files, and the soldier's next turn waits for it; nothing is applied";
+    return asked.length && session.stopRequested
+      ? `the turn was stopped, and claude stopped background task${asked.length === 1 ? "" : "s"} ${asked.join(", ")} (stop_task); nothing is applied` : undefined;
   }
 
   /** PO-8: the line for work the CLI's process took with it, once; `undefined` when none was lost. */
@@ -1124,6 +1137,7 @@ export class PostOffice {
     session.tasks?.clear();
     // A new process may reuse a task id.
     session.reportedTasks?.clear();
+    session.refusedTasks?.clear();
     session.settle?.();
   }
 
@@ -1170,8 +1184,14 @@ export class PostOffice {
             // hold waits for. One that ends within the turn reports inside it, and a stopped one gets none (s6 probe).
             const status = String((frameOf(event) as { status?: unknown }).status);
             if (tasks.has(task.id) && (session.pastEnd || !session.active) && !["stopped", "killed"].includes(status)) session.followUp = true;
-            reported.add(task.id); tasks.delete(task.id); session.settle?.();
+            reported.add(task.id); tasks.delete(task.id); session.refusedTasks?.delete(task.id); session.settle?.();
           }
+        }
+        // Review 220 C2: the adapter's report naming a task its stop_task did not stop, for the owner's stop line.
+        const refused = event.type === "error" ? (event.data as { task?: unknown; message?: unknown } | undefined) : undefined;
+        if (typeof refused?.task === "string" && session.tasks?.has(refused.task)) {
+          (session.refusedTasks ??= new Map()).set(refused.task, String(refused.message));
+          session.settle?.();
         }
         // That follow-up turn's end event: claude's `result` whose origin is the task notification (the adapter ends no turn on it).
         const frame = frameOf(event) as { type?: unknown; origin?: { kind?: unknown } } | undefined;
@@ -1263,6 +1283,9 @@ export class PostOffice {
     // #90 C7: the turn is reserved before the first await, so a parallel send sees it and is refused,
     // and an interrupt during the lease renewal is kept for run().
     session.stopRequested = false;
+    // Review 219 C1: a channel a stop resumed while no turn ran reads no new turn into a full backlog.
+    session.stopping = false;
+    this.pauseIfFull(session);
     // PO-8: work an earlier process took with it was that turn's, never this one's (review 215 self-review).
     session.lostWork = undefined;
     session.pastEnd = false;
@@ -1359,6 +1382,8 @@ export class PostOffice {
     const atEnd = await this.listTree(session).catch((error: unknown) => { this.record({ soldier: session.spec.key, type: "tree_record", data: { listed: false, reason: message(error) } }, session); return undefined; });
     // PO-8: the turn is not over at its end event while a background task claude reported still runs; its guard stays open.
     const stopped = await this.holdForTasks(session, atEnd ?? []);
+    // Review 219 C1: the stopped turn's end has been read; while the backlog is still full, its channel waits for the drain.
+    if (session.stopping) { session.stopping = false; this.pauseIfFull(session); }
     if (stopped) result = { ...result, status: "interrupted", error: { kind: result.error?.kind ?? "other", message: result.error ? `${result.error.message}\n${stopped}` : stopped } };
     // PO-15 (C5): while a process the failed containment named still runs, the guard stays open; with none named it is cut
     // short, and the turn says what it can't cover. Either way the turn is interrupted (PO-8) and nothing it did is applied.
@@ -1520,13 +1545,20 @@ export class PostOffice {
     this.check();
     const session = this.sessions.get(key);
     if (!session) throw new Error(`no open session for ${key}`);
-    if (session.active) session.stopRequested = true;
-    // PO-8: a turn held for background work ends now; its line says the work was not stopped.
-    if (session.holding) session.settle?.();
+    if (session.active) {
+      session.stopRequested = session.stopping = session.answering = true;
+      // Review 220: the tasks the channel's stop covers (claude's stop_task); one it did not stop is reported before it returns.
+      session.stopAsked = new Set(session.tasks);
+      session.refusedTasks?.clear();
+    }
     // PO-7: a stopped turn's end must be read, or claude's 30 s stop timer takes the paused channel for a crash. That one
-    // channel reads on while the backlog stays full; the next drain resumes the rest.
+    // channel reads on while the backlog stays full, until its turn settles; the next drain resumes the rest.
     if (this.backlogFull) session.channel?.resume?.();
-    await session.channel?.interrupt();
+    try { await session.channel?.interrupt(); } finally {
+      // PO-8: a turn held for background work ends once the stop is answered; its line names each task not stopped.
+      session.answering = false;
+      if (session.holding) session.settle?.();
+    }
   }
 
   async approval(key: string, requestId: string, response: unknown): Promise<void> {
@@ -1611,15 +1643,21 @@ export class PostOffice {
   /**
    * PO-7: while the event writer's backlog is full, every open channel stops reading its soldier's output; once drained,
    * each reads on. Only a change acts, so a repeated call does nothing. A channel without `pause` is skipped, and a
-   * closing or crashed one (down, or awaiting its restart) is never paused: its CLI must not block on a full pipe.
+   * closing or crashed one (down, or awaiting its restart) is never paused: its CLI must not block on a full pipe. Nor is
+   * one whose stopped turn is still settling; it is paused once that turn settles.
    */
   backlog(full: boolean): void {
     if (full === this.backlogFull) return;
     this.backlogFull = full;
     for (const session of this.sessions.values()) {
       if (!full) session.channel?.resume?.();
-      else if (!this.closed && !session.down && !session.restartPending) session.channel?.pause?.();
+      else this.pauseIfFull(session);
     }
+  }
+
+  /** PO-7: pauses a channel while the backlog is full, unless it is closing, crashed or reading a stopped turn's end (review 219 C2). */
+  private pauseIfFull(session: Session): void {
+    if (this.backlogFull && !this.closed && !session.down && !session.restartPending && !session.stopping) session.channel?.pause?.();
   }
 
   /** Appends a record to post-office.jsonl through the office's one writer, redacted, without an event to the caller. */
