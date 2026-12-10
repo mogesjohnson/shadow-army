@@ -114,7 +114,7 @@ Quotes are from the owner, with spelling tidied:
 
 ## Where the old work lives
 
-- **v1's code:** the `v1.0.0` tag and the `legacy/v1` branch. The v1-only parts leave `main` in the first implementation PR of #63, so `main` never breaks in between.
+- **v1's code:** the `v1.0.0` tag and the `legacy/v1` branch. The v1-only parts have left `main` (the removal PRs of #63).
 - **The 2.0 spec (v0.16) and its ADRs:** [`docs/legacy/`](legacy/README.md). Their workspace and safety rules still apply.
 - **Closed as superseded:** the 2.0 milestones (#40 to #52) and #32 with its PR #35. #57's mod ideas carry over into #63.
 
@@ -126,9 +126,7 @@ Quotes are from the owner, with spelling tidied:
 
 ## Next steps
 
-1. Finish v1: #62, #59, #31 and #55 merge, then tag `v1.0.0`.
-2. Build the post office with live sessions for all four CLIs, and check token parity (#63 AC1, AC2).
-3. Add the standing instructions and messaging (#63 AC3, AC4).
-4. Add the meter and the 200k handoff (#63 AC6).
-5. Add the side panes as a Claude Code mod (#63 AC5).
-6. Remove v1-only code from `main`.
+1. Build the post office with live sessions for all four CLIs, and check token parity (#63 AC1, AC2).
+2. Add the standing instructions and messaging (#63 AC3, AC4).
+3. Add the meter and the 200k handoff (#63 AC6).
+4. Add the side panes as a Claude Code mod (#63 AC5).
