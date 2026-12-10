@@ -148,6 +148,8 @@ In a terminal, `sa run` shows a live dashboard once you approve the plan. It sho
 
 TypeScript on Node, with [Ink](https://github.com/vadimdemedes/ink) (Yoga flexbox layout) for the terminal UI, commander for the CLI, execa for subprocesses, and vitest for tests.
 
+**Requirements:** Node, and git 2.41 or newer (Shadow Army 2.0 checks it when the post office starts and stops with one line if git is older).
+
 ## Roadmap
 
 Built one feature at a time, each as its own issue and pull request:
