@@ -11,18 +11,17 @@ export const credential = "ab".repeat(32);
 export const roster = makeRoster({ scout: { cli: "claude", model: "synthetic", roles: ["review"], write: false } });
 const fake = fileURLToPath(new URL("../../test/fakes/claude.mjs", import.meta.url));
 export const factory: ChannelFactory = (options) => new ClaudeChannel({ ...options, interruptTimeoutMs: 500, command: { file: process.execPath, args: [fake] } });
-/** Polls every 10 ms for `timeoutMs` (6 s by default); `what` names the event in the failure, so a missing event reads differently from slow setup. */
+/** Polls every 10 ms for `timeoutMs` (12 s by default on Windows, 6 s elsewhere); `what` names the event in the failure, so a missing event reads differently from slow setup. */
 // Windows under load (about 2 GB free) delivers integration events slowly. Keep this below the smallest
 // explicit 20 s test timeout that calls until(), so a miss still fails with its own message.
 export const UNTIL_WAIT_MS = process.platform === "win32" ? 12_000 : 6_000;
-export async function until(check: () => boolean | Promise<boolean>, waitMs = UNTIL_WAIT_MS): Promise<void> {
-  const deadline = Date.now() + waitMs;
+export async function until(check: () => boolean | Promise<boolean>, { timeoutMs = UNTIL_WAIT_MS, what = "expected integration event" } = {}): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
   for (;;) {
     if (await check()) return;
-    if (Date.now() >= deadline) break;
+    if (Date.now() >= deadline) throw new Error(`${what} did not arrive within ${timeoutMs} ms`);
     await new Promise((done) => setTimeout(done, 10));
   }
-  throw new Error("expected integration event did not arrive");
 }
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   if (process.argv.includes("--launcher")) {
