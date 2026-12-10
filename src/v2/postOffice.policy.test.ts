@@ -1,14 +1,18 @@
+import { mkdtemp, rm } from "node:fs/promises";
+import { homedir } from "node:os";
+import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { makeRoster } from "../core/roster.testutil.js";
 import { makeRepo } from "../workspace/testRepo.testutil.js";
 import type { ChannelOptions } from "./channel.js";
 import { credential, factory } from "./fixture-main.testutil.js";
 import { loadPolicy, type PolicyLoad } from "./policy.js";
-import { PostOffice, soldierEnvironment, type OfficeEvent } from "./postOffice.js";
+import { PostOffice, TrustNeeded, soldierEnvironment, type OfficeEvent } from "./postOffice.js";
 import { offices, repos, useOfficeHooks } from "./postOffice.testutil.js";
 
 useOfficeHooks();
-afterEach(() => { vi.unstubAllEnvs(); });
+const homes: string[] = [];
+afterEach(async () => { vi.unstubAllEnvs(); await Promise.all(homes.splice(0).map((home) => rm(home, { recursive: true, force: true }))); });
 
 const roster = makeRoster({
   scout: { cli: "claude", model: "synthetic", roles: ["review"], write: false },
@@ -16,14 +20,22 @@ const roster = makeRoster({
 });
 const inline = (models: unknown[]) => JSON.stringify({ version: 1, models });
 
-/** An office over the two-soldier roster; `policy` unset reads `SHADOW_POLICY` as the real start does. */
+/**
+ * An office over the two-soldier roster; `policy` unset reads `SHADOW_POLICY` as the real start does. The owner has accepted
+ * the trust card a policy from the environment or a file raises (M2-AC13), in a trust home of the test's own, so these tests
+ * reach what they check; the card itself is tested in postOffice.policyCard.test.ts.
+ */
 async function office(policy?: PolicyLoad) {
   const repo = makeRepo(); repos.push(repo);
   const events: OfficeEvent[] = [];
   const launched: ChannelOptions[] = [];
-  const made = await PostOffice.create({ cwd: repo.dir, credential, roster, ...(policy ? { policy } : {}), onEvent: (event) => events.push(event),
+  const home = await mkdtemp(join(homedir(), ".sa-test-policy-home-")); homes.push(home);
+  const made = await PostOffice.create({ cwd: repo.dir, credential, roster, trustHome: home, ...(policy ? { policy } : {}), onEvent: (event) => events.push(event),
     channelFactory: (options) => { launched.push(options); return factory(options); } });
   offices.push(made);
+  const shown = await made.armyTrusted().then(() => undefined, (error: unknown) => error);
+  if (shown instanceof TrustNeeded) await made.trust(shown.answer.trust.card, shown.answer.trust.rows.flatMap((row) => row.kind === "file" ? [row.hash] : []));
+  else if (shown) throw shown;
   const of = (type: string, soldier?: string) => events.filter((event) => event.type === type && (soldier === undefined || event.soldier === soldier));
   const message = (event: OfficeEvent | undefined) => (event?.data as { message?: string } | undefined)?.message;
   return { office: made, events, launched, of, message };
