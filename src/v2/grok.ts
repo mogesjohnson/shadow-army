@@ -5,32 +5,20 @@ import type { ChannelEvent, ChannelOptions, NativeChannel, NativeError, TurnResu
 import type { Identity } from "./contain/trees.js";
 import type { TreeListing } from "./contain/windows.js";
 import { redact } from "./logs.js";
+import { acpNativeError, CANCELLED_OUTCOME, MAX_BAD_LINES_IN_A_ROW, number, object, string, type AcpChannelOptions, type Frame } from "./acp.js";
 import { resolveLaunch, spawnManagedProcess, type ManagedProcess } from "./processTree.js";
 
-type Frame = Record<string, unknown>;
-const object = (value: unknown): Frame | undefined => value !== null && typeof value === "object" && !Array.isArray(value) ? value as Frame : undefined;
-const number = (value: unknown): number | undefined => typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined;
-const string = (value: unknown): string | undefined => typeof value === "string" ? value : undefined;
 const MAX_FRAME_BYTES = 16 * 1024 * 1024;
-/** CH-8: one unparseable line is an error and the session carries on; this many in a row is a lost connection. */
-export const MAX_BAD_LINES_IN_A_ROW = 10;
 const BAD_LINE_EXCERPT = 200;
 /** CH-8: the grok version this adapter's frames were read from (probe P-1 and spike S6, `grok agent stdio`). */
 export const GROK_FIXTURE_VERSION = "1.0.70";
 /** How long a setup request (initialize, session/new, session/load) waits for its answer. A prompt waits for its turn. */
 const REQUEST_TIMEOUT_MS = 60_000;
 const STDERR_DRAIN_MS = 500;
-/** ACP: the client answers each open permission request of a cancelled turn with this outcome. */
-export const CANCELLED_OUTCOME = { outcome: { outcome: "cancelled" } } as const;
+export { CANCELLED_OUTCOME, MAX_BAD_LINES_IN_A_ROW };
 
-export interface GrokChannelOptions extends ChannelOptions {
-  /** CH-9: the session a channel reopens with `session/load` after a crash, instead of starting one. */
-  resumeSessionId?: string;
-  /** The environment the launch target is resolved from (default: the post office's own). */
-  env?: NodeJS.ProcessEnv;
-  /** Test seam for the bound on each setup request. */
-  requestTimeoutMs?: number;
-}
+/** CH-9: `resumeSessionId` reopens the session with `session/load`. */
+export type GrokChannelOptions = AcpChannelOptions;
 
 /** CH-4, CH-7: grok's permission flags for each autonomy level, as v1's `grokAccess` passes them for a turn that doesn't write. */
 export function grokAgentFlags(autonomy: ChannelOptions["autonomy"]): string[] {
@@ -51,14 +39,7 @@ export function grokArgs(options: Pick<ChannelOptions, "autonomy" | "command">):
 
 /** CH-8: classify a grok JSON-RPC error; the vendor's message is kept word for word. */
 export function grokNativeError(error: unknown): NativeError {
-  const value = object(error);
-  const data = value?.data === undefined ? undefined : typeof value.data === "string" ? value.data : JSON.stringify(value.data);
-  const message = [string(value?.message) ?? "grok reported an error", data].filter(Boolean).join("\n");
-  let kind: NativeError["kind"] = "other";
-  if (/rate.?limit|too many requests|\b429\b|quota|usage limit/i.test(message)) kind = "rate_limit";
-  else if (/context (window|length)|maximum context|prompt is too long|too many tokens/i.test(message)) kind = "context_overflow";
-  else if (/authenticat|unauthori[sz]ed|\b401\b|\bnot (logged|signed) in\b|\b(log|sign) ?in (required|again)\b/i.test(message)) kind = "login_needed";
-  return { kind, message };
+  return acpNativeError("grok", error);
 }
 
 /**
