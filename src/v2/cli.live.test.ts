@@ -2,6 +2,8 @@ import { PassThrough } from "node:stream";
 import { Command } from "commander";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { registerLiveCommand, TRUST_ANSWER, TRUST_QUESTION } from "./cli.js";
+import { parsePolicy } from "./policy.js";
+import { policyStartLine } from "./roster.js";
 import { TRUST_FILE_NAMES } from "./trustRows.js";
 
 // Limits of this file (V9): `sa live` runs against a fake stdin and a fake OfficeClient. No real post office
@@ -225,20 +227,49 @@ describe("sa live when Ctrl+C comes", () => {
 });
 
 describe("sa live shows the policy start lines (ARM-9)", () => {
-  it("prints each policy, soldier_policy and policy_note message on stderr, and leaves stdout to the result", async () => {
-    office();
+  const SECRET = "claude-secret-model";
+  const LONG = "C:\\Users\\owner\\policies\\team\\shadow\\";
+  /** The office's start lines in the order it writes them (`policy`, then the soldier's line and note), sent while the `open` command runs. */
+  const lines = (policy: { type: string; data: unknown }) => [
+    policy,
+    { soldier: "scout", type: "soldier_policy", data: { entry: "claude *", message: "scout · claude synthetic · entry claude * · review · read-only (orchestratorDelegate.md)" } },
+    { soldier: "scout", type: "policy_note", data: { message: `scout: orchestratorDelegate.md allows build, but the soldier policy entry claude * (${LONG.repeat(6)}policy.json) doesn't, so the policy holds and it takes no build` } },
+    { soldier: "scout", type: "text", data: "not a policy line" },
+    { type: "policy", data: { source: "environment", error: "no message" } },
+  ];
+  async function started(policy: { type: string; data: unknown }) {
+    fake.request.mockImplementation(async (command) => {
+      if (command.action === "open") for (const line of lines(policy)) fake.onEvent!(line);
+      return command.action === "send" ? DONE : {};
+    });
     await run("claude-opus", "do", "it", "--json");
-    const on = fake.onEvent!;
-    on({ type: "policy", data: { source: "default", hash: "abcdef123456", message: "soldier policy · default · abcdef123456" } });
-    on({ soldier: "scout", type: "soldier_policy", data: { entry: "claude *", message: "scout · claude synthetic · entry claude * · review · read-only (orchestratorDelegate.md)" } });
-    on({ soldier: "scout", type: "policy_note", data: { message: "scout: the policy holds and it takes no build" } });
-    on({ soldier: "scout", type: "text", data: "not a policy line" });
-    on({ type: "policy", data: { source: "environment", error: "no message" } });
-    expect(errors).toEqual([
-      "policy: soldier policy · default · abcdef123456",
-      "policy: scout · claude synthetic · entry claude * · review · read-only (orchestratorDelegate.md)",
-      "policy: scout: the policy holds and it takes no build",
-    ]);
-    expect(stdout).not.toContain("policy");
+  }
+
+  it("prints each line on stderr while the command runs, bounded, and leaves stdout and the JSON result alone", async () => {
+    await started({ type: "policy", data: { source: "default", hash: "abcdef123456", message: "soldier policy · default · abcdef123456" } });
+    expect(errors).toHaveLength(3);
+    expect(errors[0]).toBe("policy: soldier policy · default · abcdef123456");
+    expect(errors[1]).toBe("policy: scout · claude synthetic · entry claude * · review · read-only (orchestratorDelegate.md)");
+    expect(errors[2]).toMatch(/^policy: scout: orchestratorDelegate\.md allows build, but the soldier policy entry claude \* \(…\/policy\.json\) doesn't, so the policy holds and it takes no build$/);
+    for (const line of errors) expect(line.length).toBeLessThanOrEqual(210);
+    expect(JSON.parse(logs.join("\n"))).toMatchObject({ status: "completed", text: "all done" });
+    expect(stdout).toBe("");
+  });
+
+  it("shows a policy that failed to parse by its source label and reason, with none of the policy's own text", async () => {
+    const load = parsePolicy(`{"version":1,"models":[{"cli":"claude","model":${SECRET}}]}`, "environment");
+    expect(load.ok).toBe(false);
+    await started({ type: "policy", data: { source: "environment", error: load.ok ? "" : load.error, message: policyStartLine(load) } });
+    expect(errors[0]).toMatch(/^policy: soldier policy \(environment\): not valid JSON \([a-z -]+\); no soldier starts until it is fixed/);
+    expect(errors.join("\n")).not.toContain(SECRET);
+    expect(JSON.parse(logs.join("\n"))).toMatchObject({ status: "completed" });
+  });
+
+  it("cuts a very long line and shows each control character as a placeholder", async () => {
+    await started({ type: "policy", data: { source: "x", message: `soldier policy (${"x".repeat(500)}\u001b[2J)` } });
+    expect(errors[0]!.length).toBeLessThanOrEqual(210);
+    expect(errors[0]).toMatch(/…$/);
+    await started({ type: "policy", data: { source: "x", message: "a\u001b[2Jb\nc" } });
+    expect(errors.at(-3)).toBe("policy: a\\u{1b}[2Jb c");
   });
 });

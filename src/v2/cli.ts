@@ -4,6 +4,7 @@ import type { Command } from "commander";
 import { OfficeClient } from "./client.js";
 import type { TurnResult } from "./channel.js";
 import { runPostOffice } from "./main.js";
+import { sanitize } from "./sanitize.js";
 import { isTrustRow, policyRowLines, SOLDIER_POLICY, trustHashes, type TrustRow } from "./trustRows.js";
 
 // ARM-7, `sa live` side (M1b-28 part A). When the folder's policy files need the owner's trust, the post
@@ -137,6 +138,18 @@ export async function requestWithTrust<T>(command: Record<string, unknown>, io: 
 }
 
 const POLICY_LINES = new Set(["policy", "soldier_policy", "policy_note"]);
+const POLICY_LINE_MAX = 200;
+
+/**
+ * Review 272 C2: one start line as the terminal shows it: on one line, controls as placeholders (SEC-6), and at most 200 characters.
+ * A path in parentheses (the policy file) gives way to its file name first, so the decision the line ends with stays; only then is it cut.
+ * This is copied in `plugins/shadow-army/hooks/register.ts`, which imports nothing from here.
+ */
+export function boundPolicyLine(message: string): string {
+  let line = sanitize(message).replace(/\s+/g, " ").trim();
+  if (line.length > POLICY_LINE_MAX) line = line.replace(/\((?:[A-Za-z]:|[\\/])[^()]*?[\\/]([^\\/()]+)\)/g, "(…/$1)");
+  return line.length > POLICY_LINE_MAX ? `${line.slice(0, POLICY_LINE_MAX - 1)}…` : line;
+}
 
 export function renderLiveResult(result: TurnResult): string {
   const text = result.text.split(/\r?\n/).slice(0, 5).join("\n");
@@ -158,7 +171,7 @@ export function registerLiveCommand(program: Command): void {
       const client = new OfficeClient({ cwd: options.cwd, onEvent: (event) => {
         // ARM-9: the policy start lines, on stderr so `--json` keeps stdout to the result.
         const line = POLICY_LINES.has(event.type) && event.data && typeof event.data === "object" ? (event.data as { message?: unknown }).message : undefined;
-        if (typeof line === "string" && line) console.error(`policy: ${line}`);
+        if (typeof line === "string" && line) console.error(`policy: ${boundPolicyLine(line)}`);
         if (event.type === "approval") console.error(`Owner response needed: ${JSON.stringify(event.data)}\n${task.length ? "Interrupt with Ctrl+C; use the interactive form to answer native requests." : "Use /answer <request_id> <native JSON response>, or /stop."}`);
       } });
       let turnRequested = false;
