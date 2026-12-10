@@ -132,3 +132,172 @@ describe("grok ACP channel (CH-4)", () => {
   });
 });
 
+describe("grok approvals and stop (CH-6, CH-10, M2-AC2, M2-AC7)", () => {
+  it("relays a permission request word for word and sends back only the owner's answer, unchanged", async () => {
+    const fake = fakeGrok();
+    const { pending, id } = await fake.send();
+    fake.emit({ id: 0, method: "session/request_permission", params: { sessionId: SESSION, ...PERMISSION } });
+    await until(() => ofType(fake.events, "approval").length > 0);
+    const approval = ofType(fake.events, "approval")[0];
+    expect(approval).toMatchObject({ request_id: "0", params: { sessionId: SESSION, ...PERMISSION } });
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(fake.sent.filter((frame) => frame.id === 0)).toEqual([]);
+    const owner = { outcome: { outcome: "selected", optionId: "reject-once" } };
+    await fake.channel.respondApproval("0", owner);
+    expect(fake.sent.find((frame) => frame.id === 0 && !frame.method)).toEqual({ jsonrpc: "2.0", id: 0, result: owner });
+    await expect(fake.channel.respondApproval("0", owner)).rejects.toThrow(/no longer open/);
+    fake.answer(id, "cancelled");
+    await expect(pending).resolves.toMatchObject({ status: "interrupted" });
+  });
+
+  it("stops with session/cancel, answers the open request cancelled, and ends only at the prompt's cancelled answer", async () => {
+    const fake = fakeGrok();
+    const { pending, id } = await fake.send("write s6.txt");
+    fake.emit({ id: 0, method: "session/request_permission", params: { sessionId: SESSION, ...PERMISSION } });
+    await until(() => ofType(fake.events, "approval").length > 0);
+    await fake.channel.interrupt();
+    const after = fake.sent.slice(-2);
+    expect(after).toEqual([{ jsonrpc: "2.0", method: "session/cancel", params: { sessionId: SESSION } }, { jsonrpc: "2.0", id: 0, result: CANCELLED_OUTCOME }]);
+    expect(raws(fake.events, "approval_closed")).toEqual([{ type: "approval_closed", request_id: "0", reason: "stopped" }]);
+    await expect(fake.channel.respondApproval("0", { outcome: { outcome: "selected", optionId: "allow-once" } })).rejects.toThrow(/no longer open/);
+    expect(fake.sent.some((frame) => frame.result?.outcome?.optionId === "allow-once")).toBe(false);
+    // Updates before the answer belong to the stopped turn; nothing new goes in until it has ended.
+    fake.update("agent_message_chunk", chunk("partial"));
+    await expect(fake.channel.send("next")).rejects.toThrow(/running turn/);
+    let ended = false;
+    void pending.then(() => { ended = true; });
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(ended).toBe(false);
+    fake.answer(id, "cancelled", { usage: { inputTokens: 100, cachedReadTokens: 0, outputTokens: 0 } });
+    await expect(pending).resolves.toMatchObject({ status: "interrupted", text: "partial" });
+    const next = await fake.send("did you create s6.txt?");
+    fake.update("agent_message_chunk", chunk("no"));
+    fake.answer(next.id, "end_turn");
+    await expect(next.pending).resolves.toMatchObject({ status: "completed", text: "no" });
+  });
+
+  it("answers cancelled at once a request the stopped turn still sends, without showing it (CH-6)", async () => {
+    const fake = fakeGrok();
+    const { pending, id } = await fake.send();
+    await fake.channel.interrupt();
+    fake.emit({ id: 9, method: "session/request_permission", params: { sessionId: SESSION, ...PERMISSION } });
+    await until(() => fake.sent.some((frame) => frame.id === 9));
+    expect(fake.sent.find((frame) => frame.id === 9)).toEqual({ jsonrpc: "2.0", id: 9, result: CANCELLED_OUTCOME });
+    expect(ofType(fake.events, "approval")).toEqual([]);
+    fake.answer(id, "cancelled");
+    await expect(pending).resolves.toMatchObject({ status: "interrupted" });
+  });
+
+  it("never sends a message stopped while the session is still opening", async () => {
+    const fake = fakeGrok();
+    const pending = fake.channel.send("queued");
+    await fake.channel.interrupt();
+    await expect(pending).resolves.toMatchObject({ status: "interrupted", text: "" });
+    expect(fake.sent.some((frame) => frame.method === "session/prompt" || frame.method === "session/cancel")).toBe(false);
+  });
+
+  it("ends the process tree when the stopped turn has not ended within its fallback (CH-10)", async () => {
+    const fake = fakeGrok({ interruptTimeoutMs: 40 });
+    const { pending } = await fake.send();
+    await fake.channel.interrupt();
+    await expect(pending).resolves.toMatchObject({ status: "interrupted", error: { kind: "transport", message: expect.stringMatching(/30 seconds/) } });
+    expect(fake.closeChild).toHaveBeenCalledWith({ grace: false });
+    expect(ofType(fake.events, "closed")[0]).toMatchObject({ sessionId: SESSION, resumeFailed: false });
+  });
+
+  it("closes an open request as a stop does when the channel is closed, approving nothing (PO-7)", async () => {
+    const fake = fakeGrok();
+    const { pending } = await fake.send();
+    fake.emit({ id: 7, method: "session/request_permission", params: { sessionId: SESSION, ...PERMISSION } });
+    await until(() => ofType(fake.events, "approval").length > 0);
+    await fake.channel.close();
+    await until(() => fake.sent.some((frame) => frame.id === 7));
+    expect(fake.sent.filter((frame) => frame.id === 7)).toEqual([{ jsonrpc: "2.0", id: 7, result: CANCELLED_OUTCOME }]);
+    expect(fake.sent.some((frame) => frame.method === "session/cancel")).toBe(true);
+    await expect(pending).resolves.toMatchObject({ status: "interrupted" });
+    expect(fake.closeChild).toHaveBeenCalledWith({ grace: true });
+  });
+
+  it("records a request with no running turn and answers no other agent request but with an error", async () => {
+    const fake = fakeGrok();
+    await until(() => fake.sent.some((frame) => frame.method === "session/new"));
+    fake.emit({ id: 3, method: "session/request_permission", params: { sessionId: SESSION, ...PERMISSION } });
+    fake.emit({ id: 4, method: "fs/read_text_file", params: { sessionId: SESSION, path: "x" } });
+    await until(() => fake.sent.some((frame) => frame.id === 4));
+    expect(fake.sent.find((frame) => frame.id === 4)!.error).toMatchObject({ code: -32601 });
+    expect(raws(fake.events, "request_ignored")[0]).toMatchObject({ request_id: "3", reason: "no running turn" });
+    expect(fake.sent.some((frame) => frame.id === 3)).toBe(false);
+  });
+});
+
+describe("grok errors and the stream (CH-8)", () => {
+  it.each([
+    [{ code: -32000, message: "Authentication required", data: "no auth method id provided" }, "login_needed"],
+    [{ code: -32603, message: "Rate limit exceeded (429)" }, "rate_limit"],
+    [{ code: -32603, message: "This model's maximum context length is 256000 tokens" }, "context_overflow"],
+    [{ code: -32603, message: "internal error" }, "other"],
+  ] as const)("maps %j to %s and keeps the message", (error, kind) => {
+    expect(grokNativeError(error)).toMatchObject({ kind, message: expect.stringContaining(error.message) });
+  });
+
+  it.each(["failed to parse catalog input", "assign index 3", "server error"])("does not read %j as a login", (message) => {
+    expect(grokNativeError({ code: -32000, message }).kind).toBe("other");
+  });
+
+  it("names a lost process's standard error and its kind (CH-8)", async () => {
+    const fake = fakeGrok();
+    const { pending } = await fake.send();
+    fake.stderr.write("Error: not logged in. Run grok login.\n");
+    fake.exit(1);
+    await expect(pending).resolves.toMatchObject({ status: "interrupted", error: { kind: "login_needed", message: expect.stringMatching(/not logged in/) } });
+  });
+
+  it("ends the turn by a prompt answer written just before grok exits (PO-8)", async () => {
+    const fake = fakeGrok();
+    const { pending, id } = await fake.send();
+    fake.update("agent_message_chunk", chunk("done"));
+    fake.answer(id, "end_turn");
+    fake.exit(0);
+    await expect(pending).resolves.toMatchObject({ status: "completed", text: "done" });
+  });
+
+  it("fails a refused prompt with its kind, and the session goes on", async () => {
+    const fake = fakeGrok();
+    const { pending, id } = await fake.send();
+    fake.emit({ id, error: { code: -32603, message: "Rate limit exceeded" } });
+    await expect(pending).resolves.toMatchObject({ status: "failed", error: { kind: "rate_limit" } });
+    const next = await fake.send("again");
+    fake.answer(next.id, "max_tokens");
+    await expect(next.pending).resolves.toMatchObject({ status: "failed", error: { message: expect.stringMatching(/max_tokens/) } });
+  });
+
+  it("marks a refusal and reports no usage when grok gives none", async () => {
+    const fake = fakeGrok();
+    const { pending, id } = await fake.send();
+    fake.answer(id, "refusal");
+    await expect(pending).resolves.toMatchObject({ status: "completed", refusal: true, usage: undefined });
+    expect(grokTurnUsage({ usage: {} })).toBeUndefined();
+    expect(grokTurnUsage({ usage: { inputTokens: 10, outputTokens: 2, costUsd: 0 } })).not.toHaveProperty("costUsd");
+    expect(grokTurnUsage({ usage: { inputTokens: 10, cachedReadTokens: 50, outputTokens: 2 } })).toMatchObject({ inputTokens: 10, cachedInputTokens: 50, raw: { inputHoldsCached: false } });
+  });
+
+  it("reports an unparseable line, redacted, and treats too many in a row as a lost connection", async () => {
+    const fake = fakeGrok();
+    const { pending } = await fake.send();
+    fake.stdout.write("not json Bearer sk-live-abcdef0123456789abcdef\n");
+    await until(() => ofType(fake.events, "error").length > 0);
+    expect(ofType(fake.events, "error")[0].message).toMatch(/unparseable/);
+    expect(JSON.stringify(fake.events)).not.toContain("sk-live-abcdef0123456789abcdef");
+    for (let i = 1; i < MAX_BAD_LINES_IN_A_ROW; i++) fake.stdout.write("garbage\n");
+    await expect(pending).resolves.toMatchObject({ status: "interrupted", error: { kind: "transport", message: expect.stringMatching(/connection lost/) } });
+  });
+
+  it("ends a running turn when grok exits, naming the session to load (CH-9)", async () => {
+    const fake = fakeGrok();
+    const { pending } = await fake.send();
+    fake.update("agent_message_chunk", chunk("half"));
+    fake.exit(1);
+    await expect(pending).resolves.toMatchObject({ status: "interrupted", text: "half", error: { kind: "transport" } });
+    expect(ofType(fake.events, "closed")[0]).toMatchObject({ sessionId: SESSION });
+  });
+});
