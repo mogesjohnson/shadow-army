@@ -4,7 +4,7 @@ import { existsSync, readdirSync } from "node:fs";
 import { mkdtemp, readFile, rm, unlink, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { makeRepo } from "../workspace/testRepo.testutil.js";
 import type { ChannelOptions, NativeChannel } from "./channel.js";
 import { HarnessGit } from "./git/harness.js";
@@ -15,6 +15,11 @@ import { offices, repos, snapshots, useOfficeHooks } from "./postOffice.testutil
 import { accept, gitCommonDir, readRecord, sha256, type PolicyFile } from "./trust.js";
 
 useOfficeHooks();
+
+// Each test makes a real repository and opens (and often sends to) a soldier: a worktree, a snapshot and several git
+// processes, measured at about 1 s to create the office, 3 s to open and 5 s to send on a loaded machine. That is real work,
+// not a wait, so under load it passes the 5 s default (reviews 235, 239, 244, 247); the budget is stated here once.
+vi.setConfig({ testTimeout: process.platform === "win32" ? 60_000 : 30_000 }); // Windows keeps vitest.config.ts's 60 s
 const homes: string[] = [];
 afterEach(async () => { await Promise.all(homes.splice(0).map((home) => rm(home, { recursive: true, force: true }))); });
 
@@ -182,7 +187,8 @@ describe("the trust gate (ARM-7)", () => {
     const cards = t.events.filter((event) => event.type === "trust_card").map((event) => event.data as { card: string; soldiers?: string[]; rows: Array<{ kind: string; soldier?: string }> });
     expect(cards).toHaveLength(3);
     expect(cards.slice(1).map((one) => one.card)).toEqual([scout.card, scout.card]);
-    expect(cards[1]!.soldiers).toEqual(["scout"]);
+    // The two opens run at once, so either soldier may reach the gate first.
+    expect(["scout", "tank"]).toContain(cards[1]!.soldiers!.join());
     expect([...cards[2]!.soldiers!].sort()).toEqual(["scout", "tank"]);
     expect(cards[2]!.rows.filter((row) => row.kind === "file").map((row) => row.soldier).sort()).toEqual(["scout", "tank"]);
     // A soldier that meets the card again joins nothing and sends nothing more.
