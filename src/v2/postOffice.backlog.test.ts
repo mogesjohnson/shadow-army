@@ -89,7 +89,7 @@ describe("PO-7: soldiers' output pauses while the event backlog is full", () => 
     expect(calls(probes[4])).toEqual(["pause"]);
     office.backlog(false);
     expect(calls(probes[4])).toEqual(["pause", "resume"]);
-  }, 30_000);
+  });
 
   it("never pauses a crashed channel awaiting its restart, nor any once the office closes", async () => {
     let finish!: () => void;
