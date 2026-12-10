@@ -227,3 +227,24 @@ describe("review 203 C1 and C2", () => {
     expect(stateOfId(s, "iron").state).not.toBe("err");
   });
 });
+
+describe("the policy start lines (ARM-9)", () => {
+  const lines: OfficeEvent[] = [
+    { type: "policy", data: { source: "default", hash: "abcdef123456", message: "soldier policy · default · abcdef123456" } },
+    { soldier: "iron", type: "soldier_policy", data: { entry: "claude *", kinds: ["review"], readOnly: true, message: "iron · claude sonnet · entry claude * · review · read-only (orchestratorDelegate.md)" } },
+    { soldier: "iron", type: "policy_note", data: { message: "iron: orchestratorDelegate.md allows build, but the policy holds" } },
+  ];
+  it("shows each line in the messages, before the soldier opens and with no soldier named", () => {
+    const s = run(lines);
+    expect(s.messages.map((m) => [m.from, m.text])).toEqual([
+      ["office", "soldier policy · default · abcdef123456"],
+      ["office", "iron · claude sonnet · entry claude * · review · read-only (orchestratorDelegate.md)"],
+      ["office", "iron: orchestratorDelegate.md allows build, but the policy holds"],
+    ]);
+    expect(stateOfId(s, "iron").state).toBe("off");
+  });
+  it("shows a policy that failed to load by its message, and drops an event with no message", () => {
+    const s = run([{ type: "policy", data: { source: "environment", error: "SHADOW_POLICY is empty", message: "soldier policy (environment): SHADOW_POLICY is empty" } }, { type: "policy", data: { source: "x" } }, { soldier: "iron", type: "policy_note", data: "nope" }]);
+    expect(s.messages.map((m) => m.text)).toEqual(["soldier policy (environment): SHADOW_POLICY is empty"]);
+  });
+});

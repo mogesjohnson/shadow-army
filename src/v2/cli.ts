@@ -136,6 +136,8 @@ export async function requestWithTrust<T>(command: Record<string, unknown>, io: 
   return { done: false, reason: "Nothing was started: the folder's files changed again after each answer, so your command was not sent. Run it again once they are settled." };
 }
 
+const POLICY_LINES = new Set(["policy", "soldier_policy", "policy_note"]);
+
 export function renderLiveResult(result: TurnResult): string {
   const text = result.text.split(/\r?\n/).slice(0, 5).join("\n");
   return result.status === "completed" ? text || result.status
@@ -154,6 +156,9 @@ export function registerLiveCommand(program: Command): void {
     .action(async (soldier: string, task: string[], options: { cwd: string; json?: boolean }) => {
       if (options.json && !task.length) throw new Error("--json requires a task");
       const client = new OfficeClient({ cwd: options.cwd, onEvent: (event) => {
+        // ARM-9: the policy start lines, on stderr so `--json` keeps stdout to the result.
+        const line = POLICY_LINES.has(event.type) && event.data && typeof event.data === "object" ? (event.data as { message?: unknown }).message : undefined;
+        if (typeof line === "string" && line) console.error(`policy: ${line}`);
         if (event.type === "approval") console.error(`Owner response needed: ${JSON.stringify(event.data)}\n${task.length ? "Interrupt with Ctrl+C; use the interactive form to answer native requests." : "Use /answer <request_id> <native JSON response>, or /stop."}`);
       } });
       let turnRequested = false;

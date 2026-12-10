@@ -5,8 +5,11 @@ import { registerLiveCommand, TRUST_ANSWER, TRUST_QUESTION } from "./cli.js";
 
 // Limits of this file (V9): `sa live` runs against a fake stdin and a fake OfficeClient. No real post office
 // (T5 gives it the trust card), no real TTY, no macOS. Ctrl+C is `process.emit("SIGINT")`.
-const fake = vi.hoisted(() => ({ request: vi.fn<(command: Record<string, unknown>) => Promise<unknown>>(), close: vi.fn(async () => {}) }));
-vi.mock("./client.js", () => ({ OfficeClient: class { request = fake.request; close = fake.close; } }));
+const fake = vi.hoisted(() => ({ request: vi.fn<(command: Record<string, unknown>) => Promise<unknown>>(), close: vi.fn(async () => {}), onEvent: undefined as ((event: { soldier?: string; type: string; data: unknown }) => void) | undefined }));
+vi.mock("./client.js", () => ({ OfficeClient: class {
+  request = fake.request; close = fake.close;
+  constructor(options: { onEvent?: typeof fake.onEvent }) { fake.onEvent = options.onEvent; }
+} }));
 
 const H = (digit: string) => digit.repeat(64);
 /** A trust card as the post office gives it: its own identity (#143 C4), named by its first hash here, and a soldier row from the roster. */
@@ -217,5 +220,24 @@ describe("sa live when Ctrl+C comes", () => {
     await running;
     expect(commands().at(-1)).toEqual({ action: "interrupt", soldier: "claude-opus" });
     expect(process.exitCode).toBe(1);
+  });
+});
+
+describe("sa live shows the policy start lines (ARM-9)", () => {
+  it("prints each policy, soldier_policy and policy_note message on stderr, and leaves stdout to the result", async () => {
+    office();
+    await run("claude-opus", "do", "it", "--json");
+    const on = fake.onEvent!;
+    on({ type: "policy", data: { source: "default", hash: "abcdef123456", message: "soldier policy · default · abcdef123456" } });
+    on({ soldier: "scout", type: "soldier_policy", data: { entry: "claude *", message: "scout · claude synthetic · entry claude * · review · read-only (orchestratorDelegate.md)" } });
+    on({ soldier: "scout", type: "policy_note", data: { message: "scout: the policy holds and it takes no build" } });
+    on({ soldier: "scout", type: "text", data: "not a policy line" });
+    on({ type: "policy", data: { source: "environment", error: "no message" } });
+    expect(errors).toEqual([
+      "policy: soldier policy · default · abcdef123456",
+      "policy: scout · claude synthetic · entry claude * · review · read-only (orchestratorDelegate.md)",
+      "policy: scout: the policy holds and it takes no build",
+    ]);
+    expect(stdout).not.toContain("policy");
   });
 });

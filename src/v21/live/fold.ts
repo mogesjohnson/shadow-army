@@ -12,6 +12,8 @@ const nearOf = (window: number | undefined): number => (window === undefined ? N
 const MAX_MESSAGES = 200;
 const UNKNOWN = "unknown";
 const COLOURS: Colour[] = ["s1", "s2", "s3", "s4", "s5", "s6", "s7", "s8"];
+/** The office's start lines about the soldier policy: each carries its own readable `message`. */
+const POLICY_LINES = new Set(["policy", "soldier_policy", "policy_note"]);
 const ANSWERS = ["1 yes", "2 yes, and don't ask again", "3 no"];
 
 type Life = "closed" | "idle" | "work" | "down";
@@ -137,6 +139,8 @@ function question(data: unknown): string {
 export function fold(s: FoldState, ev: OfficeEvent, at = "--:--:--"): FoldState {
   const id = ev.soldier;
   const data = ev.data;
+  // ARM-9: the policy start lines come before any soldier opens (the office has no soldier on `policy`), so they log whatever the soldier's state.
+  if (POLICY_LINES.has(ev.type)) { const line = str(obj(data)?.message); return line ? push(s, { time: at, from: "office", to: "monarch", kind: "summary", text: text(line, 200), status: "delivered" }) : s; }
   if (!id) return ev.type === "shutdown" ? { ...s, soldiers: s.soldiers.map((x) => ({ ...x, life: "closed" as Life })), decisions: [], handoffs: [] } : s;
   let me = find(s, id);
   if (ev.type === "opened") {
