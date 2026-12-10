@@ -17,22 +17,18 @@ Self-contained: do not read older handoffs. Read the memory `orchestrator-notes.
 
 | PR | Head | Base | State |
 |---|---|---|---|
-| #216 test timeouts | `2b2d13b` | main | review 262 asked C5, C6 (P2); **w482 fixing**, folding #226 in; then a round-2 review (Sonnet medium) |
-| #226 until 12 s on win32 | `85a28cd` | #216's branch | folded into #216 by w482; close once its head is an ancestor of main. Review 269 superseded |
-| #220 grok ACP channel | `528fce1` | main | review 261: **C1 P1** (`--permission-mode` after `agent`, exit 2), C2/C3 P2; **w483 fixing**; then round 2 (Opus high) |
-| #225 policy card at start | `e335282` | main | **r479 reviewing** (review 268, Opus high) |
+| #225 policy card at start | `e335282` | main | **Claude review 268 approves** (C1 P2 left: the `changes` rows name soldiers by config key, not shown name). Body fixed. **GitHub says CONFLICTING** though `git merge-tree origin/main e335282` is clean (criss-cross merge bases from #222/#224). Merging main into the branch makes an unreviewed head: **ask the owner** before doing it and merging |
+| #216 test timeouts | `3aa7f05` | main | w482 fixed review 262's C5 and folded #226 (C6) in; backlog file: 1 run 1/13 fail, 2 reruns 13/13. **Needs round-2 review** (Sonnet medium, test-only) |
+| #226 until 12 s on win32 | `85a28cd` | #216's branch | folded into #216 (ancestor of `3aa7f05`); close once it is an ancestor of main |
+| #220 grok ACP channel | `7c285c2` | main | w483 fixed review 261's C1 P1 (flags before `agent`), C2 (`--no-leader`), C3 (README). **Needs round-2 review** (Opus high) |
 
-## Running sessions (they report to orch-100; SendMessage them your name)
+## Running sessions
 
-| Name | Session | Task | Files |
-|---|---|---|---|
-| w482-fix216 | `15b6450a` | #216 C5 + merge #226 | `postOffice.backlog.test.ts`, `fixture-main.testutil.ts` (merge) |
-| w483-fix220 | `a46aae96` | #220 C1, C2, C3 | `grok.ts`, `grok.test.ts`, `test/fixtures/grok/README.md` |
-| r479-review225 | `dd3b0635` | review 268 of #225 | read-only |
+None. The owner asked orch-100 to start no new sessions and to hand off by prompt (2026-12-10).
 
 ## Queue (never two workers on one file)
 
-1. After #225 merges: M2-AC12 bullet 3, builders in WSP-11's snapshot and read-violation reports (`snapshot.ts`, `postOffice.ts`).
+1. After #225 merges (see its conflict above): M2-AC12 bullet 3, builders in WSP-11's snapshot and read-violation reports (`snapshot.ts`, `postOffice.ts`).
 2. After #220 merges: M2-AC15 vendor files stay whole (new test, temp-home hashing per w467's `## Left`); M2-AC1 contract replays wait on the owner's recordings.
 3. After #216 merges: check `src/v2/modRelay.test.ts` on main (w473: 2 tests fail with or without its change).
 4. Later, from reviews: policy start lines shown in the transcript and `sa live` (267 C1); agy and grok soldiers tested at start (267 C2); "hash changed since last start" line; policy hash of exact text, file vs inline (264 C1, open decision).
