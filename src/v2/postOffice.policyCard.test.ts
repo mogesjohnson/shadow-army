@@ -39,11 +39,11 @@ const TEXT: Record<PolicyFile, string> = { "shadow.config.json": CONFIG, "orches
  * A folder and its office. `accepted` seeds the trust record as an earlier start's acceptance left it: the folder's files
  * and each policy text, as another working tree (a second office on one folder runs the earlier-trees sweep, not this file's matter).
  */
-async function folder(policy: string, accepted: string[] = []) {
-  const repo = makeRepo({ "README.md": "x\n", ...TEXT }); repos.push(repo);
+async function folder(policy: string, accepted: string[] = [], text: Record<PolicyFile, string> = TEXT) {
+  const repo = makeRepo({ "README.md": "x\n", ...text }); repos.push(repo);
   const home = await mkdtemp(join(homedir(), ".sa-test-policy-card-home-")); homes.push(home);
-  for (const text of accepted) {
-    const current = [...(Object.keys(TEXT) as PolicyFile[]).map((name) => ({ name, hash: sha256(TEXT[name]) })), { name: "soldier policy" as const, hash: sha256(text) }];
+  for (const earlier of accepted) {
+    const current = [...(Object.keys(TEXT) as PolicyFile[]).map((name) => ({ name, hash: sha256(text[name]) })), { name: "soldier policy" as const, hash: sha256(earlier) }];
     const seeded = await accept({ home }, { commonDir: await gitCommonDir(repo.dir), worktree: "c:/elsewhere", shown: current.map((file) => ({ ...file, status: "new" as const })), current });
     expect(seeded.ok).toBe(true);
   }
@@ -69,15 +69,34 @@ describe("the soldier policy's trust card at post office start (ARM-9, M2-AC13)"
   });
 
   it("raises the card for the policy alone once the folder's files are accepted, and `Not now` starts none", async () => {
-    const t = await folder(inline(["build", "review"]));
-    await t.office.close();
-    const second = await open(t.repo.dir, t.home, inline(["build", "review"]));
-    const first = await card(second.office.open("scout"));
+    const t = await folder(inline(["build", "review"]), [inline(["review"])]);
+    const first = await card(t.office.open("scout"));
+    expect(first.rows.filter((row) => row.kind === "file").map((row) => row.name)).toEqual([SOLDIER_POLICY]);
     // The owner declines: nothing is accepted, so the same card waits and nothing starts.
-    const again = await card(second.office.open("scout"));
+    const again = await card(t.office.open("scout"));
     expect(again.card).toBe(first.card);
-    expect(await readRecord({ home: t.home }, await gitCommonDir(t.repo.dir))).toBeNull();
-    expect(second.started).toHaveLength(0);
+    expect((await readRecord({ home: t.home }, await gitCommonDir(t.repo.dir)))!.accepted[SOLDIER_POLICY]).toEqual([sha256(inline(["review"]))]);
+    expect(t.started).toHaveLength(0);
+  });
+
+  it("refuses an acceptance that leaves out the policy's hash, or names a card that is no longer current, and accepts nothing", async () => {
+    const t = await folder(inline(["build", "review"]), [inline(["review"])]);
+    const shown = await card(t.office.open("scout"));
+    await expect(t.office.trust(shown.card, [])).rejects.toThrow("not the ones the trust card showed");
+    await expect(t.office.trust("not-the-card", fileHashes(shown))).rejects.toThrow("no longer the one waiting");
+    expect((await readRecord({ home: t.home }, await gitCommonDir(t.repo.dir)))!.accepted[SOLDIER_POLICY]).toEqual([sha256(inline(["review"]))]);
+    await card(t.office.open("scout"));
+    expect(t.started).toHaveLength(0);
+  });
+
+  it("shows what the policy adds over the default, per soldier, on the policy's row", async () => {
+    const config = JSON.stringify({ soldiers: { tusk: { cli: "agy", model: "gemini-x" } } });
+    const delegate = "---\nsoldiers:\n  tusk:\n    roles: [review]\n    write: false\n---\nguide\n";
+    const policy = JSON.stringify({ version: 1, models: [{ cli: "agy", model: "gemini-x", kinds: ["build", "review", "research", "test"] }] });
+    const t = await folder(policy, [], { "shadow.config.json": config, "orchestratorDelegate.md": delegate, "agent.md": "" });
+    const shown = await card(t.office.armyTrusted());
+    expect(policyRow(shown)).toMatchObject({ state: "new", changes: [{ soldier: "tusk", cli: "agy", model: "gemini-x", change: "build added" }] });
+    expect(t.started).toHaveLength(0);
   });
 
   it("starts soldiers once the owner accepts the card, and keeps starting them after", async () => {
