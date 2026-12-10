@@ -2,6 +2,7 @@ import { isAbsolute } from "node:path";
 import type { Readable } from "node:stream";
 import { StringDecoder } from "node:string_decoder";
 import type { ChannelEvent, ChannelOptions, NativeError, TurnResult } from "./channel.js";
+import { redact } from "./logs.js";
 import { resolveLaunch, spawnManagedProcess, type ManagedProcess } from "./processTree.js";
 
 /** One ACP (JSON-RPC 2.0) frame, and readers that keep only a value of the expected type. */
@@ -11,6 +12,7 @@ export const number = (value: unknown): number | undefined => typeof value === "
 export const string = (value: unknown): string | undefined => typeof value === "string" ? value : undefined;
 /** CH-8: one unparseable line is an error and the session carries on; this many in a row is a lost connection. */
 export const MAX_BAD_LINES_IN_A_ROW = 10;
+const STDERR_DRAIN_MS = 500;
 /** ACP: the client answers each open permission request of a cancelled turn with this outcome. */
 export const CANCELLED_OUTCOME = { outcome: { outcome: "cancelled" } } as const;
 
@@ -25,6 +27,14 @@ export function acpNativeError(cli: string, error: unknown): NativeError {
   else if (/authenticat|unauthori[sz]ed|\b401\b|\bnot (logged|signed) in\b|\b(log|sign) ?in (required|again)\b/i.test(message)) kind = "login_needed";
   return { kind, message };
 }
+
+const versionParts = (text: string | undefined): number[] | undefined => text === undefined ? undefined : /(\d+)\.(\d+)\.(\d+)/.exec(text)?.slice(1).map(Number);
+const isNewer = (found: number[], known: number[]): boolean => {
+  for (let i = 0; i < 3; i++) if (found[i] !== known[i]) return found[i] > known[i];
+  return false;
+};
+/** CH-8: each newer version of a CLI is noticed once per post office, however many channels connect with it. */
+const noticedVersions = new Set<string>();
 
 export interface AcpChannelOptions extends ChannelOptions {
   /** CH-9: the session a channel reopens after a crash, instead of starting one. */
@@ -126,8 +136,84 @@ export abstract class AcpChannel {
 
   /** The CLI's arguments for this soldier's autonomy (CH-4, CH-7). */
   protected abstract args(): string[];
-  protected abstract open(): Promise<void>;
+  /** CH-5: the session's `_meta`, where the soldier's instructions go beside the agent's own prompt. */
+  protected abstract sessionMeta(): Frame;
+  /** CH-9: whether the agent's `initialize` answer offers the vendor's resume method. */
+  protected abstract canResume(init: Frame): boolean;
+  /** The vendor's own settings once the session is open, before any prompt (a model, a mode). */
+  protected afterSession(_answer: Frame): Promise<void> { return Promise.resolve(); }
+  protected abstract request(method: string, params: Frame, timeoutMs?: number | false): Promise<Frame>;
+  protected abstract read(chunk: string): void;
+  protected abstract parseLine(line: string): void;
   protected abstract failTransport(message: string, kind?: NativeError["kind"]): Promise<void>;
+
+  protected async ended(message: string): Promise<void> {
+    if (this.closed) return;
+    this.paused = false;
+    this.stdout?.resume(); this.stderr?.resume();
+    let timer: NodeJS.Timeout | undefined;
+    // Both streams are read to their end first, so a prompt's answer written just before the exit still ends its turn (PO-8).
+    await Promise.race([Promise.all([this.stderrDone, this.stdoutDone]), new Promise((resolve) => { timer = setTimeout(resolve, STDERR_DRAIN_MS); })]);
+    clearTimeout(timer);
+    const tail = this.stderrTail.trim();
+    const kind = tail ? acpNativeError(this.vendor.cli, { message: tail }).kind : "other";
+    await this.failTransport(tail ? `${message}: ${tail}` : message, kind === "other" ? "transport" : kind);
+  }
+
+  protected async open(): Promise<void> {
+    const child = await this.process;
+    this.managed = child;
+    if (this.closed) return;
+    this.stderrDone = new Promise((resolve) => { child.stderr.once("end", () => resolve()); child.stderr.once("close", () => resolve()); });
+    this.stdoutDone = new Promise((resolve) => { child.stdout.once("end", () => resolve()); child.stdout.once("close", () => resolve()); });
+    child.stdout.on("data", (chunk: Buffer) => this.read(this.decoder.write(chunk)));
+    child.stdout.on("end", () => {
+      this.read(this.decoder.end());
+      if (this.buffer.trim()) this.parseLine(this.buffer);
+      this.buffer = "";
+      void this.ended(`${this.vendor.cli} output stream ended`);
+    });
+    child.stdout.on("error", (error: Error) => { void this.failTransport(error.message); });
+    child.stdin.on("error", (error: Error) => { void this.failTransport(error.message); });
+    child.stderr.on("data", (chunk: Buffer) => {
+      const text = this.stderrDecoder.write(chunk);
+      this.stderrTail = String(redact(this.stderrTail + text)).slice(-500);
+      this.emit("raw", { type: "stderr", text });
+    });
+    this.stderr = child.stderr;
+    if (this.paused) child.stderr.pause();
+    void child.exited.then((exit) => this.ended(`${this.vendor.cli} process ended (${exit.code ?? exit.signal ?? "unknown"})`)).catch((error: unknown) => this.failTransport(error instanceof Error ? error.message : String(error)));
+    // No file system or terminal is offered: the agent uses its own tools, under its own permission mode (CH-7).
+    const init = await this.request("initialize", { protocolVersion: 1, clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false }, clientInfo: { name: "shadow_army", title: "Shadow Army", version: "2" } });
+    this.noteVersion(string(object(init._meta)?.agentVersion) ?? string(object(init.agentInfo)?.version));
+    const resume = this.options.resumeSessionId;
+    // CH-5: the instructions go in the vendor's `_meta`, beside the agent's own prompt, never in its place (CH-7).
+    const params = { cwd: this.options.cwd, mcpServers: [], _meta: this.sessionMeta() };
+    let answer: Frame;
+    try {
+      if (resume && !this.canResume(init)) throw new Error(`${this.vendor.cli} does not offer ${this.vendor.resumeMethod}, so the session cannot be resumed`);
+      // CH-9: replayed history arrives as updates; with no running turn they are recorded, not shown as a reply.
+      answer = await this.request(resume ? this.vendor.resumeMethod : "session/new", resume ? { sessionId: resume, ...params } : params);
+    } catch (error) { if (resume) this.resumeFailed = true; throw error; }
+    this.sessionId = resume ?? string(answer.sessionId);
+    if (!this.sessionId) throw new Error(`${this.vendor.cli} answered session/new with no session id`);
+    if (resume) this.emit("raw", { type: "resumed", sessionId: this.sessionId });
+    await this.afterSession(answer);
+    // Pausing (PO-7) only once the session is open: earlier, it would starve the handshake's own answers.
+    this.stdout = child.stdout;
+    if (this.paused && !this.closed) child.stdout.pause();
+  }
+
+  /** CH-8: a CLI newer than the fixtures connects, and says so once per version. */
+  protected noteVersion(text: string | undefined): void {
+    const found = versionParts(text);
+    if (!found) return;
+    const version = found.join(".");
+    this.emit("raw", { type: "version", cli: this.vendor.cli, version });
+    if (!isNewer(found, versionParts(this.vendor.fixtureVersion)!) || noticedVersions.has(`${this.vendor.cli} ${version}`)) return;
+    noticedVersions.add(`${this.vendor.cli} ${version}`);
+    this.emit("raw", { type: "version_newer", cli: this.vendor.cli, version, fixtures: this.vendor.fixtureVersion, message: `${this.vendor.cli} ${version} is newer than its adapter's fixtures (${this.vendor.fixtureVersion})` });
+  }
 
   protected emit(type: ChannelEvent["type"], data: unknown): void {
     this.options.onEvent({ type, data });

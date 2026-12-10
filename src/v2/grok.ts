@@ -14,7 +14,6 @@ const BAD_LINE_EXCERPT = 200;
 export const GROK_FIXTURE_VERSION = "1.0.70";
 /** How long a setup request (initialize, session/new, session/load) waits for its answer. A prompt waits for its turn. */
 const REQUEST_TIMEOUT_MS = 60_000;
-const STDERR_DRAIN_MS = 500;
 export { CANCELLED_OUTCOME, MAX_BAD_LINES_IN_A_ROW };
 
 /** CH-9: `resumeSessionId` reopens the session with `session/load`. */
@@ -65,14 +64,6 @@ export function grokTurnUsage(meta: unknown, model?: string): TurnUsage | undefi
   };
 }
 
-const versionParts = (text: string | undefined): number[] | undefined => text === undefined ? undefined : /(\d+)\.(\d+)\.(\d+)/.exec(text)?.slice(1).map(Number);
-const isNewer = (found: number[], known: number[]): boolean => {
-  for (let i = 0; i < 3; i++) if (found[i] !== known[i]) return found[i] > known[i];
-  return false;
-};
-/** CH-8: each newer version is noticed once per post office, however many channels connect with it. */
-const noticedVersions = new Set<string>();
-
 /** CH-4: one long-lived `grok agent <flags> stdio` process speaking ACP, one session, one `session/prompt` per message. */
 export class GrokChannel extends AcpChannel implements NativeChannel {
   constructor(options: GrokChannelOptions) {
@@ -83,65 +74,17 @@ export class GrokChannel extends AcpChannel implements NativeChannel {
     return grokArgs(this.options);
   }
 
-  private async ended(message: string): Promise<void> {
-    if (this.closed) return;
-    this.paused = false;
-    this.stdout?.resume(); this.stderr?.resume();
-    let timer: NodeJS.Timeout | undefined;
-    // Both streams are read to their end first, so a prompt's answer written just before the exit still ends its turn (PO-8).
-    await Promise.race([Promise.all([this.stderrDone, this.stdoutDone]), new Promise((resolve) => { timer = setTimeout(resolve, STDERR_DRAIN_MS); })]);
-    clearTimeout(timer);
-    const tail = this.stderrTail.trim();
-    const kind = tail ? grokNativeError({ message: tail }).kind : "other";
-    await this.failTransport(tail ? `${message}: ${tail}` : message, kind === "other" ? "transport" : kind);
+  protected sessionMeta(): Frame {
+    // CH-4: the instructions go in `_meta.rules`, beside grok's own prompt.
+    return { rules: this.options.instructions };
   }
 
-  protected async open(): Promise<void> {
-    const child = await this.process;
-    this.managed = child;
-    if (this.closed) return;
-    this.stderrDone = new Promise((resolve) => { child.stderr.once("end", () => resolve()); child.stderr.once("close", () => resolve()); });
-    this.stdoutDone = new Promise((resolve) => { child.stdout.once("end", () => resolve()); child.stdout.once("close", () => resolve()); });
-    child.stdout.on("data", (chunk: Buffer) => this.read(this.decoder.write(chunk)));
-    child.stdout.on("end", () => {
-      this.read(this.decoder.end());
-      if (this.buffer.trim()) this.parseLine(this.buffer);
-      this.buffer = "";
-      void this.ended("grok output stream ended");
-    });
-    child.stdout.on("error", (error: Error) => { void this.failTransport(error.message); });
-    child.stdin.on("error", (error: Error) => { void this.failTransport(error.message); });
-    child.stderr.on("data", (chunk: Buffer) => {
-      const text = this.stderrDecoder.write(chunk);
-      this.stderrTail = String(redact(this.stderrTail + text)).slice(-500);
-      this.emit("raw", { type: "stderr", text });
-    });
-    this.stderr = child.stderr;
-    if (this.paused) child.stderr.pause();
-    void child.exited.then((exit) => this.ended(`grok process ended (${exit.code ?? exit.signal ?? "unknown"})`)).catch((error: unknown) => this.failTransport(error instanceof Error ? error.message : String(error)));
-    // No file system or terminal is offered: grok uses its own tools, under its own permission mode (CH-7).
-    const init = await this.request("initialize", { protocolVersion: 1, clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false }, clientInfo: { name: "shadow_army", title: "Shadow Army", version: "2" } });
-    this.noteVersion(string(object(init._meta)?.agentVersion) ?? string(object(init.agentInfo)?.version));
-    const resume = this.options.resumeSessionId;
-    // CH-4: the instructions go in `_meta.rules`, beside grok's own prompt, never in its place (CH-7).
-    const params = { cwd: this.options.cwd, mcpServers: [], _meta: { rules: this.options.instructions } };
-    let answer: Frame;
-    try {
-      if (resume && object(init.agentCapabilities)?.loadSession !== true) throw new Error("grok does not offer session/load, so the session cannot be resumed");
-      // CH-9: `session/load` replays the history as updates; with no running turn they are recorded, not shown as a reply.
-      answer = await this.request(resume ? "session/load" : "session/new", resume ? { sessionId: resume, ...params } : params);
-    } catch (error) { if (resume) this.resumeFailed = true; throw error; }
-    this.sessionId = resume ?? string(answer.sessionId);
-    if (!this.sessionId) throw new Error("grok answered session/new with no session id");
-    if (resume) this.emit("raw", { type: "resumed", sessionId: this.sessionId });
-    await this.chooseModel(answer);
-    // Pausing (PO-7) only once the session is open: earlier, it would starve the handshake's own answers.
-    this.stdout = child.stdout;
-    if (this.paused && !this.closed) child.stdout.pause();
+  protected canResume(init: Frame): boolean {
+    return object(init.agentCapabilities)?.loadSession === true;
   }
 
   /** The soldier's model, through the session's own `model` config option where grok lists one; a refusal is said, not fatal. */
-  private async chooseModel(answer: Frame): Promise<void> {
+  protected async afterSession(answer: Frame): Promise<void> {
     const options = Array.isArray(answer.configOptions) ? answer.configOptions.map(object) : [];
     const option = options.find((entry) => entry?.id === "model");
     const current = string(option?.currentValue) ?? string(object(answer.models)?.currentModelId);
@@ -155,17 +98,6 @@ export class GrokChannel extends AcpChannel implements NativeChannel {
     } catch (error) {
       this.emit("error", { kind: "other", message: `grok runs model ${current ?? "(unknown)"}, and refused ${this.options.model}: ${error instanceof Error ? error.message : String(error)}` } satisfies NativeError);
     }
-  }
-
-  /** CH-8: a grok newer than the fixtures connects, and says so once per version. */
-  private noteVersion(text: string | undefined): void {
-    const found = versionParts(text);
-    if (!found) return;
-    const version = found.join(".");
-    this.emit("raw", { type: "version", cli: "grok", version });
-    if (!isNewer(found, versionParts(GROK_FIXTURE_VERSION)!) || noticedVersions.has(version)) return;
-    noticedVersions.add(version);
-    this.emit("raw", { type: "version_newer", cli: "grok", version, fixtures: GROK_FIXTURE_VERSION, message: `grok ${version} is newer than its adapter's fixtures (${GROK_FIXTURE_VERSION})` });
   }
 
   pause(): void {
@@ -190,7 +122,7 @@ export class GrokChannel extends AcpChannel implements NativeChannel {
     return Array.isArray(listing) ? { status: "listed", processes: listing.map(({ pid, startTime }) => ({ pid, startTime })) } : listing;
   }
 
-  private read(chunk: string): void {
+  protected read(chunk: string): void {
     if (!this.acceptFrames) return;
     this.buffer += chunk;
     let newline: number;
@@ -203,7 +135,7 @@ export class GrokChannel extends AcpChannel implements NativeChannel {
     if (Buffer.byteLength(this.buffer, "utf8") > MAX_FRAME_BYTES) void this.failTransport("grok JSON frame exceeded 16 MiB");
   }
 
-  private parseLine(line: string): void {
+  protected parseLine(line: string): void {
     let frame: Frame | undefined;
     try { frame = object(JSON.parse(line)); } catch { /* reported below */ }
     if (!frame || typeof frame.method !== "string" && frame.id === undefined) {
@@ -343,7 +275,7 @@ export class GrokChannel extends AcpChannel implements NativeChannel {
   }
 
   /** A request and its answer; `timeoutMs: false` for a prompt, which lasts as long as its turn. */
-  private request(method: string, params: Frame, timeoutMs: number | false = this.options.requestTimeoutMs ?? REQUEST_TIMEOUT_MS): Promise<Frame> {
+  protected request(method: string, params: Frame, timeoutMs: number | false = this.options.requestTimeoutMs ?? REQUEST_TIMEOUT_MS): Promise<Frame> {
     const id = this.nextId++;
     return new Promise((resolve, reject) => {
       const timer = timeoutMs === false ? undefined : setTimeout(() => { this.requests.delete(String(id)); reject(new Error(`grok ${method} request timed out`)); }, timeoutMs);
