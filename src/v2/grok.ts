@@ -395,3 +395,123 @@ export class GrokChannel implements NativeChannel {
     turn.resolve(result);
   }
 
+  send(text: string): Promise<TurnResult> {
+    if (this.current) return Promise.reject(new Error("grok already has a running turn"));
+    if (this.closed) return Promise.resolve({ status: "interrupted", text: "", refusal: false, sessionId: this.sessionId, error: this.reason });
+    return new Promise((resolve) => {
+      const turn: PendingTurn = { resolve, text: "", prompted: false, stopped: false };
+      this.current = turn;
+      void this.ready.then(async () => {
+        if (this.current !== turn || this.closed) return;
+        // Stopped before the prompt went out: grok never sees it.
+        if (turn.stopped) { this.finish({ status: "interrupted", text: "", refusal: false, sessionId: this.sessionId }); return; }
+        turn.prompted = true;
+        const answer = await this.request("session/prompt", { sessionId: this.sessionId, prompt: [{ type: "text", text }] }, false);
+        if (this.current === turn && !this.closed) this.completed(turn, answer);
+      }).catch((error: unknown) => {
+        if (this.current !== turn || this.closed) return;
+        const rpcError = (error as { rpcError?: unknown }).rpcError;
+        // grok refused or failed this prompt and the session is still open; anything else is a lost connection.
+        if (rpcError) this.finish({ status: turn.stopped ? "interrupted" : "failed", text: turn.text, refusal: false, sessionId: this.sessionId, contextTokens: turn.contextTokens, error: grokNativeError(rpcError) });
+        else void this.failTransport(error instanceof Error ? error.message : String(error));
+      });
+    });
+  }
+
+  private async write(frame: Frame, evenClosing = false): Promise<void> {
+    if (this.closed && !evenClosing) throw new Error(this.reason.message);
+    const child = await this.process;
+    if (!child.stdin.writable) throw new Error("grok input is closed");
+    await new Promise<void>((resolve, reject) => child.stdin.write(`${JSON.stringify(frame)}\n`, (error) => error ? reject(error) : resolve()));
+  }
+
+  /** A request and its answer; `timeoutMs: false` for a prompt, which lasts as long as its turn. */
+  private request(method: string, params: Frame, timeoutMs: number | false = this.options.requestTimeoutMs ?? REQUEST_TIMEOUT_MS): Promise<Frame> {
+    const id = this.nextId++;
+    return new Promise((resolve, reject) => {
+      const timer = timeoutMs === false ? undefined : setTimeout(() => { this.requests.delete(String(id)); reject(new Error(`grok ${method} request timed out`)); }, timeoutMs);
+      timer?.unref();
+      this.requests.set(String(id), { resolve, reject, timer });
+      void this.write({ jsonrpc: "2.0", id, method, params }).catch((error: unknown) => {
+        clearTimeout(timer); this.requests.delete(String(id)); reject(error instanceof Error ? error : new Error(String(error)));
+      });
+    });
+  }
+
+  /**
+   * CH-10: ACP's `session/cancel`; the session stays open. The turn has stopped only when grok answers the original
+   * `session/prompt` (stop reason `cancelled`), and updates before that are still the stopped turn's. Its open permission
+   * requests are answered `cancelled` now, approving nothing (CH-6). A turn not ended 30 s after the stop, on the monotonic
+   * clock, takes the process tree's end, and the closed event names the session to load (CH-9).
+   */
+  async interrupt(): Promise<void> {
+    const queued = this.current;
+    // A message still waiting for the session to open is stopped before it is sent.
+    if (queued && !queued.prompted && !queued.stopped) { queued.stopped = true; return; }
+    await this.ready.catch(() => undefined);
+    const turn = this.current;
+    if (this.closed || !turn || turn.stopped) return;
+    turn.stopped = true;
+    this.stopTimer = setTimeout(() => { if (this.current === turn) void this.failTransport("grok did not end the turn within 30 seconds of stop"); }, this.options.interruptTimeoutMs ?? 30_000);
+    this.stopTimer.unref();
+    // ACP: the cancel first, then the `cancelled` answers.
+    await this.write({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId: this.sessionId } }).catch((error: unknown) => {
+      if (!this.closed) this.emit("raw", { type: "interrupt_refused", message: error instanceof Error ? error.message : String(error) });
+    });
+    this.cancelApprovals("stopped");
+  }
+
+  /** CH-6: the owner's answer goes back unchanged, as the JSON-RPC result of grok's request. */
+  async respondApproval(requestId: string, response: unknown): Promise<void> {
+    const id = this.approvals.get(requestId);
+    if (!this.current || this.current.stopped || id === undefined || this.closed) throw new Error("grok permission request is no longer open");
+    const answer = object(response);
+    if (!answer) throw new Error("grok permission response must be its native result object, such as {\"outcome\":{\"outcome\":\"selected\",\"optionId\":\"reject-once\"}}");
+    this.approvals.delete(requestId);
+    await this.write({ jsonrpc: "2.0", id, result: answer });
+  }
+
+  private async failTransport(message: string, kind: NativeError["kind"] = "transport"): Promise<void> {
+    if (this.closed) return;
+    this.reason = { kind, message };
+    this.emit("error", this.reason);
+    await this.shutdown(false);
+  }
+
+  /** The owner's close: grok gets stdin EOF and its exit grace (PO-7, PO-10). */
+  close(): Promise<void> {
+    return this.shutdown(true);
+  }
+
+  private shutdown(grace: boolean): Promise<void> {
+    if (this.closePromise) return this.closePromise;
+    // PO-7, M2-AC7: a shutdown closes open requests as a stop does; the session is closed, not resumed.
+    if (this.current && this.approvals.size) {
+      void this.write({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId: this.sessionId } }, true).catch(() => undefined);
+      this.cancelApprovals("closed");
+    }
+    this.closed = true;
+    this.paused = false;
+    this.stdout?.resume(); this.stderr?.resume();
+    clearTimeout(this.stopTimer);
+    for (const pending of this.requests.values()) { clearTimeout(pending.timer); pending.reject(new Error(this.reason.message)); }
+    this.requests.clear();
+    this.closePromise = (async () => {
+      const child = await this.process.catch(() => undefined);
+      let containmentStopped = !this.containmentFailed;
+      try {
+        if (child) { child.stdin.end(); await child.close({ grace }); }
+      } catch (error) {
+        containmentStopped = false;
+        this.reason = { kind: "transport", message: `grok process containment failed: ${error instanceof Error ? error.message : String(error)}` };
+        this.emit("error", this.reason);
+      }
+      this.acceptFrames = false;
+      const turn = this.current;
+      this.finish({ status: "interrupted", text: turn?.text ?? "", refusal: false, sessionId: this.sessionId, contextTokens: turn?.contextTokens, error: this.reason });
+      // CH-9: the session id is what a restart loads.
+      this.emit("closed", { sessionId: this.sessionId, reason: this.reason, containmentStopped, refusedStart: this.refusedStart, resumeFailed: this.resumeFailed });
+    })();
+    return this.closePromise;
+  }
+}
