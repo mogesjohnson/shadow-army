@@ -1,7 +1,7 @@
 import { isAbsolute } from "node:path";
 import type { Readable } from "node:stream";
 import { StringDecoder } from "node:string_decoder";
-import type { ChannelEvent, ChannelOptions, NativeError, TurnResult, TurnUsage } from "./channel.js";
+import type { ChannelEvent, ChannelOptions, NativeChannel, NativeError, TurnResult, TurnUsage } from "./channel.js";
 import type { Identity } from "./contain/trees.js";
 import type { TreeListing } from "./contain/windows.js";
 import { redact } from "./logs.js";
@@ -14,6 +14,8 @@ export const number = (value: unknown): number | undefined => typeof value === "
 export const string = (value: unknown): string | undefined => typeof value === "string" ? value : undefined;
 /** CH-8: one unparseable line is an error and the session carries on; this many in a row is a lost connection. */
 export const MAX_BAD_LINES_IN_A_ROW = 10;
+/** How long a setup request (initialize, session/new, a resume) waits for its answer. A prompt waits for its turn. */
+const REQUEST_TIMEOUT_MS = 60_000;
 const STDERR_DRAIN_MS = 500;
 const MAX_FRAME_BYTES = 16 * 1024 * 1024;
 const BAD_LINE_EXCERPT = 200;
@@ -72,7 +74,7 @@ export interface PendingTurn {
  * CH-4: one long-lived ACP agent process, one session, one `session/prompt` per message. A vendor adapter names its CLI,
  * its arguments and the parts of the protocol where agents differ.
  */
-export abstract class AcpChannel {
+export abstract class AcpChannel implements NativeChannel {
   protected readonly process: Promise<ManagedProcess>;
   protected readonly ready: Promise<void>;
   protected readonly requests = new Map<string, { resolve: (result: Frame) => void; reject: (error: Error) => void; timer?: NodeJS.Timeout }>();
@@ -144,13 +146,10 @@ export abstract class AcpChannel {
   protected abstract sessionMeta(): Frame;
   /** CH-9: whether the agent's `initialize` answer offers the vendor's resume method. */
   protected abstract canResume(init: Frame): boolean;
-  /** The vendor's own settings once the session is open, before any prompt (a model, a mode). */
-  protected afterSession(_answer: Frame): Promise<void> { return Promise.resolve(); }
-  protected abstract request(method: string, params: Frame, timeoutMs?: number | false): Promise<Frame>;
   /** Section 5.1: a turn's figures from its `session/prompt` answer, one report per turn; none is "not reported". */
   protected abstract turnUsage(answer: Frame): TurnUsage | undefined;
-  protected abstract write(frame: Frame, evenClosing?: boolean): Promise<void>;
-  protected abstract failTransport(message: string, kind?: NativeError["kind"]): Promise<void>;
+  /** The vendor's own settings once the session is open, before any prompt (a model, a mode). */
+  protected afterSession(_answer: Frame): Promise<void> { return Promise.resolve(); }
 
   protected async ended(message: string): Promise<void> {
     if (this.closed) return;
@@ -389,5 +388,102 @@ export abstract class AcpChannel {
         else void this.failTransport(error instanceof Error ? error.message : String(error));
       });
     });
+  }
+
+  protected async write(frame: Frame, evenClosing = false): Promise<void> {
+    if (this.closed && !evenClosing) throw new Error(this.reason.message);
+    const child = await this.process;
+    if (!child.stdin.writable) throw new Error(`${this.vendor.cli} input is closed`);
+    await new Promise<void>((resolve, reject) => child.stdin.write(`${JSON.stringify(frame)}\n`, (error) => error ? reject(error) : resolve()));
+  }
+
+  /** A request and its answer; `timeoutMs: false` for a prompt, which lasts as long as its turn. */
+  protected request(method: string, params: Frame, timeoutMs: number | false = this.options.requestTimeoutMs ?? REQUEST_TIMEOUT_MS): Promise<Frame> {
+    const id = this.nextId++;
+    return new Promise((resolve, reject) => {
+      const timer = timeoutMs === false ? undefined : setTimeout(() => { this.requests.delete(String(id)); reject(new Error(`${this.vendor.cli} ${method} request timed out`)); }, timeoutMs);
+      timer?.unref();
+      this.requests.set(String(id), { resolve, reject, timer });
+      void this.write({ jsonrpc: "2.0", id, method, params }).catch((error: unknown) => {
+        clearTimeout(timer); this.requests.delete(String(id)); reject(error instanceof Error ? error : new Error(String(error)));
+      });
+    });
+  }
+
+  /**
+   * CH-10: ACP's `session/cancel`; the session stays open. The turn has stopped only when the agent answers the original
+   * `session/prompt` (stop reason `cancelled`), and updates before that are still the stopped turn's. Its open permission
+   * requests are answered `cancelled` now, approving nothing (CH-6). A turn not ended 30 s after the stop, on the monotonic
+   * clock, takes the process tree's end, and the closed event names the session to load (CH-9).
+   */
+  async interrupt(): Promise<void> {
+    const queued = this.current;
+    // A message still waiting for the session to open is stopped before it is sent.
+    if (queued && !queued.prompted && !queued.stopped) { queued.stopped = true; return; }
+    await this.ready.catch(() => undefined);
+    const turn = this.current;
+    if (this.closed || !turn || turn.stopped) return;
+    turn.stopped = true;
+    this.stopTimer = setTimeout(() => { if (this.current === turn) void this.failTransport(`${this.vendor.cli} did not end the turn within 30 seconds of stop`); }, this.options.interruptTimeoutMs ?? 30_000);
+    this.stopTimer.unref();
+    // ACP: the cancel first, then the `cancelled` answers.
+    await this.write({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId: this.sessionId } }).catch((error: unknown) => {
+      if (!this.closed) this.emit("raw", { type: "interrupt_refused", message: error instanceof Error ? error.message : String(error) });
+    });
+    this.cancelApprovals("stopped");
+  }
+
+  /** CH-6: the owner's answer goes back unchanged, as the JSON-RPC result of the agent's request. */
+  async respondApproval(requestId: string, response: unknown): Promise<void> {
+    const id = this.approvals.get(requestId);
+    if (!this.current || this.current.stopped || id === undefined || this.closed) throw new Error(`${this.vendor.cli} permission request is no longer open`);
+    const answer = object(response);
+    if (!answer) throw new Error(`${this.vendor.cli} permission response must be its native result object, such as {\"outcome\":{\"outcome\":\"selected\",\"optionId\":\"reject-once\"}}`);
+    this.approvals.delete(requestId);
+    await this.write({ jsonrpc: "2.0", id, result: answer });
+  }
+
+  protected async failTransport(message: string, kind: NativeError["kind"] = "transport"): Promise<void> {
+    if (this.closed) return;
+    this.reason = { kind, message };
+    this.emit("error", this.reason);
+    await this.shutdown(false);
+  }
+
+  /** The owner's close: the agent gets stdin EOF and its exit grace (PO-7, PO-10). */
+  close(): Promise<void> {
+    return this.shutdown(true);
+  }
+
+  protected shutdown(grace: boolean): Promise<void> {
+    if (this.closePromise) return this.closePromise;
+    // PO-7, M2-AC7: a shutdown closes open requests as a stop does; the session is closed, not resumed.
+    if (this.current && this.approvals.size) {
+      void this.write({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId: this.sessionId } }, true).catch(() => undefined);
+      this.cancelApprovals("closed");
+    }
+    this.closed = true;
+    this.paused = false;
+    this.stdout?.resume(); this.stderr?.resume();
+    clearTimeout(this.stopTimer);
+    for (const pending of this.requests.values()) { clearTimeout(pending.timer); pending.reject(new Error(this.reason.message)); }
+    this.requests.clear();
+    this.closePromise = (async () => {
+      const child = await this.process.catch(() => undefined);
+      let containmentStopped = !this.containmentFailed;
+      try {
+        if (child) { child.stdin.end(); await child.close({ grace }); }
+      } catch (error) {
+        containmentStopped = false;
+        this.reason = { kind: "transport", message: `${this.vendor.cli} process containment failed: ${error instanceof Error ? error.message : String(error)}` };
+        this.emit("error", this.reason);
+      }
+      this.acceptFrames = false;
+      const turn = this.current;
+      this.finish({ status: "interrupted", text: turn?.text ?? "", refusal: false, sessionId: this.sessionId, contextTokens: turn?.contextTokens, error: this.reason });
+      // CH-9: the session id is what a restart loads.
+      this.emit("closed", { sessionId: this.sessionId, reason: this.reason, containmentStopped, refusedStart: this.refusedStart, resumeFailed: this.resumeFailed });
+    })();
+    return this.closePromise;
   }
 }
