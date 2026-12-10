@@ -2,7 +2,7 @@
 // and matches it, and narrows it by a delegate entry. Nothing here starts a soldier, shows a card or writes a file.
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
-import { isAbsolute } from "node:path";
+import { posix } from "node:path";
 import { allAdapters } from "../adapters/registry.js";
 
 export const KINDS = ["build", "review", "research", "test"] as const;
@@ -92,11 +92,25 @@ export function parsePolicy(text: string, source: PolicySource, adapters: Readon
 const fail = (source: PolicySource, error: string): PolicyLoad => ({ ok: false, source, error: `soldier policy (${source}): ${error}` });
 const adapterNames = (): ReadonlySet<string> => new Set(allAdapters().map((adapter) => adapter.id));
 
-export interface LoadOptions { readonly readFile?: (path: string) => string; readonly adapters?: ReadonlySet<string>; /** Tests only. */ readonly defaultText?: string }
+/** `C:\x` or `C:/x`, or a UNC or device path (`\\server\share`, `\\?\C:\x`). `\x` and `C:x` read from the current drive. */
+const WINDOWS_FULL_PATH = /^(?:[A-Za-z]:[\\/]|[\\/]{2}[^\\/]+[\\/][^\\/]+)/;
+
+/** Whether `path` names one file wherever the process starts; a path left to the current folder or drive does not. */
+export function isFullyQualified(path: string, platform: NodeJS.Platform = process.platform): boolean {
+  return platform === "win32" ? WINDOWS_FULL_PATH.test(path) : posix.isAbsolute(path);
+}
+
+export interface LoadOptions {
+  readonly readFile?: (path: string) => string;
+  readonly adapters?: ReadonlySet<string>;
+  /** Tests only. */ readonly defaultText?: string;
+  /** Tests only: the system whose path rules apply. */ readonly platform?: NodeJS.Platform;
+}
 
 /**
- * ARM-9 Source: `SHADOW_POLICY` is inline JSON when its first non-space character is `{`, otherwise an absolute path;
- * unset means the shipped default. A relative path, an empty value or an unreadable file is an error, never the default.
+ * ARM-9 Source: `SHADOW_POLICY` is inline JSON when its first non-space character is `{`, otherwise a fully qualified path;
+ * unset means the shipped default. A path left to the current folder or drive (`policy.json`, and on Windows `\policy.json`
+ * and `C:policy.json`), an empty value or an unreadable file is an error, never the default.
  */
 export function loadPolicy(env: Readonly<Record<string, string | undefined>>, options: LoadOptions = {}): PolicyLoad {
   const adapters = options.adapters ?? adapterNames();
@@ -105,7 +119,9 @@ export function loadPolicy(env: Readonly<Record<string, string | undefined>>, op
   const trimmed = value.trim();
   if (trimmed === "") return fail("environment", "SHADOW_POLICY is empty");
   if (trimmed.startsWith("{")) return parsePolicy(value, "environment", adapters);
-  if (!isAbsolute(trimmed)) return fail(trimmed, `SHADOW_POLICY is a relative path; give an absolute path or inline JSON`);
+  if (!isFullyQualified(trimmed, options.platform)) {
+    return fail(trimmed, `SHADOW_POLICY is not a fully qualified path (a relative path, or on Windows one with no drive, reads whatever the current folder or drive holds); give the whole path or inline JSON`);
+  }
   let text: string;
   try {
     text = (options.readFile ?? ((path) => readFileSync(path, "utf8")))(trimmed);
@@ -165,12 +181,13 @@ export type Resolved =
 /**
  * A soldier's kinds: the policy entry's, less `forbidden`, less any kind its delegate roles omit, and less build
  * when `write` is false. A delegate entry never adds a kind. Where it allows one the policy doesn't, the narrower
- * rule holds and a note names both files.
+ * rule holds and a note names both files: the delegate file and the policy's `source` (M2-AC13).
  */
 export function resolveSoldier(
   policy: Policy,
   soldier: { readonly key: string; readonly cli: string; readonly model?: string },
   delegate: DelegateEntry,
+  source: PolicySource,
 ): Resolved {
   const match = matchSoldier(policy, soldier.cli, soldier.model);
   if (!match.ok) return match;
@@ -180,17 +197,17 @@ export function resolveSoldier(
   const kinds = match.kinds.filter(delegateAllows);
 
   const notes: string[] = [];
-  const source = describeEntry(match.entry);
+  const entryName = `${describeEntry(match.entry)} (${source})`;
   for (const kind of KINDS) {
     const allows = kind === "build" ? delegate.write && !forbidden.has(kind) : delegateAllows(kind);
     if (allows && !match.kinds.includes(kind)) {
-      notes.push(`${soldier.key}: orchestratorDelegate.md allows ${kind}, but the ${source} doesn't, so the policy holds and it takes no ${kind}`);
+      notes.push(`${soldier.key}: orchestratorDelegate.md allows ${kind}, but the ${entryName} doesn't, so the policy holds and it takes no ${kind}`);
     }
   }
   const policyBuilds = match.kinds.includes("build");
   if (policyBuilds && !kinds.includes("build")) {
     const why = !delegate.write ? "write: false" : forbidden.has("build") ? "build forbidden" : "no build role";
-    notes.push(`${soldier.key}: the ${source} gives it build, but orchestratorDelegate.md says ${why}, so it is read-only`);
+    notes.push(`${soldier.key}: the ${entryName} gives it build, but orchestratorDelegate.md says ${why}, so it is read-only`);
   }
   const readOnly = !kinds.includes("build");
   return { ok: true, entry: match.entry, kinds, readOnly, readOnlyBy: readOnly ? (policyBuilds ? "delegate" : "policy") : undefined, notes };
