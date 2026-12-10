@@ -81,6 +81,10 @@ export class GrokChannel extends AcpChannel implements NativeChannel {
     return object(init.agentCapabilities)?.loadSession === true;
   }
 
+  protected turnUsage(answer: Frame): TurnUsage | undefined {
+    return grokTurnUsage(answer._meta, this.model);
+  }
+
   /** The soldier's model, through the session's own `model` config option where grok lists one; a refusal is said, not fatal. */
   protected async afterSession(answer: Frame): Promise<void> {
     const options = Array.isArray(answer.configOptions) ? answer.configOptions.map(object) : [];
@@ -96,86 +100,6 @@ export class GrokChannel extends AcpChannel implements NativeChannel {
     } catch (error) {
       this.emit("error", { kind: "other", message: `grok runs model ${current ?? "(unknown)"}, and refused ${this.options.model}: ${error instanceof Error ? error.message : String(error)}` } satisfies NativeError);
     }
-  }
-
-  /** ACP `session/update`: what grok streams during a turn. Events before the prompt's answer belong to the turn, a stopped one too. */
-  protected update(params: Frame): void {
-    const turn = this.current;
-    const update = object(params.update);
-    const kind = string(update?.sessionUpdate);
-    if (!turn?.prompted || !update || string(params.sessionId) !== this.sessionId) return;
-    if (kind === "agent_message_chunk") {
-      const text = string(object(update.content)?.text) ?? "";
-      turn.text += text;
-      if (text) this.emit("text", text);
-    } else if (kind === "agent_thought_chunk") this.emit("thinking", string(object(update.content)?.text) ?? "");
-    else if (kind === "tool_call") this.emit("tool_call", update);
-    else if (kind === "tool_call_update") this.emit("tool_result", update);
-    else if (kind === "usage_update") {
-      turn.contextTokens = number(update.used) ?? turn.contextTokens;
-      this.emit("usage", { scope: "main", contextTokens: turn.contextTokens, ...(number(update.size) === undefined ? {} : { contextWindow: number(update.size) }), raw: update });
-    }
-  }
-
-  /** CH-4, CH-10: the answer to `session/prompt` ends the turn, a stopped one too; its stop reason says how. */
-  private completed(turn: PendingTurn, answer: Frame): void {
-    const stopReason = string(answer.stopReason);
-    const usage = grokTurnUsage(answer._meta, this.model);
-    if (usage) this.emit("usage", { scope: "turn", ...usage });
-    const base = { text: turn.text, sessionId: this.sessionId, contextTokens: turn.contextTokens, usage };
-    const result: TurnResult = stopReason === "end_turn" || stopReason === "refusal"
-      ? { status: "completed", refusal: stopReason === "refusal", ...base }
-      // A cancelled turn the owner did not stop was cancelled by grok, as when the owner rejects a permission (probe P-15).
-      : stopReason === "cancelled"
-        ? { status: "interrupted", refusal: false, ...base }
-        : { status: "failed", refusal: false, ...base, error: { kind: "other", message: `grok ended the turn with stop reason ${stopReason ?? "(none)"}` } };
-    this.finish(result);
-  }
-
-  /** CH-6: a request still open when its turn ends is closed then, and no answer is sent for it afterwards. */
-  private closeApprovals(reason: string): void {
-    for (const requestId of this.approvals.keys()) this.emit("raw", { type: "approval_closed", request_id: requestId, reason });
-    this.approvals.clear();
-  }
-
-  /** CH-6, M2-AC7: a stop or a shutdown answers each open request with ACP's `cancelled` outcome; nothing is approved. */
-  private cancelApprovals(reason: string): void {
-    for (const id of this.approvals.values()) void this.write({ jsonrpc: "2.0", id, result: CANCELLED_OUTCOME }, true).catch(() => undefined);
-    this.closeApprovals(reason);
-  }
-
-  private finish(result: TurnResult): void {
-    const turn = this.current;
-    if (!turn) return;
-    this.current = undefined;
-    clearTimeout(this.stopTimer);
-    this.stopTimer = undefined;
-    this.closeApprovals("turn ended");
-    this.emit("turn_end", result);
-    turn.resolve(result);
-  }
-
-  send(text: string): Promise<TurnResult> {
-    if (this.current) return Promise.reject(new Error("grok already has a running turn"));
-    if (this.closed) return Promise.resolve({ status: "interrupted", text: "", refusal: false, sessionId: this.sessionId, error: this.reason });
-    return new Promise((resolve) => {
-      const turn: PendingTurn = { resolve, text: "", prompted: false, stopped: false };
-      this.current = turn;
-      void this.ready.then(async () => {
-        if (this.current !== turn || this.closed) return;
-        // Stopped before the prompt went out: grok never sees it.
-        if (turn.stopped) { this.finish({ status: "interrupted", text: "", refusal: false, sessionId: this.sessionId }); return; }
-        turn.prompted = true;
-        const answer = await this.request("session/prompt", { sessionId: this.sessionId, prompt: [{ type: "text", text }] }, false);
-        if (this.current === turn && !this.closed) this.completed(turn, answer);
-      }).catch((error: unknown) => {
-        if (this.current !== turn || this.closed) return;
-        const rpcError = (error as { rpcError?: unknown }).rpcError;
-        // grok refused or failed this prompt and the session is still open; anything else is a lost connection.
-        if (rpcError) this.finish({ status: turn.stopped ? "interrupted" : "failed", text: turn.text, refusal: false, sessionId: this.sessionId, contextTokens: turn.contextTokens, error: grokNativeError(rpcError) });
-        else void this.failTransport(error instanceof Error ? error.message : String(error));
-      });
-    });
   }
 
   protected async write(frame: Frame, evenClosing = false): Promise<void> {

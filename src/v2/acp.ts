@@ -1,7 +1,7 @@
 import { isAbsolute } from "node:path";
 import type { Readable } from "node:stream";
 import { StringDecoder } from "node:string_decoder";
-import type { ChannelEvent, ChannelOptions, NativeError, TurnResult } from "./channel.js";
+import type { ChannelEvent, ChannelOptions, NativeError, TurnResult, TurnUsage } from "./channel.js";
 import type { Identity } from "./contain/trees.js";
 import type { TreeListing } from "./contain/windows.js";
 import { redact } from "./logs.js";
@@ -147,7 +147,8 @@ export abstract class AcpChannel {
   /** The vendor's own settings once the session is open, before any prompt (a model, a mode). */
   protected afterSession(_answer: Frame): Promise<void> { return Promise.resolve(); }
   protected abstract request(method: string, params: Frame, timeoutMs?: number | false): Promise<Frame>;
-  protected abstract update(params: Frame): void;
+  /** Section 5.1: a turn's figures from its `session/prompt` answer, one report per turn; none is "not reported". */
+  protected abstract turnUsage(answer: Frame): TurnUsage | undefined;
   protected abstract write(frame: Frame, evenClosing?: boolean): Promise<void>;
   protected abstract failTransport(message: string, kind?: NativeError["kind"]): Promise<void>;
 
@@ -308,5 +309,85 @@ export abstract class AcpChannel {
     }
     // No file system or terminal was offered: the agent is told so rather than left waiting.
     void this.write({ jsonrpc: "2.0", id: frame.id, error: { code: -32601, message: `Shadow Army does not handle ${method}` } }).catch(() => undefined);
+  }
+
+  /** ACP `session/update`: what the agent streams during a turn. Events before the prompt's answer belong to the turn, a stopped one too. */
+  protected update(params: Frame): void {
+    const turn = this.current;
+    const update = object(params.update);
+    const kind = string(update?.sessionUpdate);
+    if (!turn?.prompted || !update || string(params.sessionId) !== this.sessionId) return;
+    if (kind === "agent_message_chunk") {
+      const text = string(object(update.content)?.text) ?? "";
+      turn.text += text;
+      if (text) this.emit("text", text);
+    } else if (kind === "agent_thought_chunk") this.emit("thinking", string(object(update.content)?.text) ?? "");
+    else if (kind === "tool_call") this.emit("tool_call", update);
+    else if (kind === "tool_call_update") this.emit("tool_result", update);
+    else if (kind === "usage_update") {
+      turn.contextTokens = number(update.used) ?? turn.contextTokens;
+      this.emit("usage", { scope: "main", contextTokens: turn.contextTokens, ...(number(update.size) === undefined ? {} : { contextWindow: number(update.size) }), raw: update });
+    }
+  }
+
+  /** CH-4, CH-10: the answer to `session/prompt` ends the turn, a stopped one too; its stop reason says how. */
+  protected completed(turn: PendingTurn, answer: Frame): void {
+    const stopReason = string(answer.stopReason);
+    const usage = this.turnUsage(answer);
+    if (usage) this.emit("usage", { scope: "turn", ...usage });
+    const base = { text: turn.text, sessionId: this.sessionId, contextTokens: turn.contextTokens, usage };
+    const result: TurnResult = stopReason === "end_turn" || stopReason === "refusal"
+      ? { status: "completed", refusal: stopReason === "refusal", ...base }
+      // A cancelled turn the owner did not stop was cancelled by the agent, as when the owner rejects a permission (grok, probe P-15).
+      : stopReason === "cancelled"
+        ? { status: "interrupted", refusal: false, ...base }
+        : { status: "failed", refusal: false, ...base, error: { kind: "other", message: `${this.vendor.cli} ended the turn with stop reason ${stopReason ?? "(none)"}` } };
+    this.finish(result);
+  }
+
+  /** CH-6: a request still open when its turn ends is closed then, and no answer is sent for it afterwards. */
+  protected closeApprovals(reason: string): void {
+    for (const requestId of this.approvals.keys()) this.emit("raw", { type: "approval_closed", request_id: requestId, reason });
+    this.approvals.clear();
+  }
+
+  /** CH-6, M2-AC7: a stop or a shutdown answers each open request with ACP's `cancelled` outcome; nothing is approved. */
+  protected cancelApprovals(reason: string): void {
+    for (const id of this.approvals.values()) void this.write({ jsonrpc: "2.0", id, result: CANCELLED_OUTCOME }, true).catch(() => undefined);
+    this.closeApprovals(reason);
+  }
+
+  protected finish(result: TurnResult): void {
+    const turn = this.current;
+    if (!turn) return;
+    this.current = undefined;
+    clearTimeout(this.stopTimer);
+    this.stopTimer = undefined;
+    this.closeApprovals("turn ended");
+    this.emit("turn_end", result);
+    turn.resolve(result);
+  }
+
+  send(text: string): Promise<TurnResult> {
+    if (this.current) return Promise.reject(new Error(`${this.vendor.cli} already has a running turn`));
+    if (this.closed) return Promise.resolve({ status: "interrupted", text: "", refusal: false, sessionId: this.sessionId, error: this.reason });
+    return new Promise((resolve) => {
+      const turn: PendingTurn = { resolve, text: "", prompted: false, stopped: false };
+      this.current = turn;
+      void this.ready.then(async () => {
+        if (this.current !== turn || this.closed) return;
+        // Stopped before the prompt went out: the agent never sees it.
+        if (turn.stopped) { this.finish({ status: "interrupted", text: "", refusal: false, sessionId: this.sessionId }); return; }
+        turn.prompted = true;
+        const answer = await this.request("session/prompt", { sessionId: this.sessionId, prompt: [{ type: "text", text }] }, false);
+        if (this.current === turn && !this.closed) this.completed(turn, answer);
+      }).catch((error: unknown) => {
+        if (this.current !== turn || this.closed) return;
+        const rpcError = (error as { rpcError?: unknown }).rpcError;
+        // The agent refused or failed this prompt and the session is still open; anything else is a lost connection.
+        if (rpcError) this.finish({ status: turn.stopped ? "interrupted" : "failed", text: turn.text, refusal: false, sessionId: this.sessionId, contextTokens: turn.contextTokens, error: acpNativeError(this.vendor.cli, rpcError) });
+        else void this.failTransport(error instanceof Error ? error.message : String(error));
+      });
+    });
   }
 }
