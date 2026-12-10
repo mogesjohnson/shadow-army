@@ -28,7 +28,9 @@ import { buildRoster, RosterError } from "../core/roster.js";
 import { parseConfig } from "../core/config.js";
 import { parseDelegateV2 } from "../core/delegate.js";
 import { parseAgentRules, RulesError } from "../core/rules.js";
-import { TrustStoreUnsafe, isAccepted, mcpServers, normalizeCommonDir, observe, readPolicyFiles, readRecord, accept, sha256, untrustedFiles, type PolicyFile, type PolicyFileRead, type TrustRecord, type Untrusted } from "./trust.js";
+import { policyTrust, type PolicySoldier, type PolicyTrust } from "./policyTrust.js";
+import { SOLDIER_POLICY } from "./trustRows.js";
+import { TrustStoreUnsafe, isAccepted, mcpServers, normalizeCommonDir, observe, readPolicyFiles, readRecord, accept, sha256, untrustedFiles, type PolicyFile, type PolicyFileRead, type TrustName, type TrustRecord, type Untrusted } from "./trust.js";
 import type { TrustAnswer, TrustRow } from "./cli.js";
 
 /** ARM-7: the reason a use gets while any policy file is untrusted. */
@@ -40,9 +42,9 @@ export class TrustNeeded extends Error {
 /** F6: a restart's gate that could not run (the trust store unreadable, unsafe or busy): held for the next use, never down. */
 class GateFailed extends Error {}
 /** The card as shown (C4): its identity, rows and the hashes an acceptance must name, fixed when it is made. */
-interface TrustCard { id: string; print: string; folder: boolean; shown: Untrusted[]; current: { name: PolicyFile; hash: string }[]; hashes: string[]; rows: TrustRow[] }
+interface TrustCard { id: string; print: string; folder: boolean; shown: Untrusted[]; current: { name: TrustName; hash: string }[]; hashes: string[]; rows: TrustRow[] }
 /** A gate's outcome: the record and the bytes it checked, and the roster parsed from those same bytes (C1). */
-interface Trusted { commonDir: string; record: TrustRecord | null; files: PolicyFileRead[]; roster: Roster; names: ReadonlyMap<string, string> }
+interface Trusted { commonDir: string; record: TrustRecord | null; files: PolicyFileRead[]; policy: PolicyTrust; roster: Roster; names: ReadonlyMap<string, string> }
 
 /** A shipped copy, read only for a policy file the folder doesn't have: it needs no trust (ARM-7). */
 const shipped = (name: string): string => { try { return readFileSync(new URL(`../../${name}`, import.meta.url), "utf8"); } catch { return ""; } };
@@ -916,32 +918,47 @@ export class PostOffice {
       if (error instanceof TrustStoreUnsafe) throw new Error(`nothing was started: the trust store can't be trusted, so no file counts as accepted: ${error.message}`);
       throw error;
     });
-    const untrusted = untrustedFiles(record, worktree, files);
-    if (untrusted.length) throw this.raiseCard(record, untrusted, files);
+    // ARM-9: the soldier policy loaded at start is one more item of the one card, beside the folder's files.
+    const policy = policyTrust(record, worktree, this.policy, this.policySoldiers(files));
+    const untrusted = [...untrustedFiles(record, worktree, files), ...policy.untrusted];
+    if (untrusted.length) throw this.raiseCard(record, untrusted, files, undefined, undefined, policy);
     // F7: a card whose gate now passes accepts nothing more: the folder's once its files are accepted (or put back), a
     // checkout's `.mcp.json` once its bytes were accepted elsewhere.
     const card = this.card;
     if (card && (card.folder || card.shown.every((file) => !!file.hash && isAccepted(record, file.name, file.hash)))) { this.card = undefined; this.cardSoldiers = []; }
     const loaded = this.options.roster ? { roster: this.roster, names: this.names } : rosterFromFiles(files);
     const listed = record?.worktrees[worktree] ?? {};
-    if (files.some((file) => listed[file.name] !== file.hash)) {
-      const seen = await observe(deps, { commonDir, worktree, current: files.map(({ name, hash }) => ({ name, hash })) });
+    const present = [...files.map(({ name, hash }) => ({ name, hash })), ...policy.current];
+    if (present.some((file) => listed[file.name] !== file.hash)) {
+      const seen = await observe(deps, { commonDir, worktree, current: present });
       if (!seen.ok) throw new Error(`the trust record could not be updated, so nothing was started: ${seen.reason}`);
     }
     this.roster = loaded.roster;
     this.names = loaded.names;
-    return { commonDir, record, files, ...loaded };
+    return { commonDir, record, files, policy, ...loaded };
+  }
+
+  /**
+   * Every soldier `shadow.config.json` names, for the policy row's `changes` (ARM-9). Read leniently, from the bytes the
+   * gate already hashed: a config that doesn't parse names none here, and its own error comes after the card is accepted.
+   */
+  private policySoldiers(files: readonly PolicyFileRead[]): PolicySoldier[] {
+    if (this.options.roster) return [...this.roster.soldiers.values()].map(({ key, cli, model }) => ({ key, cli, model }));
+    const config = files.find((file) => file.name === "shadow.config.json");
+    try { return Object.entries(parseConfig(config ? config.bytes.toString("utf8") : shipped("shadow.config.json")).soldiers).map(([key, one]) => ({ key, cli: one.cli, model: one.model })); } catch { return []; }
   }
 
   /**
    * ARM-7 (C4): the folder's one card. Each file with its full hash (a gone one's last trusted), the soldiers set above
    * supervised and the servers. A card with the same content keeps its identity, so two uses that meet it share one.
    */
-  private raiseCard(record: TrustRecord | null, untrusted: Untrusted[], current: PolicyFileRead[], soldier?: string, mcp?: Buffer): TrustNeeded {
+  private raiseCard(record: TrustRecord | null, untrusted: Untrusted[], current: PolicyFileRead[], soldier?: string, mcp?: Buffer, policy?: PolicyTrust): TrustNeeded {
     const last = record?.worktrees[slashKey(this.root)] ?? {};
     const shown = untrusted.map((file) => ({ ...file, hash: file.hash ?? last[file.name] ?? null }));
     // Review 230 C3: the soldier is not part of the card's print, so every use meeting the same bytes shares one identity.
-    const rows: TrustRow[] = shown.map((file) => ({ kind: "file", name: file.name, state: file.status, hash: file.hash ?? "" }));
+    // The soldier policy's row comes from `policyTrust`, with its source and changes; it is never named for a soldier.
+    const rows: TrustRow[] = shown.filter((file) => file.name !== SOLDIER_POLICY).map((file) => ({ kind: "file", name: file.name, state: file.status, hash: file.hash ?? "" }));
+    rows.push(...(policy?.rows ?? []));
     const bytesOf = (name: PolicyFile) => shown.some((file) => file.name === name && file.status !== "gone") ? current.find((file) => file.name === name)?.bytes : undefined;
     const config = soldier ? undefined : bytesOf("shadow.config.json");
     // F10: every server stays counted, but the card lists at most CARD_ROWS of each kind, `full` soldiers and remote servers
@@ -952,9 +969,10 @@ export class PostOffice {
     const clean = (text: string) => String(redact(text, this.secrets));
     if (servers) rows.push(...capped(first(mcpServers(servers), (server) => /^[a-z][a-z0-9+.-]*:\/\//i.test(server.target)).map((server) => ({ kind: "server" as const, file: ".mcp.json", name: clean(server.name), target: clean(server.target) })),
       (count) => ({ kind: "server", file: ".mcp.json", name: `+${count} more`, target: "see .mcp.json; its hash covers them" })));
-    const fixed = { shown, current: current.map(({ name, hash }) => ({ name, hash })), hashes: rows.flatMap((row) => row.kind === "file" ? [row.hash] : []), rows };
+    const fixed = { shown, current: [...current.map(({ name, hash }) => ({ name, hash })), ...(policy?.current ?? [])], hashes: rows.flatMap((row) => row.kind === "file" ? [row.hash] : []), rows };
     const print = JSON.stringify(fixed);
-    const named = (list: TrustRow[]) => soldier ? list.map((row) => row.kind === "file" ? { ...row, soldier } : row) : list;
+    const perSoldier = (row: TrustRow) => row.kind === "file" && row.name !== SOLDIER_POLICY;
+    const named = (list: TrustRow[]) => soldier ? list.map((row) => perSoldier(row) ? { ...row, soldier } : row) : list;
     const fresh = this.card?.print !== print;
     if (fresh) { this.card = Object.freeze({ id: randomUUID(), print, folder: !soldier, ...fixed }); this.cardSoldiers = []; }
     const shownCard = this.card!;
@@ -964,7 +982,7 @@ export class PostOffice {
     // with one file row per soldier, so a reader of the log sees every soldier the one acceptance covers.
     if (fresh || joined) {
       const who = this.cardSoldiers;
-      const shownRows = who.length > 1 ? rows.flatMap((row): TrustRow[] => row.kind === "file" ? who.map((one) => ({ ...row, soldier: one })) : [row]) : named(rows);
+      const shownRows = who.length > 1 ? rows.flatMap((row): TrustRow[] => perSoldier(row) ? who.map((one) => ({ ...row, soldier: one })) : [row]) : named(rows);
       this.record({ type: "trust_card", data: { card: shownCard.id, rows: shownRows, ...(who.length ? { soldiers: [...who] } : {}), line: TRUST_WAIT } });
     }
     return new TrustNeeded({ trust: { card: shownCard.id, rows: named(shownCard.rows) } });
@@ -1000,7 +1018,7 @@ export class PostOffice {
   /** ARM-7: a session's own `.mcp.json` that no working tree accepted raises the card, named for the soldier. */
   private mcpCard(key: string, policy: Trusted, bytes: Buffer): TrustNeeded {
     const status = policy.record?.accepted[".mcp.json"]?.length ? "changed" : "new";
-    return this.raiseCard(policy.record, [{ name: ".mcp.json", status, hash: sha256(bytes) }], policy.files, this.names.get(key) ?? shadowName(key), bytes);
+    return this.raiseCard(policy.record, [{ name: ".mcp.json", status, hash: sha256(bytes) }], policy.files, this.names.get(key) ?? shadowName(key), bytes, policy.policy);
   }
 
   /**
