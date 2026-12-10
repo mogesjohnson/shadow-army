@@ -8,8 +8,10 @@ import { makeRoster } from "../core/roster.testutil.js";
 import { makeRepo } from "../workspace/testRepo.testutil.js";
 import type { ChannelEvent, ChannelOptions } from "./channel.js";
 import { ClaudeChannel } from "./claude.js";
+import { CodexChannel } from "./codex.js";
+import { GrokChannel } from "./grok.js";
 import { credential, until } from "./fixture-main.testutil.js";
-import { PostOffice } from "./postOffice.js";
+import { PostOffice, soldierEnvironment } from "./postOffice.js";
 import { offices, repos, useOfficeHooks } from "./postOffice.testutil.js";
 import { windowsOnly } from "./windowsOnly.testutil.js";
 
@@ -144,6 +146,68 @@ describe("vendor files stay whole (M2-AC15)", () => {
     expect(runs.filter((run) => !run.args.includes("--version")).map((run) => run.cwd)).toHaveLength(2);
     expectNotRedirected(runs);
     expect(launched.every((options) => !Object.keys((options as ChannelOptions & { env?: NodeJS.ProcessEnv }).env ?? {}).some((key) => key.toUpperCase() === "SHADOW_POLICY"))).toBe(true);
+  }, 60_000);
+
+  // The post office opens only claude soldiers in M1 (`codex live channels are not implemented`), so the other two channels are driven on
+  // their own, with the environment the post office gives every channel (`soldierEnvironment`). Their fakes are real processes
+  // that answer the vendor's protocol: a prompt "hold" stays open until the stop.
+  const CODEX_FAKE = `import { createInterface } from "node:readline";
+const send = (frame) => process.stdout.write(JSON.stringify(frame) + "\\n");
+const thread = "01a24852-b536-7a52-8109-8f4b03de8412";
+let turns = 0, open;
+for await (const line of createInterface({ input: process.stdin })) {
+  const frame = JSON.parse(line);
+  if (frame.method === "initialize") send({ id: frame.id, result: { userAgent: "shadow_army/0.172.0 (fake)" } });
+  else if (frame.method === "thread/start") send({ id: frame.id, result: { thread: { id: thread, cliVersion: "0.172.0" }, model: frame.params.model } });
+  else if (frame.method === "turn/start") {
+    const id = "turn-" + ++turns;
+    send({ id: frame.id, result: { turn: { id, items: [], status: "inProgress", error: null } } });
+    if (frame.params.input[0].text === "hold") { open = id; send({ method: "item/agentMessage/delta", params: { threadId: thread, turnId: id, itemId: "m", delta: "holding" } }); }
+    else send({ method: "turn/completed", params: { threadId: thread, turn: { id, items: [], status: "completed", error: null } } });
+  } else if (frame.method === "turn/interrupt") {
+    send({ id: frame.id, result: {} });
+    if (open) send({ method: "turn/completed", params: { threadId: thread, turn: { id: open, items: [], status: "interrupted", error: null } } });
+    open = undefined;
+  }
+}
+`;
+  const GROK_FAKE = `import { createInterface } from "node:readline";
+const send = (frame) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...frame }) + "\\n");
+const session = "01a183c7-5b2e-7c30-ac1e-13815a77a3eb";
+let open;
+for await (const line of createInterface({ input: process.stdin })) {
+  const frame = JSON.parse(line);
+  if (frame.method === "initialize") send({ id: frame.id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true }, authMethods: [], _meta: { agentVersion: "1.0.106" } } });
+  else if (frame.method === "session/new") send({ id: frame.id, result: { sessionId: session, models: null, configOptions: [{ id: "model", currentValue: "grok-test" }] } });
+  else if (frame.method === "session/set_config_option") send({ id: frame.id, result: {} });
+  else if (frame.method === "session/prompt") {
+    if (frame.params.prompt[0].text === "hold") { open = frame.id; send({ method: "session/update", params: { sessionId: session, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "holding" } } } }); }
+    else send({ id: frame.id, result: { stopReason: "end_turn" } });
+  } else if (frame.method === "session/cancel" && open !== undefined) { send({ id: open, result: { stopReason: "cancelled" } }); open = undefined; }
+}
+`;
+  const channels = [
+    { cli: "codex", fake: CODEX_FAKE, make: (options: ChannelOptions & { command: { file: string; args: string[] } }) => new CodexChannel(options) },
+    { cli: "grok", fake: GROK_FAKE, make: (options: ChannelOptions & { command: { file: string; args: string[] } }) => new GrokChannel(options) },
+  ];
+  windowsOnly.each(channels)("leaves every $cli file in the home as it was after starting, messaging, stopping and closing the channel", async ({ cli, fake, make }) => {
+    const log = join(scratch("vendor-log-"), `${cli}.jsonl`);
+    const script = join(scratch(`vendor-${cli}-`), `${cli}-fake.mjs`);
+    writeFileSync(script, fake);
+    const events: ChannelEvent[] = [];
+    const repo = makeRepo(); repos.push(repo);
+    const channel = make({ cwd: repo.dir, model: cli === "grok" ? "grok-test" : "gpt-test", instructions: "Standing instructions.", env: soldierEnvironment(), onEvent: (event) => events.push(event),
+      command: { file: process.execPath, args: [recorder(log, pathToFileURL(script).href)] } } as never);
+    expect((await channel.send("hello")).status).toBe("completed");
+    const stopped = channel.send("hold");
+    await until(() => events.some((event) => event.type === "text" && event.data === "holding"));
+    await channel.interrupt();
+    expect((await stopped).status).toBe("interrupted");
+    await channel.close();
+    expect(hashes(home)).toEqual(before);
+    const runs = observed(log);
+    expectNotRedirected(runs);
+    expect(runs[0]!.args).toContain(cli === "codex" ? "app-server" : "stdio");
   }, 60_000);
 
   it("notices a change: an untouched copy matches, and a file rewritten, one added or removed, and a folder added or removed each differ", () => {
