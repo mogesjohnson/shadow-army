@@ -474,3 +474,119 @@ export class CodexChannel implements NativeChannel {
     turn.resolve(result);
   }
 
+  send(text: string): Promise<TurnResult> {
+    if (this.current) return Promise.reject(new Error("codex already has a running turn"));
+    if (this.closed) return Promise.resolve({ status: "interrupted", text: "", refusal: false, sessionId: this.threadId, error: this.reason });
+    return new Promise((resolve) => {
+      let setId!: (id: string | undefined) => void;
+      const idKnown = new Promise<string | undefined>((done) => { setId = done; });
+      const turn: PendingTurn = { resolve, idKnown, setId: (id) => { if (id !== undefined) turn.id ??= id; setId(id); }, messages: new Map(), streamed: new Set(), stopped: false, lasts: [] };
+      this.current = turn;
+      void this.ready.then(async () => {
+        if (this.current !== turn || this.closed) return;
+        turn.baseline = this.lastTotal;
+        const answer = await this.request("turn/start", { threadId: this.threadId, input: [{ type: "text", text, text_elements: [] }] });
+        const id = string(object(answer.turn)?.id);
+        if (id) turn.setId(id);
+      }).catch((error: unknown) => {
+        if (this.current !== turn || this.closed) return;
+        const message = error instanceof Error ? error.message : String(error);
+        // codex refused this turn and the session is still open; anything else is a lost connection.
+        if ((error as { rpcError?: unknown }).rpcError) this.finish({ status: "failed", text: "", refusal: false, sessionId: this.threadId, error: { kind: "other", message } });
+        else void this.failTransport(message);
+      });
+    });
+  }
+
+  private async write(frame: Frame): Promise<void> {
+    if (this.closed) throw new Error(this.reason.message);
+    const child = await this.process;
+    await new Promise<void>((resolve, reject) => child.stdin.write(`${JSON.stringify(frame)}\n`, (error) => error ? reject(error) : resolve()));
+  }
+
+  private request(method: string, params: Frame): Promise<Frame> {
+    const id = this.nextId++;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => { this.requests.delete(String(id)); reject(new Error(`codex ${method} request timed out`)); }, this.options.requestTimeoutMs ?? REQUEST_TIMEOUT_MS);
+      timer.unref();
+      this.requests.set(String(id), { resolve, reject, timer });
+      void this.write({ id, method, params }).catch((error: unknown) => {
+        clearTimeout(timer); this.requests.delete(String(id)); reject(error instanceof Error ? error : new Error(String(error)));
+      });
+    });
+  }
+
+  /**
+   * CH-10: codex's own `turn/interrupt`; the session stays open. The turn has stopped only at its `turn/completed`, and what
+   * comes before that is still the stopped turn's. Its open requests close now, approving nothing (CH-6); codex clears them
+   * with `serverRequest/resolved`. A turn not ended 30 s after the stop, on the monotonic clock, takes the process tree's end,
+   * and the closed event names the thread to resume (CH-9).
+   */
+  async interrupt(): Promise<void> {
+    await this.ready.catch(() => undefined);
+    const turn = this.current;
+    if (this.closed || !turn || turn.stopped) return;
+    turn.stopped = true;
+    this.closeApprovals("stopped");
+    this.stopTimer = setTimeout(() => { if (this.current === turn) void this.failTransport("codex did not end the turn within 30 seconds of stop"); }, this.options.interruptTimeoutMs ?? 30_000);
+    this.stopTimer.unref();
+    const turnId = turn.id ?? await turn.idKnown;
+    if (this.current !== turn || this.closed || turnId === undefined) return;
+    // A refused interrupt (the turn had just finished) is recorded; the turn's end event, or the fallback, still ends it.
+    await this.request("turn/interrupt", { threadId: this.threadId, turnId }).catch((error: unknown) => {
+      if (!this.closed) this.emit("raw", { type: "interrupt_refused", message: error instanceof Error ? error.message : String(error) });
+    });
+  }
+
+  /** CH-6: the owner's answer goes back unchanged, as the JSON-RPC result of codex's request. */
+  async respondApproval(requestId: string, response: unknown): Promise<void> {
+    const id = this.approvals.get(requestId);
+    if (!this.current || this.current.stopped || id === undefined || this.closed) throw new Error("codex approval request is no longer open");
+    const answer = object(response);
+    if (!answer) throw new Error("codex approval response must be its native result object, such as {\"decision\":\"decline\"}");
+    this.approvals.delete(requestId);
+    await this.write({ id, result: answer });
+  }
+
+  private async failTransport(message: string, drainTerminal = false, kind: NativeError["kind"] = "transport"): Promise<void> {
+    if (this.closed) return;
+    this.reason = { kind, message };
+    this.drainTerminal = drainTerminal;
+    this.emit("error", this.reason);
+    await this.shutdown(false);
+  }
+
+  /** The owner's close: codex gets stdin EOF and its exit grace (PO-7, PO-10). */
+  close(): Promise<void> {
+    return this.shutdown(true);
+  }
+
+  private shutdown(grace: boolean): Promise<void> {
+    if (this.closePromise) return this.closePromise;
+    this.closed = true;
+    this.paused = false;
+    this.stdout?.resume(); this.stderr?.resume();
+    clearTimeout(this.stopTimer);
+    this.closeApprovals("closed");
+    for (const pending of this.requests.values()) { clearTimeout(pending.timer); pending.reject(new Error(this.reason.message)); }
+    this.requests.clear();
+    this.closePromise = (async () => {
+      const child = await this.process.catch(() => undefined);
+      let containmentStopped = !this.containmentFailed;
+      try {
+        if (child) { child.stdin.end(); await child.close({ grace }); }
+      } catch (error) {
+        containmentStopped = false;
+        this.reason = { kind: "transport", message: `codex process containment failed: ${error instanceof Error ? error.message : String(error)}` };
+        this.emit("error", this.reason);
+      }
+      this.acceptFrames = false;
+      const turn = this.current;
+      const typed = containmentStopped && turn?.error && turn.error.kind !== "other" && turn.error.kind !== "transport" ? turn.error : undefined;
+      this.finish(containmentStopped && this.closingResult ? this.closingResult : { status: "interrupted", text: turn ? [...turn.messages.values()].filter(Boolean).join("\n\n") : "", refusal: false, sessionId: this.threadId, contextTokens: turn?.contextTokens, usage: turn && this.turnUsage(turn), error: typed ?? this.reason });
+      // CH-9: the thread id is what a restart resumes by.
+      this.emit("closed", { sessionId: this.threadId, reason: this.reason, containmentStopped, refusedStart: this.refusedStart, resumeFailed: this.resumeFailed });
+    })();
+    return this.closePromise;
+  }
+}
