@@ -26,7 +26,7 @@ async function until(check: () => boolean): Promise<void> {
 }
 
 /** Each request the channel sends is answered by the frames the recording has after the same method, ids rewritten; `hold` leaves each prompt to the test. */
-function fakeAgy(name: string, options: Partial<AgyChannelOptions> & { hold?: boolean; noResume?: boolean } = {}) {
+function fakeAgy(name: string, options: Partial<AgyChannelOptions> & { hold?: boolean; noResume?: boolean; noModes?: boolean } = {}) {
   const frames = fixture(name);
   const stdin = new PassThrough(), stdout = new PassThrough(), stderr = new PassThrough();
   const sent: Frame[] = [];
@@ -44,6 +44,7 @@ function fakeAgy(name: string, options: Partial<AgyChannelOptions> & { hold?: bo
       const msg = { ...recorded.msg };
       if (msg.id === recordedId && msg.method === undefined) {
         msg.id = frame.id;
+        if (options.noModes && msg.result?.modes) msg.result = { ...msg.result, modes: undefined };
         if (options.noResume && frame.method === "initialize") msg.result = { ...msg.result, agentCapabilities: { loadSession: true } };
       }
       stdout.write(`${JSON.stringify(msg)}\n`);
@@ -100,6 +101,10 @@ describe("agy ACP channel (CH-5, M2-AC1)", () => {
     const full = fakeAgy("slot", { autonomy: "full" });
     await full.channel.send("hi");
     expect(full.sent.some((frame) => frame.method === "session/set_mode")).toBe(false);
+    // A session that lists no modes: the owner is told, and the turn still runs.
+    const unlisted = fakeAgy("slot", { noModes: true });
+    await unlisted.channel.send("hi");
+    expect(ofType(unlisted.events, "error").map((error) => error.message)).toEqual([expect.stringMatching(/^agy lists no default mode, so it runs in /)]);
   });
 
   it("counts cached reads beside uncached input and thought inside output, and an answer with no usage as not reported", () => {
@@ -146,12 +151,15 @@ describe("agy approvals, stop and resume (CH-6, CH-9, CH-10, M2-AC2, M2-AC6, M2-
     const pending = fake.channel.send("long task");
     await until(() => fake.prompt() !== undefined);
     const first = fake.prompt()!.id;
+    fake.update("usage_update", { used: 0, size: 1048576 });
     fake.emit({ id: 5, method: "session/request_permission", params: { sessionId: fake.sessionId, ...PERMISSION } });
     await until(() => ofType(fake.events, "approval").length > 0);
     await fake.channel.interrupt();
     expect(fake.sent.slice(-2)).toEqual([{ jsonrpc: "2.0", method: "session/cancel", params: { sessionId: fake.sessionId } }, { jsonrpc: "2.0", id: 5, result: CANCELLED_OUTCOME }]);
     fake.emit({ id: first, result: { stopReason: "cancelled", usage: { inputTokens: 16435, outputTokens: 9892, cachedReadTokens: 0, cachedWriteTokens: 0 } } });
-    await expect(pending).resolves.toMatchObject({ status: "interrupted", usage: { inputTokens: 16435, outputTokens: 9892 } });
+    const stopped = await pending;
+    expect(stopped).toMatchObject({ status: "interrupted", usage: { inputTokens: 16435, outputTokens: 9892 } });
+    expect(stopped.contextTokens).toBeUndefined();
     const next = fake.channel.send("what did I ask?");
     await until(() => fake.prompt()!.id !== first);
     expect(fake.prompt()!.params.sessionId).toBe(fake.sessionId);

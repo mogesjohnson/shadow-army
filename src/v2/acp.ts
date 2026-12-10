@@ -152,6 +152,8 @@ export abstract class AcpChannel implements NativeChannel {
   protected afterSession(_answer: Frame): Promise<void> { return Promise.resolve(); }
   /** A `tool_call_update` as the event shows it; a vendor marks what its frames say only in words (agy's hook denials). */
   protected toolResult(update: Frame): unknown { return update; }
+  /** SES-2: the context size a `usage_update` gives, or undefined to keep the last one. */
+  protected contextSize(update: Frame): number | undefined { return number(update.used); }
 
   protected async ended(message: string): Promise<void> {
     if (this.closed) return;
@@ -326,7 +328,7 @@ export abstract class AcpChannel implements NativeChannel {
     else if (kind === "tool_call") this.emit("tool_call", update);
     else if (kind === "tool_call_update") this.emit("tool_result", this.toolResult(update));
     else if (kind === "usage_update") {
-      turn.contextTokens = number(update.used) ?? turn.contextTokens;
+      turn.contextTokens = this.contextSize(update) ?? turn.contextTokens;
       this.emit("usage", { scope: "main", contextTokens: turn.contextTokens, ...(number(update.size) === undefined ? {} : { contextWindow: number(update.size) }), raw: update });
     }
   }

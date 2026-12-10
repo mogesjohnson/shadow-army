@@ -10,7 +10,7 @@ const HOOK_DENIAL = /^tool call denied\b/i;
 /** CH-9: `resumeSessionId` reopens the session with `session/resume`, which does not replay the history. */
 export type AgyChannelOptions = AcpChannelOptions;
 
-/** CH-5, CH-7: `agy acp`; `--dangerously-skip-permissions` only at the owner's `full`, never otherwise. */
+/** CH-5, CH-7: `agy acp`; `--dangerously-skip-permissions` only at the owner's `full` (an `acp` flag in agy 1.5.23's `agy acp --help`; not run live). */
 export function agyArgs(options: Pick<ChannelOptions, "autonomy" | "command">): string[] {
   return [...(options.command?.args ?? []), "acp", ...(options.autonomy === "full" ? ["--dangerously-skip-permissions"] : [])];
 }
@@ -79,9 +79,18 @@ export class AgyChannel extends AcpChannel {
     if (!mode) return;
     const modes = object(answer.modes);
     const listed = Array.isArray(modes?.availableModes) ? modes.availableModes.map((entry) => string(object(entry)?.id)) : [];
-    if (!listed.includes(mode)) { this.emit("raw", { type: "mode_unavailable", requested: mode, running: string(modes?.currentModeId) ?? null }); return; }
+    if (!listed.includes(mode)) {
+      // CH-7: the owner sees both modes; agy's read-only rule never rests on its mode (ARM-9).
+      this.emit("error", { kind: "other", message: `agy lists no ${mode} mode, so it runs in ${string(modes?.currentModeId) ?? "its own mode"}` } satisfies NativeError);
+      return;
+    }
     await this.request("session/set_mode", { sessionId: this.sessionId, modeId: mode });
     this.emit("raw", { type: "mode_set", mode });
+  }
+
+  /** SES-2: agy opens each turn with `used: 0`, which is not a context size; the last real one is kept. */
+  protected contextSize(update: Frame): number | undefined {
+    return number(update.used) || undefined;
   }
 
   /** CH-6: a hook's refusal arrives as a failed tool call; it is shown word for word, redacted, and marked denied. */
