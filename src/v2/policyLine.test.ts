@@ -25,6 +25,13 @@ describe("boundPolicyLine (review 272 C1, C2)", () => {
     expect(line).toContain("open '…/policy.json')");
     expect(line.endsWith("no soldier starts until it is fixed and the post office starts again")).toBe(true);
   });
+  it("keeps the reason when the source path ends in a separator, or the error names no path (EISDIR)", () => {
+    const dir = "C:\\Users\\jsmith\\OneDrive - Contoso (work)\\Documents\\shadow army\\policies\\team-a\\archive\\";
+    const line = boundPolicyLine(`soldier policy (${dir}): cannot be read (EISDIR: illegal operation on a directory, read); ${DECISION}`);
+    expect(line.length).toBeLessThanOrEqual(POLICY_LINE_MAX);
+    expect(line).toContain("cannot be read (EISDIR");
+    expect(line.endsWith(DECISION)).toBe(true);
+  });
   it("leaves a source path that fits whole", () => {
     const line = boundPolicyLine("soldier policy (C:\\a (b)\\policy.json): cannot be read (ENOENT); no soldier starts");
     expect(line).toBe("soldier policy (C:\\a (b)\\policy.json): cannot be read (ENOENT); no soldier starts");

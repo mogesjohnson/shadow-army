@@ -12,7 +12,7 @@ const SOURCE = /^soldier policy \((.+?)\): /;
 /** Review 276 C5: the source path, wherever the line repeats it (a missing-file error names it twice), by its file name only. */
 function shortenSource(line: string): string {
   const source = SOURCE.exec(line)?.[1];
-  const name = source && /[\\/]([^\\/]+)$/.exec(source)?.[1];
+  const name = source && /[\\/]([^\\/]+)[\\/]*$/.exec(source)?.[1];
   return source && name ? line.split(source).join(`…/${name}`) : line;
 }
 
