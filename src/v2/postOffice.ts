@@ -17,6 +17,8 @@ import { beginTurn, discardWrites, findWrites, FOLDER_FILE, openSnapshot, realis
 import { platformInspect } from "./winAcl.js";
 import type { ChannelEvent, ChannelFactory, NativeChannel, RetryNotice, TurnResult, WriteOutcome } from "./channel.js";
 import { ClaudeChannel } from "./claude.js";
+import { CodexChannel } from "./codex.js";
+import { GrokChannel } from "./grok.js";
 import { buildStandingInstructions, InstructionsTooLargeError, MAX_INSTRUCTION_TOKENS } from "./instructions.js";
 import { redact, REDACTED, SessionLogs } from "./logs.js";
 import { compareStart, containmentFailedMessage, DownSoldiers, holdGuardOpen, parseTreeLine, readTrees, stillRunning, TreeRecord, treesDir, windowsIdentity, type Identity, type Leftover, type ProcessOps } from "./contain/trees.js";
@@ -130,6 +132,10 @@ export interface OfficeOptions {
   /** Soldier key to shadow name, for a supplied `roster`, checked like configured names. Default: each soldier's default name. A loaded roster brings its own. */
   names?: ReadonlyMap<string, string>;
   channelFactory?: ChannelFactory;
+  /** CH-3: how a codex soldier's channel is made; tests pass one over a fake app-server. Default: `CodexChannel`. */
+  codexFactory?: ChannelFactory;
+  /** CH-4: how a grok soldier's channel is made; tests pass one over a fake agent. Default: `GrokChannel`. */
+  grokFactory?: ChannelFactory;
   onEvent?: (event: OfficeEvent) => void;
   /** Waits before the first, second and third automatic restart (PO-1: 1, 5 and 30 seconds). */
   restartDelaysMs?: readonly number[];
@@ -145,6 +151,12 @@ export interface OfficeOptions {
   trustHome?: string;
   /** ARM-9: the soldier policy as loaded; tests pass their own. Default: read once from `SHADOW_POLICY` at construction. */
   policy?: PolicyLoad;
+}
+
+/** Why a CLI has no live channel yet, or undefined for one that has: claude, codex (CH-3) and grok (CH-4). agy waits on S-13. */
+function unopened(cli: string): string | undefined {
+  if (cli === "claude" || cli === "codex" || cli === "grok") return undefined;
+  return cli === "agy" ? "agy has no live channel yet (its adapter is on hold behind S-13), so it can't start" : `${cli} has no live channel, so it can't start`;
 }
 
 /** The channel's options with `env`, which the default `ClaudeChannel` launches from. */
@@ -411,6 +423,7 @@ export class PostOffice {
   readonly downSoldiers = new DownSoldiers();
   private readonly opening = new Map<string, Promise<Session>>();
   private readonly factory: ChannelFactory;
+  private readonly vendorFactories: Readonly<Record<"codex" | "grok", ChannelFactory>>;
   private closed = false;
   private closePromise?: Promise<void>;
   /** PO-7: the event writer's backlog is full, so soldiers' output stays unread; a channel started meanwhile starts paused. */
@@ -488,6 +501,7 @@ export class PostOffice {
     this.roster = options.roster ?? EMPTY_ROSTER;
     this.names = options.roster ? resolveShadowNames([...options.roster.soldiers.keys()], options.names ? Object.fromEntries(options.names) : {}) : new Map();
     this.factory = options.channelFactory ?? ((settings) => new ClaudeChannel(settings));
+    this.vendorFactories = { codex: options.codexFactory ?? ((settings) => new CodexChannel(settings)), grok: options.grokFactory ?? ((settings) => new GrokChannel(settings)) };
     this.secrets = [options.credential];
     this.logs = new SessionLogs(join(root, ".shadow", "v2", "logs"), this.secrets, {
       onFailure: ({ name, error, type }) => this.logFailed(name, error, type),
@@ -1062,7 +1076,7 @@ export class PostOffice {
     this.check();
     return [...this.roster.soldiers.values()].map((spec) => {
       const session = this.sessions.get(spec.key);
-      return { ...spec, name: this.names.get(spec.key) ?? spec.key, supported: spec.cli === "claude", state: session?.down ? "down" : session?.active ? "working" : session ? "idle" : "closed", restarts: session?.restarts ?? 0 };
+      return { ...spec, name: this.names.get(spec.key) ?? spec.key, supported: unopened(spec.cli) === undefined, state: session?.down ? "down" : session?.active ? "working" : session ? "idle" : "closed", restarts: session?.restarts ?? 0 };
     });
   }
 
@@ -1139,7 +1153,8 @@ export class PostOffice {
     // Hard rule: writes need the build role and a soldier the roster lets write. Nothing starts otherwise.
     if (claims?.length && (!spec.write || !spec.roles.includes("build"))) throw new Error(`${key} cannot write: claims need the build role and write access in the roster`);
     const startLines = this.admit(spec, policy.names.get(key) ?? key, !!claims?.length);
-    if (spec.cli !== "claude") throw new Error(`${key}: ${spec.cli} live channels are not implemented in M1`);
+    const unopen = unopened(spec.cli);
+    if (unopen) throw new Error(`${key}: ${unopen}`);
     // SI-3: the size refusal comes first, so nothing is allocated for a soldier that cannot open, and the log keeps the count and section.
     let instructions: string;
     try { instructions = buildStandingInstructions(policy.roster, spec, { readOnly: !claims?.length, names: policy.names }); }
@@ -1465,7 +1480,8 @@ export class PostOffice {
     session.restartPending = false;
     session.identified = false;
     // ARM-9: the CLI's environment carries no `SHADOW_POLICY`; a test's factory passes it on with the rest of the options.
-    session.channel = this.factory(withSoldierEnvironment({ cwd: session.cwd, model: session.spec.model, autonomy: session.spec.autonomy, instructions: session.instructions,
+    const make = session.spec.cli === "codex" || session.spec.cli === "grok" ? this.vendorFactories[session.spec.cli] : this.factory;
+    session.channel = make(withSoldierEnvironment({ cwd: session.cwd, model: session.spec.model, autonomy: session.spec.autonomy, instructions: session.instructions,
       onEvent: (event: ChannelEvent) => {
         if (generation !== session.generation) return;
         this.recordNative(session, event);
@@ -1597,7 +1613,7 @@ export class PostOffice {
     // F2: the roster this gate accepted, not the shared one, which another open's gate may replace during the awaits below.
     const spec = policy.roster.soldiers.get(key);
     const refused = !spec ? `${key} is no longer in the roster`
-      : spec.cli !== "claude" ? `${key}: ${spec.cli} live channels are not implemented in M1`
+      : unopened(spec.cli) ? `${key}: ${unopened(spec.cli)}`
       : session.write && (!spec.write || !spec.roles.includes("build")) ? `${key} cannot write any more: claims need the build role and write access in the roster` : undefined;
     if (refused) throw new Error(`${refused}; reconnect`);
     for (const line of this.admit(spec!, policy.names.get(key) ?? key, !!session.write)) this.record(line, session);
