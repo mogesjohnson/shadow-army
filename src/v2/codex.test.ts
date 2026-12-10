@@ -25,7 +25,7 @@ async function until(check: () => boolean): Promise<void> {
   throw new Error("fake codex did not reach the expected state");
 }
 
-function fakeServer(options: Partial<CodexChannelOptions> & { cliVersion?: string; reported?: Frame; refuseResume?: boolean } = {}) {
+function fakeServer(options: Partial<CodexChannelOptions> & { cliVersion?: string; serverVersion?: string; reported?: Frame; refuseResume?: boolean; beforeTurn?: Frame } = {}) {
   const stdin = new PassThrough(), stdout = new PassThrough(), stderr = new PassThrough();
   const sent: Frame[] = [];
   let turns = 0;
@@ -39,11 +39,12 @@ function fakeServer(options: Partial<CodexChannelOptions> & { cliVersion?: strin
       const frame = JSON.parse(buffer.slice(0, newline));
       buffer = buffer.slice(newline + 1);
       sent.push(frame);
-      if (frame.method === "initialize") reply(frame.id, { userAgent: "shadow_army/0.172.0 (Windows 10.0.26300; x86_64)", platformOs: "windows" });
+      if (frame.method === "initialize") reply(frame.id, { userAgent: `shadow_army/${options.serverVersion ?? "0.172.0"} (Windows 10.0.26300; x86_64)`, platformOs: "windows" });
       if (frame.method === "thread/resume" && options.refuseResume) emit({ id: frame.id, error: { code: -32600, message: `no rollout found for thread id ${frame.params.threadId}` } });
       else if (frame.method === "thread/start" || frame.method === "thread/resume") {
         reply(frame.id, { thread: { id: frame.params.threadId ?? THREAD, cliVersion: options.cliVersion ?? "0.172.0", status: { type: "idle" } }, model: frame.params.model, ...(options.reported ?? {}) });
       }
+      if (frame.method === "turn/start" && options.beforeTurn) emit(options.beforeTurn);
       if (frame.method === "turn/start") reply(frame.id, { turn: { id: `turn-${++turns}`, items: [], status: "inProgress", error: null } });
       if (frame.method === "turn/interrupt") reply(frame.id, {});
     }
@@ -220,6 +221,20 @@ describe("codex stop (CH-10) and approvals (CH-6)", () => {
     expect(ofType(fake.events, "closed")[0]).toMatchObject({ sessionId: THREAD, containmentStopped: true });
   });
 
+  it("shows the owner a file change's diff word for word with its approval request (M2-AC2)", async () => {
+    const fake = fakeServer();
+    const { turnId } = await fake.send("edit the README");
+    const changes = [{ path: "README.md", kind: { type: "update", move_path: null }, diff: "@@ -1 +1 @@\n-# Old\n+# New title\n" }];
+    fake.note("item/started", { turnId, item: { type: "fileChange", id: "patch-1", changes, status: "inProgress" } });
+    const request = { method: "item/fileChange/requestApproval", id: 5, params: { threadId: THREAD, turnId, itemId: "patch-1", reason: null, grantRoot: null } };
+    fake.emit(request);
+    await until(() => ofType(fake.events, "approval").length === 1);
+    expect(ofType(fake.events, "approval")[0]).toEqual({ ...request, request_id: "5", changes });
+    await fake.channel.respondApproval("5", { decision: "accept" });
+    await until(() => fake.sent.some((frame) => frame.id === 5));
+    expect(fake.sent.find((frame) => frame.id === 5)).toEqual({ id: 5, result: { decision: "accept" } });
+  });
+
   it("relays a subagent thread's request during the running turn", async () => {
     const fake = fakeServer();
     const { pending, turnId } = await fake.send();
@@ -308,13 +323,19 @@ describe("codex errors (CH-8, M2-AC10)", () => {
   });
 
   it("says once per version that codex is newer than its fixtures (CH-8, M2-AC3)", async () => {
-    const first = fakeServer({ cliVersion: "0.999.1" });
+    const first = fakeServer({ serverVersion: "0.999.1" });
     await until(() => first.events.some((event) => (event.data as Frame).type === "version_newer"));
     expect(first.events.find((event) => (event.data as Frame).type === "version_newer")!.data).toMatchObject({ message: "codex 0.999.1 is newer than its adapter's fixtures (0.172.0)" });
     await first.channel.close();
-    const second = fakeServer({ cliVersion: "0.999.1" });
+    const second = fakeServer({ serverVersion: "0.999.1" });
     await until(() => second.events.some((event) => (event.data as Frame).type === "version"));
     expect(second.events.some((event) => (event.data as Frame).type === "version_newer")).toBe(false);
+  });
+
+  it("reports the running codex's version, not the one a resumed thread was saved with (CH-8, M2-AC3)", async () => {
+    const fake = fakeServer({ resumeThreadId: THREAD, cliVersion: "0.172.0", serverVersion: "0.173.4" });
+    await until(() => ofType(fake.events, "raw").some((data) => data.type === "version_newer"));
+    expect(ofType(fake.events, "raw").filter((data) => data.type === "version").map((data) => data.version)).toEqual(["0.173.4"]);
   });
 });
 
@@ -345,6 +366,15 @@ describe("codex resume and the final answer (CH-9, CH-3)", () => {
     fake.usage(turnId, breakdown(90000, 0, 900), breakdown(400, 100, 9));
     fake.completed(turnId, "completed");
     await expect(pending).resolves.toMatchObject({ text: "It is a CLI.", usage: { inputTokens: 300, cachedInputTokens: 100, outputTokens: 9, raw: { source: "sum_of_last" } } });
+  });
+
+  it("keeps a resumed thread's replayed usage out of the next turn's tokens (section 5.1)", async () => {
+    const replay = { method: "thread/tokenUsage/updated", params: { threadId: THREAD, turnId: "saved-turn", tokenUsage: { total: breakdown(90000, 0, 90), last: breakdown(190, 0, 10) } } };
+    const fake = fakeServer({ resumeThreadId: THREAD, beforeTurn: replay });
+    const { pending, turnId } = await fake.send("follow-up");
+    fake.usage(turnId, breakdown(90100, 0, 100), breakdown(100, 0, 10));
+    fake.completed(turnId, "completed");
+    await expect(pending).resolves.toMatchObject({ usage: { inputTokens: 100, outputTokens: 10, raw: { source: "total_less_baseline" } } });
   });
 
   it("says the resume failed when codex refuses thread/resume", async () => {

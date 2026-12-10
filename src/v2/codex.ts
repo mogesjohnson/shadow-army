@@ -109,6 +109,7 @@ const noticedVersions = new Set<string>();
 const OWNER_REQUESTS = new Set(["item/commandExecution/requestApproval", "item/fileChange/requestApproval", "item/permissions/requestApproval", "item/tool/requestUserInput", "mcpServer/elicitation/request", "applyPatchApproval", "execCommandApproval"]);
 /** Items that are the turn's own words, not a tool. */
 const MESSAGE_ITEMS = new Set(["userMessage", "agentMessage", "reasoning"]);
+const itemKey = (threadId: string | undefined, turnId: string | undefined, itemId: string | undefined): string => JSON.stringify([threadId, turnId, itemId]);
 
 interface PendingTurn {
   resolve: (result: TurnResult) => void;
@@ -126,6 +127,8 @@ interface PendingTurn {
   baseline?: Tokens;
   total?: Tokens;
   lasts: Tokens[];
+  /** Usage updates naming a turn, held until this turn's id is known (CH-3). */
+  held: Frame[];
   contextTokens?: number;
   contextWindow?: number;
 }
@@ -137,6 +140,8 @@ export class CodexChannel implements NativeChannel {
   private readonly requests = new Map<string, { resolve: (result: Frame) => void; reject: (error: Error) => void; timer: NodeJS.Timeout }>();
   /** CH-6: open owner requests, by the id the event names, to codex's own JSON-RPC id. */
   private readonly approvals = new Map<string, unknown>();
+  /** CH-6: open file-change items, by thread, turn and item id. */
+  private readonly fileChanges = new Map<string, Frame>();
   private readonly decoder = new StringDecoder("utf8");
   private buffer = "";
   private nextId = 1;
@@ -240,7 +245,8 @@ export class CodexChannel implements NativeChannel {
     if (!this.threadId) throw new Error(`codex answered ${resume ? "thread/resume" : "thread/start"} with no thread id`);
     this.lastTotal = resume ? undefined : { ...ZERO };
     if (resume) this.emit("raw", { type: "resumed", threadId: this.threadId });
-    this.noteVersion(string(thread?.cliVersion) ?? string(init.userAgent));
+    // CH-8: the running server's version. A resumed thread's `cliVersion` is the one that wrote it, perhaps an older codex.
+    this.noteVersion(string(init.userAgent) ?? (resume ? undefined : string(thread?.cliVersion)));
     this.noteModel(string(answer.model));
     this.checkMode(answer);
     // Pausing (PO-7) only once the thread is open: earlier, it would starve the handshake's own answers.
@@ -353,7 +359,9 @@ export class CodexChannel implements NativeChannel {
       if (turn && !turn.stopped && ours) {
         const requestId = String(frame.id);
         this.approvals.set(requestId, frame.id);
-        this.emit("approval", { ...frame, request_id: requestId });
+        // CH-6: codex sends a file change's diff in its `item/started`, not in the request; the owner sees it unmodified.
+        const proposed = method === "item/fileChange/requestApproval" ? this.fileChanges.get(itemKey(threadId, turnId, string(params?.itemId))) : undefined;
+        this.emit("approval", { ...frame, request_id: requestId, ...(proposed ? { changes: proposed.changes } : {}) });
       } else this.emit("raw", { type: "request_ignored", request_id: String(frame.id), method, reason: turn && !turn.stopped ? "another turn's request" : "no running turn" });
       return;
     }
@@ -378,6 +386,7 @@ export class CodexChannel implements NativeChannel {
     }
     if (method === "thread/tokenUsage/updated") { this.tokenUsage(params); return; }
     if (method === "model/rerouted") { this.noteModel(string(params.toModel) ?? string(params.model)); return; }
+    this.noteFileChange(method, params);
     const turn = this.ownTurn(params);
     if (!turn) return;
     if (method === "turn/started") { const id = string(object(params.turn)?.id); if (id && turn.id === undefined) turn.setId(id); return; }
@@ -412,11 +421,23 @@ export class CodexChannel implements NativeChannel {
     }
   }
 
+  /** CH-6: a file change's item, any thread's, while it is open: its approval request names it by thread, turn and item id. */
+  private noteFileChange(method: string, params: Frame): void {
+    const item = object(params.item);
+    if (string(item?.type) !== "fileChange") return;
+    const key = itemKey(string(params.threadId), string(params.turnId), string(item!.id));
+    if (method === "item/started") this.fileChanges.set(key, item!);
+    else if (method === "item/completed") this.fileChanges.delete(key);
+  }
+
   /** CH-3, section 5.1: usage and the context window. A late update for an earlier turn moves the running turn's baseline only. */
   private tokenUsage(params: Frame): void {
     const usage = object(params.tokenUsage);
     if (string(params.threadId) !== this.threadId) { this.emit("usage", { scope: "auxiliary", raw: usage }); return; }
     const total = tokens(usage?.total), last = tokens(usage?.last);
+    // A resumed thread's saved usage is replayed under its own turn id (codex 0.172.0): until the running turn's id is
+    // known, an update naming a turn waits, so a replay becomes the baseline rather than this turn's tokens.
+    if (this.current && this.current.id === undefined && string(params.turnId) !== undefined) { this.current.held.push(params); return; }
     const turn = this.ownTurn(params);
     if (turn) {
       // A stopped turn can get the thread total re-sent unchanged (codex 0.172.0, live): it reports no new request, so its `last` is not this turn's.
@@ -476,6 +497,7 @@ export class CodexChannel implements NativeChannel {
     this.stopTimer = undefined;
     turn.setId(turn.id);
     this.closeApprovals("turn ended");
+    this.fileChanges.clear();
     this.emit("turn_end", result);
     turn.resolve(result);
   }
@@ -486,7 +508,11 @@ export class CodexChannel implements NativeChannel {
     return new Promise((resolve) => {
       let setId!: (id: string | undefined) => void;
       const idKnown = new Promise<string | undefined>((done) => { setId = done; });
-      const turn: PendingTurn = { resolve, idKnown, setId: (id) => { if (id !== undefined) turn.id ??= id; setId(id); }, messages: new Map(), finals: new Set(), streamed: new Set(), stopped: false, lasts: [] };
+      const turn: PendingTurn = { resolve, idKnown, setId: (id) => {
+        if (id !== undefined) turn.id ??= id;
+        setId(id);
+        if (turn.id !== undefined && this.current === turn) for (const params of turn.held.splice(0)) this.tokenUsage(params);
+      }, messages: new Map(), finals: new Set(), streamed: new Set(), stopped: false, lasts: [], held: [] };
       this.current = turn;
       void this.ready.then(async () => {
         if (this.current !== turn || this.closed) return;
