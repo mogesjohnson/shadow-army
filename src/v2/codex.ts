@@ -295,3 +295,182 @@ export class CodexChannel implements NativeChannel {
     return Array.isArray(listing) ? { status: "listed", processes: listing.map(({ pid, startTime }) => ({ pid, startTime })) } : listing;
   }
 
+  private read(chunk: string): void {
+    if (!this.acceptFrames) return;
+    this.buffer += chunk;
+    let newline: number;
+    while ((newline = this.buffer.indexOf("\n")) >= 0 && this.acceptFrames) {
+      const line = this.buffer.slice(0, newline);
+      this.buffer = this.buffer.slice(newline + 1);
+      if (Buffer.byteLength(line, "utf8") > MAX_FRAME_BYTES) { void this.failTransport("codex JSON frame exceeded 16 MiB"); return; }
+      if (line.trim()) this.parseLine(line);
+    }
+    if (Buffer.byteLength(this.buffer, "utf8") > MAX_FRAME_BYTES) void this.failTransport("codex JSON frame exceeded 16 MiB");
+  }
+
+  private parseLine(line: string): void {
+    let frame: Frame | undefined;
+    try { frame = object(JSON.parse(line)); } catch { /* reported below */ }
+    if (!frame || typeof frame.method !== "string" && frame.id === undefined) {
+      // CH-8: never silently dropped. The whole line is redacted before it is cut, so no secret is cut in half.
+      this.badLines++;
+      const redacted = String(redact(line));
+      this.emit("raw", { type: "unparseable_line", text: redacted });
+      this.emit("error", { kind: "other", message: `codex emitted an unparseable line: ${redacted.length > BAD_LINE_EXCERPT ? `${redacted.slice(0, BAD_LINE_EXCERPT)}...` : redacted}` } satisfies NativeError);
+      if (this.badLines >= MAX_BAD_LINES_IN_A_ROW) void this.failTransport(`codex connection lost: ${MAX_BAD_LINES_IN_A_ROW} unparseable lines in a row`);
+      return;
+    }
+    this.badLines = 0;
+    this.emit("raw", frame);
+    const method = string(frame.method);
+    if (method === undefined) { this.answered(frame); return; }
+    if (frame.id !== undefined && frame.id !== null) { this.serverRequest(method, frame); return; }
+    this.notification(method, object(frame.params) ?? {});
+  }
+
+  /** The answer to one of this channel's requests. */
+  private answered(frame: Frame): void {
+    const key = String(frame.id);
+    const pending = this.requests.get(key);
+    if (!pending) return;
+    clearTimeout(pending.timer);
+    this.requests.delete(key);
+    const error = object(frame.error);
+    if (error) pending.reject(Object.assign(new Error(string(error.message) ?? "codex request failed"), { rpcError: error }));
+    else pending.resolve(object(frame.result) ?? {});
+  }
+
+  /** CH-6: codex asks the owner. No adapter answers by itself; a request with no running turn waits for codex to clear it. */
+  private serverRequest(method: string, frame: Frame): void {
+    const turn = this.current;
+    const params = object(frame.params);
+    const turnId = string(params?.turnId), threadId = string(params?.threadId);
+    if (OWNER_REQUESTS.has(method)) {
+      // A subagent's thread asks during the running turn too; on this thread, only the running turn's requests are relayed.
+      const ours = threadId !== undefined && threadId !== this.threadId || turnId === undefined || turn?.id === undefined || turnId === turn.id;
+      if (turn && !turn.stopped && ours) {
+        const requestId = String(frame.id);
+        this.approvals.set(requestId, frame.id);
+        this.emit("approval", { ...frame, request_id: requestId });
+      }
+      return;
+    }
+    // Shadow Army registers no dynamic tools and manages no tokens: codex is told so rather than left waiting.
+    void this.write({ id: frame.id, error: { code: -32601, message: `Shadow Army does not handle ${method}` } }).catch(() => undefined);
+  }
+
+  /** A notification for the running turn names its thread and, where it has one, its turn. */
+  private ownTurn(params: Frame): PendingTurn | undefined {
+    const turn = this.current;
+    if (!turn || string(params.threadId) !== this.threadId) return undefined;
+    const turnId = string(params.turnId) ?? string(object(params.turn)?.id);
+    return turnId === undefined || turn.id === undefined || turnId === turn.id ? turn : undefined;
+  }
+
+  private notification(method: string, params: Frame): void {
+    if (method === "serverRequest/resolved") {
+      // CH-6: codex cleared its request; after a stop this comes just after `turn/completed` (spike S6).
+      const requestId = String(params.requestId);
+      if (this.approvals.delete(requestId)) this.emit("raw", { type: "approval_closed", request_id: requestId, reason: "resolved" });
+      return;
+    }
+    if (method === "thread/tokenUsage/updated") { this.tokenUsage(params); return; }
+    if (method === "model/rerouted") { this.noteModel(string(params.toModel) ?? string(params.model)); return; }
+    const turn = this.ownTurn(params);
+    if (!turn) return;
+    if (method === "turn/started") { const id = string(object(params.turn)?.id); if (id && turn.id === undefined) turn.setId(id); return; }
+    if (method === "turn/completed") { this.completed(turn, object(params.turn) ?? {}); return; }
+    if (method === "error") {
+      const error = codexNativeError(params.error);
+      // codex is retrying by itself: a notice, and the turn goes on.
+      if (params.willRetry === true) { this.emit("retry", { error: params.error } satisfies RetryNotice); return; }
+      if (!turn.error || turn.error.kind === "other") turn.error = error;
+      this.emit("error", error);
+      return;
+    }
+    if (method === "item/agentMessage/delta") {
+      const itemId = string(params.itemId) ?? "", delta = string(params.delta) ?? "";
+      turn.messages.set(itemId, (turn.messages.get(itemId) ?? "") + delta);
+      turn.streamed.add(itemId);
+      this.emit("text", delta);
+      return;
+    }
+    if (method === "item/reasoning/summaryTextDelta" || method === "item/reasoning/textDelta") { this.emit("thinking", string(params.delta) ?? ""); return; }
+    const item = object(params.item);
+    const type = string(item?.type);
+    if (!item || !type) return;
+    if (method === "item/completed" && type === "agentMessage") {
+      const itemId = string(item.id) ?? "", text = string(item.text) ?? "";
+      if (!turn.streamed.has(itemId) && text) this.emit("text", text);
+      turn.messages.set(itemId, text);
+    } else if (!MESSAGE_ITEMS.has(type)) {
+      if (method === "item/started") this.emit("tool_call", item);
+      else if (method === "item/completed") this.emit("tool_result", item);
+    }
+  }
+
+  /** CH-3, section 5.1: usage and the context window. A late update for an earlier turn moves the running turn's baseline only. */
+  private tokenUsage(params: Frame): void {
+    const usage = object(params.tokenUsage);
+    if (string(params.threadId) !== this.threadId) { this.emit("usage", { scope: "auxiliary", raw: usage }); return; }
+    const total = tokens(usage?.total), last = tokens(usage?.last);
+    const turn = this.ownTurn(params);
+    if (turn) {
+      // A stopped turn can get the thread total re-sent unchanged (codex 0.172.0, live): it reports no new request, so its `last` is not this turn's.
+      const repeated = total !== undefined && this.lastTotal !== undefined && TOKEN_FIELDS.every((key) => total[key] === this.lastTotal![key]);
+      if (last && !repeated) turn.lasts.push(last);
+      if (total) turn.total = total;
+      turn.contextTokens = last ? last.totalTokens ?? last.inputTokens! + last.outputTokens! : turn.contextTokens;
+      turn.contextWindow = number(usage?.modelContextWindow) ?? turn.contextWindow;
+      this.emit("usage", { scope: "main", contextTokens: turn.contextTokens, ...(turn.contextWindow === undefined ? {} : { contextWindow: turn.contextWindow }), raw: usage });
+    } else if (this.current && !this.current.lasts.length && total) this.current.baseline = total;
+    if (total) this.lastTotal = total;
+  }
+
+  private turnUsage(turn: PendingTurn): TurnUsage | undefined {
+    const counted = codexTurnShare(turn.baseline, turn.total, turn.lasts);
+    // Nothing counted is "not reported", never a turn that cost nothing: codex reports no figures for a request a stop cut short.
+    if (!counted || TOKEN_FIELDS.every((key) => !counted.share[key])) return undefined;
+    const { share, source } = counted;
+    return {
+      inputTokens: share.inputTokens, cachedInputTokens: share.cachedInputTokens, outputTokens: share.outputTokens,
+      raw: { source, share, ...(turn.baseline ? { baseline: turn.baseline } : {}), ...(turn.total ? { total: turn.total } : {}), lasts: turn.lasts, ...(this.model ? { model: this.model } : {}) },
+    };
+  }
+
+  /** CH-3, CH-10: `turn/completed` ends the turn, a stopped one too; its status says how. */
+  private completed(turn: PendingTurn, native: Frame): void {
+    const status = string(native.status);
+    const ended = native.error ? codexNativeError(native.error) : undefined;
+    // A typed error seen during the turn outranks a generic one at its end.
+    const error = ended && ended.kind !== "other" ? ended : turn.error ?? ended;
+    const usage = this.turnUsage(turn);
+    if (usage) this.emit("usage", { scope: "turn", ...usage, ...(turn.contextWindow === undefined ? {} : { contextWindow: turn.contextWindow }) });
+    const text = [...turn.messages.values()].filter(Boolean).join("\n\n");
+    const result: TurnResult = status === "completed"
+      ? { status: "completed", text, refusal: false, sessionId: this.threadId, contextTokens: turn.contextTokens, usage }
+      : status === "interrupted"
+        ? { status: "interrupted", text, refusal: false, sessionId: this.threadId, contextTokens: turn.contextTokens, usage, ...(error ? { error } : {}) }
+        : { status: "failed", text, refusal: false, sessionId: this.threadId, contextTokens: turn.contextTokens, usage, error: error ?? { kind: "other", message: `codex ended the turn with status ${status ?? "(none)"}` } };
+    if (this.closed) { if (this.drainTerminal) this.closingResult = result; }
+    else this.finish(result);
+  }
+
+  /** CH-6: a request still open when its turn ends or is stopped is closed then, and no answer is sent for it afterwards. */
+  private closeApprovals(reason: string): void {
+    for (const requestId of this.approvals.keys()) this.emit("raw", { type: "approval_closed", request_id: requestId, reason });
+    this.approvals.clear();
+  }
+
+  private finish(result: TurnResult): void {
+    const turn = this.current;
+    if (!turn) return;
+    this.current = undefined;
+    clearTimeout(this.stopTimer);
+    this.stopTimer = undefined;
+    turn.setId(turn.id);
+    this.closeApprovals("turn ended");
+    this.emit("turn_end", result);
+    turn.resolve(result);
+  }
+
