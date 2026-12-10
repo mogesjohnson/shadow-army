@@ -4,7 +4,7 @@ Self-contained: do not read older handoffs. Read the memory `orchestrator-notes.
 
 ## Owner's instructions in force
 
-- **Codex reviews.** The orchestrator writes `C:/Users/johns/codex-reviews/shadow-army/<date>-codex-review-<n>.md` and tells the owner only: "A review is ready for Codex: <path>". Next review file **267**, next session number **472**.
+- **Codex reviews.** The orchestrator writes `C:/Users/johns/codex-reviews/shadow-army/<date>-codex-review-<n>.md` and tells the owner only: "A review is ready for Codex: <path>". Next review file **268**, next session number **472**.
 - **Merges:** standing approval for every PR Codex approves at its exact head with `Validation:` passing; merge bottom-up, retarget children first (V14). Do not delete merged branches without the owner.
 - **Parallel lanes (owner 2026-12-10):** keep up to three workers busy on separate feature branches whose files do not overlap; at each 5-minute tick fill a free slot from the queue below.
 - #199 Option A: the JSON soldier policy alone decides; delegates only narrow.
@@ -20,15 +20,16 @@ Self-contained: do not read older handoffs. Read the memory `orchestrator-notes.
 | #219 codex v2 channel | `7780e9c` | main | 259 C1-C3 fixed by w471 (done, tab closed); round 2 = **266 waiting** |
 | #220 grok ACP channel | `528fce1` | main | **261 waiting** |
 | #222 policy trust item and row | `4c1ebf3` | main | **264 waiting** |
+| #224 policy at post office start | `dcbca91` | main | **267 waiting** (w467 done, tab closed; `postOffice.test.ts` timed out locally under load, CI decides) |
 | #223 policy row in 3 renderers | `1365b43` | #222's branch | **265 waiting** (retarget to main when #222 merges) |
 
-## Running workers (report to orchestrator-99: SendMessage each your name)
+## Running workers
 
-- **w467-policy-start** (`78d674b5`, Opus): policy at post office start (M2-AC12 bullets 1-2, AC14 post-office half); `postOffice.ts`, `roster.ts`, new `postOffice.policy.test.ts`; branch `claude/63-m2-policy-start`, PR base main. Brief `.shadow/v2-tools/tasks/w467-policy-start.md`; also give it w469's `## Left` call (`w469-policy-trust.md`) if it has room.
+None. orch-99 closed w467 and w471 after their reports. Launch from the queue.
 
 ## Queue (fill free slots; never two workers on one file)
 
-1. After w467 and #222: wire the trust card into start (no soldier before acceptance, `Not now` starts none; M2-AC13 rest), `postOffice.ts`.
+1. After #222 and #224 merge (or stacked on #224): wire the trust card into start (no soldier before acceptance, `Not now` starts none; M2-AC13 rest), `postOffice.ts`.
 2. Then M2-AC12 bullet 3: builders in WSP-11's snapshot, read-violation reports (`snapshot.ts`, `postOffice.ts`).
 3. After #219 and #220 merge: M2-AC15 vendor files stay whole (new test); M2-AC1 contract replays.
 4. After #216 merges: `until`'s 6 s default in `fixture-main.testutil.ts` is a Windows load flake (w466).
@@ -39,4 +40,5 @@ Self-contained: do not read older handoffs. Read the memory `orchestrator-notes.
 ## Lessons
 
 - The cockpit may put a worker in a worktree with a long auto name; fine if the branch is right.
+- w467's ideas for later tasks are under `## Left` in `.shadow/v2-tools/tasks/w467-policy-start.md` (hash-changed line, blocked soldier shown down, AC15 temp-home hashing).
 - check_workers shows STOPPED while a worker waits on its own background test run; read its last message before acting.
