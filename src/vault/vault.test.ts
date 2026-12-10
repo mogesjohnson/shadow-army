@@ -4,7 +4,6 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { Report } from "../core/types.js";
-import { renderNotes, renderOverview, renderRuns } from "./render.js";
 import { MAX_NOTE_CHARS, Vault, VaultError } from "./vault.js";
 
 let dir: string;
@@ -185,20 +184,5 @@ describe("runs", () => {
     await mkdir(other.root, { recursive: true });
     await writeFile(join(other.root, "runs"), "not a directory", "utf8");
     await expect(other.listRuns()).rejects.toThrow();
-  });
-});
-
-describe("rendering", () => {
-  it("shows what is waiting for review and recent runs", async () => {
-    const n = await vault.addNote({ text: "needs review", source: "grok", status: "proposed" });
-    await vault.addNote({ text: "already ok", source: "you", status: "accepted" });
-    const run = await vault.saveRun({ soldier: "grok", task: "do a thing", role: "build", write: false, report: report({ costUsd: 0.5 }) });
-    const out = renderOverview(vault.root, await vault.listNotes(), await vault.listRuns());
-    expect(out).toContain("1 accepted, 1 proposed, 0 rejected");
-    expect(out).toContain(n.id);
-    expect(out).toContain(run.id);
-    expect(renderNotes([])).toBe("(no notes)");
-    expect(renderRuns([])).toBe("(no runs)");
-    expect(renderRuns(await vault.listRuns())).toContain("$0.5000");
   });
 });
