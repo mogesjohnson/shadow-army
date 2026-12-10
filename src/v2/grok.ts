@@ -273,3 +273,125 @@ export class GrokChannel implements NativeChannel {
     return Array.isArray(listing) ? { status: "listed", processes: listing.map(({ pid, startTime }) => ({ pid, startTime })) } : listing;
   }
 
+  private read(chunk: string): void {
+    if (!this.acceptFrames) return;
+    this.buffer += chunk;
+    let newline: number;
+    while ((newline = this.buffer.indexOf("\n")) >= 0 && this.acceptFrames) {
+      const line = this.buffer.slice(0, newline);
+      this.buffer = this.buffer.slice(newline + 1);
+      if (Buffer.byteLength(line, "utf8") > MAX_FRAME_BYTES) { void this.failTransport("grok JSON frame exceeded 16 MiB"); return; }
+      if (line.trim()) this.parseLine(line);
+    }
+    if (Buffer.byteLength(this.buffer, "utf8") > MAX_FRAME_BYTES) void this.failTransport("grok JSON frame exceeded 16 MiB");
+  }
+
+  private parseLine(line: string): void {
+    let frame: Frame | undefined;
+    try { frame = object(JSON.parse(line)); } catch { /* reported below */ }
+    if (!frame || typeof frame.method !== "string" && frame.id === undefined) {
+      // CH-8: never silently dropped. The whole line is redacted before it is cut, so no secret is cut in half.
+      this.badLines++;
+      const redacted = String(redact(line));
+      this.emit("raw", { type: "unparseable_line", text: redacted });
+      this.emit("error", { kind: "other", message: `grok emitted an unparseable line: ${redacted.length > BAD_LINE_EXCERPT ? `${redacted.slice(0, BAD_LINE_EXCERPT)}...` : redacted}` } satisfies NativeError);
+      if (this.badLines >= MAX_BAD_LINES_IN_A_ROW) void this.failTransport(`grok connection lost: ${MAX_BAD_LINES_IN_A_ROW} unparseable lines in a row`);
+      return;
+    }
+    this.badLines = 0;
+    this.emit("raw", frame);
+    const method = string(frame.method);
+    if (method === undefined) { this.answered(frame); return; }
+    if (frame.id !== undefined && frame.id !== null) { this.agentRequest(method, frame); return; }
+    if (method === "session/update") this.update(object(frame.params) ?? {});
+  }
+
+  /** The answer to one of this channel's requests. */
+  private answered(frame: Frame): void {
+    const key = String(frame.id);
+    const pending = this.requests.get(key);
+    if (!pending) return;
+    clearTimeout(pending.timer);
+    this.requests.delete(key);
+    const error = object(frame.error);
+    if (error) pending.reject(Object.assign(new Error(string(error.message) ?? "grok request failed"), { rpcError: error }));
+    else pending.resolve(object(frame.result) ?? {});
+  }
+
+  /** CH-6: grok asks the owner. No adapter answers by itself; a request with no running turn waits for grok to clear it. */
+  private agentRequest(method: string, frame: Frame): void {
+    if (method === "session/request_permission") {
+      const turn = this.current;
+      const ours = string(object(frame.params)?.sessionId) === undefined || string(object(frame.params)?.sessionId) === this.sessionId;
+      const requestId = String(frame.id);
+      if (turn?.prompted && ours && turn.stopped) {
+        // CH-6: a request a stopped turn still sends is the stop's too: answered `cancelled` at once, never shown.
+        void this.write({ jsonrpc: "2.0", id: frame.id, result: CANCELLED_OUTCOME }).catch(() => undefined);
+        this.emit("raw", { type: "approval_closed", request_id: requestId, reason: "stopped" });
+      } else if (turn?.prompted && ours) {
+        this.approvals.set(requestId, frame.id);
+        this.emit("approval", { ...frame, request_id: requestId });
+      } else this.emit("raw", { type: "request_ignored", request_id: requestId, method, reason: turn?.prompted ? "another session's request" : "no running turn" });
+      return;
+    }
+    // No file system or terminal was offered: grok is told so rather than left waiting.
+    void this.write({ jsonrpc: "2.0", id: frame.id, error: { code: -32601, message: `Shadow Army does not handle ${method}` } }).catch(() => undefined);
+  }
+
+  /** ACP `session/update`: what grok streams during a turn. Events before the prompt's answer belong to the turn, a stopped one too. */
+  private update(params: Frame): void {
+    const turn = this.current;
+    const update = object(params.update);
+    const kind = string(update?.sessionUpdate);
+    if (!turn?.prompted || !update || string(params.sessionId) !== this.sessionId) return;
+    if (kind === "agent_message_chunk") {
+      const text = string(object(update.content)?.text) ?? "";
+      turn.text += text;
+      if (text) this.emit("text", text);
+    } else if (kind === "agent_thought_chunk") this.emit("thinking", string(object(update.content)?.text) ?? "");
+    else if (kind === "tool_call") this.emit("tool_call", update);
+    else if (kind === "tool_call_update") this.emit("tool_result", update);
+    else if (kind === "usage_update") {
+      turn.contextTokens = number(update.used) ?? turn.contextTokens;
+      this.emit("usage", { scope: "main", contextTokens: turn.contextTokens, ...(number(update.size) === undefined ? {} : { contextWindow: number(update.size) }), raw: update });
+    }
+  }
+
+  /** CH-4, CH-10: the answer to `session/prompt` ends the turn, a stopped one too; its stop reason says how. */
+  private completed(turn: PendingTurn, answer: Frame): void {
+    const stopReason = string(answer.stopReason);
+    const usage = grokTurnUsage(answer._meta, this.model);
+    if (usage) this.emit("usage", { scope: "turn", ...usage });
+    const base = { text: turn.text, sessionId: this.sessionId, contextTokens: turn.contextTokens, usage };
+    const result: TurnResult = stopReason === "end_turn" || stopReason === "refusal"
+      ? { status: "completed", refusal: stopReason === "refusal", ...base }
+      // A cancelled turn the owner did not stop was cancelled by grok, as when the owner rejects a permission (probe P-15).
+      : stopReason === "cancelled"
+        ? { status: "interrupted", refusal: false, ...base }
+        : { status: "failed", refusal: false, ...base, error: { kind: "other", message: `grok ended the turn with stop reason ${stopReason ?? "(none)"}` } };
+    this.finish(result);
+  }
+
+  /** CH-6: a request still open when its turn ends is closed then, and no answer is sent for it afterwards. */
+  private closeApprovals(reason: string): void {
+    for (const requestId of this.approvals.keys()) this.emit("raw", { type: "approval_closed", request_id: requestId, reason });
+    this.approvals.clear();
+  }
+
+  /** CH-6, M2-AC7: a stop or a shutdown answers each open request with ACP's `cancelled` outcome; nothing is approved. */
+  private cancelApprovals(reason: string): void {
+    for (const id of this.approvals.values()) void this.write({ jsonrpc: "2.0", id, result: CANCELLED_OUTCOME }, true).catch(() => undefined);
+    this.closeApprovals(reason);
+  }
+
+  private finish(result: TurnResult): void {
+    const turn = this.current;
+    if (!turn) return;
+    this.current = undefined;
+    clearTimeout(this.stopTimer);
+    this.stopTimer = undefined;
+    this.closeApprovals("turn ended");
+    this.emit("turn_end", result);
+    turn.resolve(result);
+  }
+
