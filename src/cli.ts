@@ -11,14 +11,12 @@ import { DelegateError } from "./core/delegate.js";
 import { loadRoster, RosterError, type Roster } from "./core/roster.js";
 import { checkArmy, renderArmy } from "./core/army.js";
 import { defaultRole } from "./core/assign.js";
-import { renderRoute, route, type TaskProfile } from "./core/router.js";
 import { summon, renderReport, SummonError } from "./core/summon.js";
 import { Vault } from "./vault/vault.js";
 import { applyToCheckout, renderApply } from "./workspace/apply.js";
 import { repoRoot } from "./workspace/git.js";
 import { registerVaultCommands } from "./vault/cli.js";
 import { registerWorkspaceCommands } from "./workspace/cli.js";
-import { getAdapter } from "./adapters/registry.js";
 import type { Effort, Role } from "./adapters/Adapter.js";
 import { registerLiveCommand } from "./v2/cli.js";
 
@@ -178,37 +176,6 @@ program
       }
       throw e;
     }
-  });
-
-program
-  .command("route")
-  .description("preview who may take a task and in what order (no soldier is run)")
-  .addOption(
-    new Option("--role <role>", "the kind of task")
-      .choices(["build", "review", "research", "test", "orchestrate"])
-      .makeOptionMandatory(),
-  )
-  .option("--hard", "treat a build task as hard")
-  .option("--write", "the task needs write access (default: only for build)")
-  .option("--author <soldier>", "who wrote the change under review; they never review their own work")
-  .option("--json", "machine-readable output")
-  .action((opts: { role: string; hard?: boolean; write?: boolean; author?: string; json?: boolean }) => {
-    const roster = rosterOrExit();
-    if (!roster) return;
-    if (opts.author && !roster.soldiers.has(opts.author)) {
-      console.error(`error: unknown soldier "${opts.author}" (known: ${[...roster.soldiers.keys()].join(", ")})`);
-      process.exitCode = 2;
-      return;
-    }
-    const profile: TaskProfile = {
-      role: opts.role as Role,
-      difficulty: opts.hard ? "hard" : "routine",
-      write: opts.write,
-      author: opts.author,
-    };
-    const result = route(roster, getAdapter, profile);
-    console.log(opts.json ? JSON.stringify({ profile, ...result }, null, 2) : renderRoute(profile, result));
-    if (!result.candidates.length) process.exitCode = 1;
   });
 
 registerVaultCommands(program);
