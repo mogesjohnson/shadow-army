@@ -4,6 +4,17 @@ Big changes and architecture questions. Only the orchestrator writes this file (
 
 The owner pre-approved the orchestrator's recommendations on 2026-11-23. Each entry says whether the work went ahead on its recommendation or waits for the owner. Newest first.
 
+## S-13 Move agy's channel from stream-json to `agy acp` (2026-12-09, w460-s6-spec for aiconnections-ab)
+
+From spike S6. agy 1.5.23 ships `agy acp`, an ACP server over stdio. Its changelog (not tested live) lists `session/cancel` (ends the prompt as `cancelled`), `session/request_permission` (closed on cancel), steering a running turn by sending another prompt, `default`, `accept-edits` and `plan` modes, and `session/resume`. agy over stream-json has no stdin interrupt (only Ctrl+C) and no approval protocol, and a `control_request` ends the session with exit code 2 (S5). CH-5 now has agy on stream-json, so agy is stopped as a CLI with no interrupt and resumed by id (CH-10, CH-9, M2-AC6). Not tested: `agy acp` live, and agy's kill-and-resume over stream-json.
+
+- **Option A, stay on stream-json:** nothing changes in CH-5, CH-6 or Q4. agy keeps no stdin interrupt and no approval relay, and every stop is a kill and `--conversation` resume (not tested).
+- **Option B, move agy to `agy acp` like grok:** agy gets a cancel, an approval relay and ACP resume, and shares grok's ACP adapter code. It changes CH-5 (the channel), CH-6 (agy's requests join the relay) and Q4, and adds an agy ACP contract fixture. The S5 finding that agy writes even in plan mode still stands, so the discarded snapshot stays.
+- **Option C, try it first:** run `agy acp` live (cancel, a pending permission at the cancel, steer, resume) as a small spike, then decide between A and B.
+- **Recommended:** C, then B if the live run matches the changelog. Nothing in v2.0's M2 depends on it, since A works today.
+- **Can be undone:** yes, inside the repository.
+- **Status:** waits for the owner. CH-5 and Q4 are unchanged.
+
 ## S-12 Show soldier reports the way Claude Code shows a session's message (2026-12-05, the owner to orch-96)
 
 The owner asked whether Shadow Army could use Claude Code's own cross-session messages (`SendMessage`, shown as "Message from @w458-m2-s6-spike: ... (ctrl+o to expand)").
