@@ -157,3 +157,179 @@ describe("codex usage (CH-3, section 5.1)", () => {
   });
 });
 
+describe("codex stop (CH-10) and approvals (CH-6)", () => {
+  const approval = (turnId: string, id = 0) => ({ method: "item/commandExecution/requestApproval", id, params: { kind: "command", threadId: THREAD, turnId, itemId: "exec-1", reason: "May I run the requested shell command?", command: "echo hi > s6.txt" } });
+
+  it("relays a request word for word and sends the owner's answer back unchanged", async () => {
+    const fake = fakeServer();
+    const { pending, turnId } = await fake.send();
+    fake.emit(approval(turnId));
+    await until(() => ofType(fake.events, "approval").length === 1);
+    const card = ofType(fake.events, "approval")[0];
+    expect(card).toEqual({ ...approval(turnId), request_id: "0" });
+    await expect(fake.channel.respondApproval("0", "yes")).rejects.toThrow(/native result object/);
+    await fake.channel.respondApproval("0", { decision: "acceptForSession" });
+    await until(() => fake.sent.some((frame) => frame.id === 0));
+    expect(fake.sent.find((frame) => frame.id === 0)).toEqual({ id: 0, result: { decision: "acceptForSession" } });
+    await expect(fake.channel.respondApproval("0", { decision: "accept" })).rejects.toThrow(/no longer open/);
+    fake.completed(turnId, "completed");
+    await pending;
+  });
+
+  it("stops with turn/interrupt, keeps what came before turn/completed, and closes the open request without an answer", async () => {
+    const fake = fakeServer();
+    const { pending, turnId } = await fake.send();
+    fake.note("item/agentMessage/delta", { turnId, itemId: "msg-1", delta: "Once upon" });
+    fake.emit(approval(turnId));
+    await until(() => ofType(fake.events, "approval").length === 1);
+    await fake.channel.interrupt();
+    expect(fake.sent.find((frame) => frame.method === "turn/interrupt")!.params).toEqual({ threadId: THREAD, turnId });
+    expect(ofType(fake.events, "raw")).toContainEqual({ type: "approval_closed", request_id: "0", reason: "stopped" });
+    await expect(fake.channel.respondApproval("0", { decision: "accept" })).rejects.toThrow(/no longer open/);
+    // Still the stopped turn's until its end event.
+    fake.note("item/agentMessage/delta", { turnId, itemId: "msg-1", delta: " a time" });
+    fake.usage(turnId, breakdown(800, 0, 40));
+    // S6: `serverRequest/resolved` for the open request comes in the same ms as `turn/completed`, after it.
+    fake.completed(turnId, "interrupted");
+    fake.note("serverRequest/resolved", { requestId: 0 });
+    await expect(pending).resolves.toMatchObject({ status: "interrupted", text: "Once upon a time", usage: { inputTokens: 800, outputTokens: 40 } });
+    expect(fake.sent.some((frame) => frame.id === 0 && !frame.method)).toBe(false);
+    // The session stays open, and the next message has the thread's history.
+    const next = await fake.send("what did I ask?");
+    fake.completed(next.turnId, "completed");
+    await expect(next.pending).resolves.toMatchObject({ status: "completed", sessionId: THREAD });
+    expect(ofType(fake.events, "closed")).toEqual([]);
+  });
+
+  it("ends a stopped turn that had already finished as completed", async () => {
+    const fake = fakeServer();
+    const { pending, turnId } = await fake.send();
+    await fake.channel.interrupt();
+    fake.completed(turnId, "completed");
+    await expect(pending).resolves.toMatchObject({ status: "completed" });
+  });
+
+  it("ends codex's process tree when the turn has not ended 30 s after the stop, naming the thread to resume", async () => {
+    const fake = fakeServer({ interruptTimeoutMs: 30 });
+    const { pending } = await fake.send();
+    await fake.channel.interrupt();
+    await expect(pending).resolves.toMatchObject({ status: "interrupted", sessionId: THREAD, error: { kind: "transport", message: "codex did not end the turn within 30 seconds of stop" } });
+    expect(fake.closeChild).toHaveBeenCalledWith({ grace: false });
+    await until(() => ofType(fake.events, "closed").length === 1);
+    expect(ofType(fake.events, "closed")[0]).toMatchObject({ sessionId: THREAD, containmentStopped: true });
+  });
+
+  it("relays a subagent thread's request during the running turn", async () => {
+    const fake = fakeServer();
+    const { pending, turnId } = await fake.send();
+    fake.emit({ ...approval("sub-turn", 3), params: { ...approval("sub-turn", 3).params, threadId: "subagent-thread" } });
+    await until(() => ofType(fake.events, "approval").length === 1);
+    fake.completed(turnId, "completed");
+    await pending;
+  });
+
+  it("does not relay a request that comes after the stop", async () => {
+    const fake = fakeServer();
+    const { pending, turnId } = await fake.send();
+    await fake.channel.interrupt();
+    fake.emit(approval(turnId, 7));
+    fake.completed(turnId, "interrupted");
+    await pending;
+    expect(ofType(fake.events, "approval")).toEqual([]);
+  });
+});
+
+describe("codex errors (CH-8, M2-AC10)", () => {
+  it.each([
+    ["rate_limit", { message: "You've hit your usage limit.", codexErrorInfo: "usageLimitExceeded", additionalDetails: null }],
+    ["context_overflow", { message: "Your input exceeds the context window.", codexErrorInfo: "contextWindowExceeded", additionalDetails: null }],
+  ] as const)("ends a turn codex failed by itself with the %s error word for word, once", async (kind, error) => {
+    const fake = fakeServer();
+    const { pending, turnId } = await fake.send();
+    fake.note("item/completed", { turnId, item: { type: "fileChange", id: "patch-1", changes: [{ path: "a.txt" }] } });
+    fake.note("error", { turnId, error, willRetry: false });
+    fake.completed(turnId, "failed", { message: "turn failed", codexErrorInfo: "other", additionalDetails: null });
+    await expect(pending).resolves.toMatchObject({ status: "failed", error: { kind, message: error.message } satisfies NativeError });
+    // An end event or an error read afterwards changes nothing.
+    fake.note("error", { turnId, error, willRetry: false });
+    fake.completed(turnId, "completed");
+    await until(() => ofType(fake.events, "raw").filter((frame) => frame.method === "turn/completed").length === 2);
+    expect(ofType(fake.events, "error")).toHaveLength(1);
+    expect(ofType(fake.events, "turn_end")).toHaveLength(1);
+    expect(ofType(fake.events, "tool_result")).toHaveLength(1);
+    expect(fake.methods().filter((method) => method === "turn/start")).toHaveLength(1);
+  });
+
+  it("classifies codex's error codes and HTTP statuses", () => {
+    expect(codexNativeError({ message: "slow down", codexErrorInfo: { responseStreamConnectionFailed: { httpStatusCode: 429 } } }).kind).toBe("rate_limit");
+    expect(codexNativeError({ message: "sign in", codexErrorInfo: "unauthorized" }).kind).toBe("login_needed");
+    expect(codexNativeError({ message: "who?", codexErrorInfo: { httpConnectionFailed: { httpStatusCode: 401 } } }).kind).toBe("login_needed");
+    expect(codexNativeError({ message: "boom", codexErrorInfo: "internalServerError", additionalDetails: "trace 1" })).toEqual({ kind: "other", message: "boom\ntrace 1" });
+  });
+
+  it("treats an error codex will retry as a notice, and the turn goes on", async () => {
+    const fake = fakeServer();
+    const { pending, turnId } = await fake.send();
+    fake.note("error", { turnId, error: { message: "Reconnecting... 1/5", codexErrorInfo: { responseStreamDisconnected: { httpStatusCode: null } } }, willRetry: true });
+    fake.completed(turnId, "completed");
+    await expect(pending).resolves.toMatchObject({ status: "completed" });
+    expect(ofType(fake.events, "retry")).toHaveLength(1);
+    expect(ofType(fake.events, "error")).toEqual([]);
+  });
+
+  it("reports an unparseable line and carries on; ten in a row lose the connection", async () => {
+    const fake = fakeServer();
+    const { pending, turnId } = await fake.send();
+    fake.stdout.write("not json\n");
+    fake.completed(turnId, "completed");
+    await expect(pending).resolves.toMatchObject({ status: "completed" });
+    expect(ofType(fake.events, "error")[0].message).toBe("codex emitted an unparseable line: not json");
+    const next = await fake.send("again");
+    for (let i = 0; i < MAX_BAD_LINES_IN_A_ROW; i++) fake.stdout.write(`{"bad": ${i}}\n`);
+    await expect(next.pending).resolves.toMatchObject({ status: "interrupted", error: { kind: "transport", message: `codex connection lost: ${MAX_BAD_LINES_IN_A_ROW} unparseable lines in a row` } });
+  });
+
+  it("ends the turn as interrupted when codex's process ends mid-turn, naming the thread", async () => {
+    const fake = fakeServer();
+    const { pending } = await fake.send();
+    fake.exit(3);
+    await expect(pending).resolves.toMatchObject({ status: "interrupted", sessionId: THREAD, error: { kind: "transport" } });
+    await until(() => ofType(fake.events, "closed").length === 1);
+    expect(ofType(fake.events, "closed")[0]).toMatchObject({ sessionId: THREAD, resumeFailed: false });
+  });
+
+  it("answers a request it does not handle with a JSON-RPC error instead of leaving codex waiting", async () => {
+    const fake = fakeServer();
+    await fake.send();
+    fake.emit({ method: "item/tool/call", id: 42, params: { threadId: THREAD, turnId: "turn-1", tool: "x" } });
+    await until(() => fake.sent.some((frame) => frame.id === 42));
+    expect(fake.sent.find((frame) => frame.id === 42)).toEqual({ id: 42, error: { code: -32601, message: "Shadow Army does not handle item/tool/call" } });
+  });
+
+  it("says once per version that codex is newer than its fixtures (CH-8, M2-AC3)", async () => {
+    const first = fakeServer({ cliVersion: "0.999.1" });
+    await until(() => first.events.some((event) => (event.data as Frame).type === "version_newer"));
+    expect(first.events.find((event) => (event.data as Frame).type === "version_newer")!.data).toMatchObject({ message: "codex 0.999.1 is newer than its adapter's fixtures (0.172.0)" });
+    await first.channel.close();
+    const second = fakeServer({ cliVersion: "0.999.1" });
+    await until(() => second.events.some((event) => (event.data as Frame).type === "version"));
+    expect(second.events.some((event) => (event.data as Frame).type === "version_newer")).toBe(false);
+  });
+});
+
+describe("codex stopped-turn usage (live finding, codex 0.172.0)", () => {
+  it("reports no figures for a stopped turn whose update only repeats the thread's total", async () => {
+    const fake = fakeServer();
+    const first = await fake.send("one");
+    fake.usage(first.turnId, breakdown(26681, 15488, 6));
+    fake.completed(first.turnId, "completed");
+    await first.pending;
+    const second = await fake.send("long story");
+    await fake.channel.interrupt();
+    fake.usage(second.turnId, breakdown(26681, 15488, 6));
+    fake.completed(second.turnId, "interrupted");
+    const stopped = await second.pending;
+    expect(stopped.status).toBe("interrupted");
+    expect(stopped.usage).toBeUndefined();
+  });
+});
