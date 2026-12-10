@@ -19,6 +19,7 @@ From spike S6. agy 1.5.23 ships `agy acp`, an ACP server over stdio. Its changel
 - **Option B, move agy to `agy acp` like grok:** agy gets a cancel, an approval relay and ACP resume, and shares grok's ACP adapter code. It changes CH-5 (the channel), CH-6 (agy's requests join the relay) and Q4, and adds an agy ACP contract fixture. The S5 finding that agy writes even in plan mode still stands, so the discarded snapshot stays.
 - **Option C, finish the spike first:** cancel and steer are now seen live; still to run are a pending permission at the cancel (needs a way to make agy ask) and `session/resume`, then decide between A and B.
 - **Recommended:** C, then B if the approval relay and resume match the changelog; if the relay cannot be made to appear, A. Nothing in v2.0's M2 depends on it, since A works today.
+- **Decided (the owner, 2026-12-10, to orch-101): B.** "yes do B". The owner wants every soldier to work and send messages the same way. orch-101 runs a short check first (a permission request at cancel, `session/resume`), then the spec change (CH-5, CH-6, Q4) and an agy ACP adapter that shares grok's ACP code. Task: `.shadow/v2-tools/tasks/w494-agy-acp.md`.
 - **Can be undone:** yes, inside the repository.
 - **Status:** waits for the owner. CH-5 and Q4 are unchanged.
 
