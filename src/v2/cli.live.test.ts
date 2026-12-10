@@ -2,6 +2,7 @@ import { PassThrough } from "node:stream";
 import { Command } from "commander";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { registerLiveCommand, TRUST_ANSWER, TRUST_QUESTION } from "./cli.js";
+import { TRUST_FILE_NAMES } from "./trustRows.js";
 
 // Limits of this file (V9): `sa live` runs against a fake stdin and a fake OfficeClient. No real post office
 // (T5 gives it the trust card), no real TTY, no macOS. Ctrl+C is `process.emit("SIGINT")`.
@@ -15,7 +16,7 @@ const H = (digit: string) => digit.repeat(64);
 /** A trust card as the post office gives it: its own identity (#143 C4), named by its first hash here, and a soldier row from the roster. */
 const cardId = (hashes: string[]) => `card-${hashes[0]![0]}`;
 const card = (...hashes: string[]) => ({ trust: { card: cardId(hashes), rows: [
-  ...hashes.map((hash, i) => ({ kind: "file", name: `file${i}.md`, state: "new", hash })),
+  ...hashes.map((hash, i) => ({ kind: "file", name: TRUST_FILE_NAMES[i]!, state: "new", hash })),
   { kind: "soldier", name: "claude-opus", cli: "claude", model: "opus", autonomy: "full" },
 ] } });
 const DONE = { status: "completed", text: "all done", refusal: false };
