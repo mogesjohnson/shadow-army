@@ -1,4 +1,4 @@
-// M2-AC12 (first and third bullets) and CH-3, CH-4: codex and grok soldiers run through the post office, in the snapshot a
+// M2-AC12 (the grok half of the first bullet, and the third bullet; the agy parts wait on S-13) and CH-3, CH-4: codex and grok soldiers run through the post office, in the snapshot a
 // soldier without claims gets, with each vendor's own flags for its autonomy and a write in the snapshot reported (WSP-11, ARM-6).
 // Both CLIs are fakes on in-memory streams, shaped like the frames codex.test.ts and grok.test.ts use; nothing here runs a real
 // codex or grok. grok: untested (no subscription), so its fake is the only evidence for it.
@@ -32,7 +32,7 @@ const real = managedProcesses.spawnManagedProcess;
 
 /** One fake app-server or ACP agent per spawn; `onTurn` runs inside each turn with the folder the CLI was started in. */
 function fakeVendors(onTurn: (cwd: string) => void = () => {}) {
-  const spawned: Array<{ args: string[]; cwd: string; exit: () => void; sent: Frame[] }> = [];
+  const spawned: Array<{ args: string[]; cwd: string; env: NodeJS.ProcessEnv | undefined; exit: () => void; sent: Frame[] }> = [];
   vi.spyOn(managedProcesses, "spawnManagedProcess").mockImplementation(async (options) => {
     const args = options.args ?? [];
     const codex = args.includes("app-server");
@@ -70,7 +70,7 @@ function fakeVendors(onTurn: (cwd: string) => void = () => {}) {
       }
     });
     let exit!: (value: { code: number | null; signal: null }) => void;
-    const record = { args, cwd: options.cwd!, sent, exit: () => { stdout.end(); stderr.end(); exit({ code: 1, signal: null }); } };
+    const record = { args, cwd: options.cwd!, env: options.env, sent, exit: () => { stdout.end(); stderr.end(); exit({ code: 1, signal: null }); } };
     spawned.push(record);
     return { pid: 1, stdin, stdout, stderr, exited: new Promise((resolve) => { exit = resolve; }), close: async () => { stdout.end(); stderr.end(); exit({ code: 0, signal: null }); }, droppedPath: [] } as never;
   });
@@ -141,13 +141,24 @@ describe("codex and grok soldiers through the post office (CH-3, CH-4)", () => {
     expect(t.launched).toHaveLength(0);
   });
 
+  it("gives codex and grok processes an environment without SHADOW_POLICY, in any case, on a start and a restart (ARM-9)", async () => {
+    const spawned = fakeVendors();
+    const t = await office(SOLDIERS);
+    vi.stubEnv("SHADOW_POLICY", "{\"secret\":true}"); vi.stubEnv("shadow_policy", "{\"secret\":true}");
+    await t.office.open("cody"); await t.office.open("gro");
+    spawned[0]!.exit();
+    await until(() => spawned.length === 3);
+    expect(spawned.map((one) => Object.keys(one.env ?? { none: 1 }).filter((name) => name.toUpperCase() === "SHADOW_POLICY"))).toEqual([[], [], []]);
+    expect(spawned.every((one) => one.env !== undefined)).toBe(true);
+  }, 60_000);
+
   it("lists claude, codex and grok soldiers as supported and agy as not", async () => {
     fakeVendors();
     const t = await office(SOLDIERS);
     expect((t.office.army() as Array<{ key: string; supported: boolean }>).map((s) => [s.key, s.supported])).toEqual([["cody", true], ["gro", true], ["gala", false]]);
   });
 
-  it("restarts a codex soldier whose process died through the codex channel again, in a fresh snapshot (CH-9)", async () => {
+  it("restarts a codex soldier whose process died through the codex channel again, in a fresh snapshot (a new thread: resuming it is not covered)", async () => {
     const spawned = fakeVendors();
     const t = await office(SOLDIERS);
     const first = await t.office.open("cody");
