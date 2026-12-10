@@ -4,7 +4,8 @@ Self-contained: do not read older handoffs. Read the memory `orchestrator-notes.
 
 ## Owner's instructions in force
 
-- **Codex reviews.** The orchestrator writes `C:/Users/johns/codex-reviews/shadow-army/<date>-codex-review-<n>.md` and tells the owner only: "A review is ready for Codex: <path>". Next review file **268**, next session number **472**.
+- **Claude reviews (the owner, 2026-12-09: Codex is out of usage).** Each review file `C:/Users/johns/codex-reviews/shadow-army/<date>-codex-review-<n>.md` goes to a Claude reviewer tab (`r<n>-review<pr>`, brief like `.shadow/v2-tools/tasks/r474-review224.md`), on Opus per RUNBOOK 0.2 *Reviewers*. When Codex returns, tell the owner only: "A review is ready for Codex: <path>". Next review file **268**, next session number **477**.
+- **Parallel lanes for reviews (the owner, 2026-12-09):** keep several feature branches that clash with nothing building at once, so more PRs are in review at the same time.
 - **Merges:** standing approval for every PR Codex approves at its exact head with `Validation:` passing; merge bottom-up, retarget children first (V14). Do not delete merged branches without the owner.
 - **Parallel lanes (owner 2026-12-10):** keep up to three workers busy on separate feature branches whose files do not overlap; at each 5-minute tick fill a free slot from the queue below.
 - #199 Option A: the JSON soldier policy alone decides; delegates only narrow.
