@@ -5,7 +5,7 @@ import type { ChannelEvent, ChannelOptions, NativeChannel, NativeError, TurnResu
 import type { Identity } from "./contain/trees.js";
 import type { TreeListing } from "./contain/windows.js";
 import { redact } from "./logs.js";
-import { acpNativeError, CANCELLED_OUTCOME, MAX_BAD_LINES_IN_A_ROW, number, object, string, type AcpChannelOptions, type Frame } from "./acp.js";
+import { AcpChannel, acpNativeError, CANCELLED_OUTCOME, MAX_BAD_LINES_IN_A_ROW, number, object, string, type AcpChannelOptions, type Frame, type PendingTurn } from "./acp.js";
 import { resolveLaunch, spawnManagedProcess, type ManagedProcess } from "./processTree.js";
 
 const MAX_FRAME_BYTES = 16 * 1024 * 1024;
@@ -73,83 +73,14 @@ const isNewer = (found: number[], known: number[]): boolean => {
 /** CH-8: each newer version is noticed once per post office, however many channels connect with it. */
 const noticedVersions = new Set<string>();
 
-interface PendingTurn {
-  resolve: (result: TurnResult) => void;
-  text: string;
-  /** Set when `session/prompt` is sent: `session/load`'s replayed history before then is not this turn's. */
-  prompted: boolean;
-  stopped: boolean;
-  contextTokens?: number;
-}
-
 /** CH-4: one long-lived `grok agent <flags> stdio` process speaking ACP, one session, one `session/prompt` per message. */
-export class GrokChannel implements NativeChannel {
-  private readonly process: Promise<ManagedProcess>;
-  private readonly ready: Promise<void>;
-  private readonly requests = new Map<string, { resolve: (result: Frame) => void; reject: (error: Error) => void; timer?: NodeJS.Timeout }>();
-  /** CH-6: open `session/request_permission` requests, by the id the event names, to grok's own JSON-RPC id. */
-  private readonly approvals = new Map<string, unknown>();
-  private readonly decoder = new StringDecoder("utf8");
-  private readonly stderrDecoder = new StringDecoder("utf8");
-  /** The end of grok's standard error, redacted, for the message of a lost process. */
-  private stderrTail = "";
-  private buffer = "";
-  private nextId = 1;
-  private current?: PendingTurn;
-  private sessionId?: string;
-  private closePromise?: Promise<void>;
-  private closed = false;
-  private acceptFrames = true;
-  private badLines = 0;
-  private reason: NativeError = { kind: "transport", message: "grok channel closed" };
-  private stopTimer?: NodeJS.Timeout;
-  private stdout?: Readable;
-  private stderr?: Readable;
-  private paused = false;
-  private managed?: ManagedProcess;
-  private model?: string;
-  private stderrDone: Promise<void> = Promise.resolve();
-  private stdoutDone: Promise<void> = Promise.resolve();
-  private refusedStart = false;
-  private containmentFailed = false;
-  private resumeFailed = false;
-
-  constructor(private readonly options: GrokChannelOptions) {
-    this.process = this.spawn();
-    this.ready = this.open();
-    void this.ready.catch((error: unknown) => {
-      const flags = error as { refusedStart?: boolean; containmentFailed?: boolean; rpcError?: unknown } | undefined;
-      if (flags?.refusedStart) this.refusedStart = true;
-      if (flags?.containmentFailed) this.containmentFailed = true;
-      const kind = flags?.rpcError ? grokNativeError(flags.rpcError).kind : flags?.refusedStart ? "other" : "transport";
-      return this.failTransport(error instanceof Error ? error.message : String(error), kind);
-    });
+export class GrokChannel extends AcpChannel implements NativeChannel {
+  constructor(options: GrokChannelOptions) {
+    super(options, { cli: "grok", fixtureVersion: GROK_FIXTURE_VERSION, resumeMethod: "session/load" });
   }
 
-  private async spawn(): Promise<ManagedProcess> {
-    const command = this.options.command;
-    if (command && !isAbsolute(command.file)) throw Object.assign(new Error(`grok command ${command.file} is not an absolute path`), { refusedStart: true });
-    let launch;
-    try { launch = await resolveLaunch(command?.file ?? "grok", this.options.cwd, this.options.env ?? process.env); }
-    catch (error) {
-      const message = !command && (error as NodeJS.ErrnoException).code === "ENOENT" ? "grok was not found on PATH outside the soldier's folder; install grok" : `grok cannot be started: ${error instanceof Error ? error.message : String(error)}`;
-      throw Object.assign(new Error(message), { refusedStart: true });
-    }
-    if (launch.dropped.length) this.emit("raw", { type: "path", dropped: launch.dropped });
-    let child: ManagedProcess;
-    try { child = await spawnManagedProcess({ file: launch.file, identity: launch.real, args: grokArgs(this.options), cwd: this.options.cwd, env: launch.env }); }
-    catch (error) {
-      const flags = error as { launchRefused?: boolean; containmentFailed?: boolean } | undefined;
-      if (flags?.launchRefused) throw Object.assign(error as Error, { refusedStart: true });
-      if (flags?.containmentFailed) throw Object.assign(new Error(`grok process containment failed to start: ${(error as Error).message}`), { containmentFailed: true });
-      throw error;
-    }
-    if (child.droppedPath.length) this.emit("raw", { type: "path", dropped: child.droppedPath });
-    return child;
-  }
-
-  private emit(type: ChannelEvent["type"], data: unknown): void {
-    this.options.onEvent({ type, data });
+  protected args(): string[] {
+    return grokArgs(this.options);
   }
 
   private async ended(message: string): Promise<void> {
@@ -165,7 +96,7 @@ export class GrokChannel implements NativeChannel {
     await this.failTransport(tail ? `${message}: ${tail}` : message, kind === "other" ? "transport" : kind);
   }
 
-  private async open(): Promise<void> {
+  protected async open(): Promise<void> {
     const child = await this.process;
     this.managed = child;
     if (this.closed) return;
@@ -457,7 +388,7 @@ export class GrokChannel implements NativeChannel {
     await this.write({ jsonrpc: "2.0", id, result: answer });
   }
 
-  private async failTransport(message: string, kind: NativeError["kind"] = "transport"): Promise<void> {
+  protected async failTransport(message: string, kind: NativeError["kind"] = "transport"): Promise<void> {
     if (this.closed) return;
     this.reason = { kind, message };
     this.emit("error", this.reason);
