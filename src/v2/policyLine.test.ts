@@ -17,12 +17,17 @@ describe("boundPolicyLine (review 272 C1, C2)", () => {
     expect(line.endsWith(DECISION)).toBe(true);
     expect(line).not.toContain("…" + "…");
   });
-  it("keeps the start and the end of a missing-file error whose path is in it twice, and one with parentheses in the path", () => {
+  it("shortens a missing-file error's source path, in both places, and keeps the reason and the decision", () => {
     const path = "C:\\Users\\jsmith\\OneDrive - Contoso (work)\\Documents\\shadow\\policies\\team-a\\policy.json";
     const line = boundPolicyLine(`soldier policy (${path}): cannot be read (ENOENT: no such file or directory, open '${path}'); no soldier starts until it is fixed and the post office starts again`);
     expect(line.length).toBeLessThanOrEqual(POLICY_LINE_MAX);
-    expect(line.startsWith("soldier policy (C:\\Users")).toBe(true);
+    expect(line.startsWith("soldier policy (…/policy.json): cannot be read (ENOENT")).toBe(true);
+    expect(line).toContain("open '…/policy.json')");
     expect(line.endsWith("no soldier starts until it is fixed and the post office starts again")).toBe(true);
+  });
+  it("leaves a source path that fits whole", () => {
+    const line = boundPolicyLine("soldier policy (C:\\a (b)\\policy.json): cannot be read (ENOENT); no soldier starts");
+    expect(line).toBe("soldier policy (C:\\a (b)\\policy.json): cannot be read (ENOENT); no soldier starts");
   });
   it("cuts any very long line to the limit, ending as it ended", () => {
     const line = boundPolicyLine(`${"x".repeat(900)} the end`);

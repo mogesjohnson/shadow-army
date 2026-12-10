@@ -1,3 +1,5 @@
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { Command } from "commander";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -266,12 +268,14 @@ describe("sa live shows the policy start lines (ARM-9)", () => {
   });
 
   it("shows a missing policy file by its label and reason, and still says no soldier starts", async () => {
-    const path = "C:\\Users\\jsmith\\OneDrive - Contoso (work)\\Documents\\shadow\\policies\\team-a\\policy.json";
-    const load = loadPolicy({ SHADOW_POLICY: path }, { platform: "win32", readFile: (file) => { throw new Error(`ENOENT: no such file or directory, open '${file}'`); } });
+    // A real read of a file that is not there, under a long nested path with parentheses and spaces (review 276 C5).
+    const path = join(tmpdir(), "OneDrive - Contoso (work)", "Documents (shared)", "shadow army", "policies", "team-a (new)", "policy.json");
+    const load = loadPolicy({ SHADOW_POLICY: path }, { platform: process.platform });
     expect(load.ok).toBe(false);
+    expect(load.ok ? "" : load.error).toContain("ENOENT");
     await started({ type: "policy", data: { source: path, error: load.ok ? "" : load.error, message: policyStartLine(load) } });
     expect(errors[0]!.length).toBeLessThanOrEqual(210);
-    expect(errors[0]).toMatch(/^policy: soldier policy \(C:\\Users/);
+    expect(errors[0]).toMatch(/^policy: soldier policy \(…\/policy\.json\): cannot be read \(ENOENT: no such file or directory, open '…\/policy\.json'\)/);
     expect(errors[0]).toMatch(/no soldier starts until it is fixed and the post office starts again$/);
     expect(JSON.parse(logs.join("\n"))).toMatchObject({ status: "completed" });
   });
