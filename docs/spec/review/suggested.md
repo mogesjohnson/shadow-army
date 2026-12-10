@@ -21,7 +21,12 @@ From spike S6. agy 1.5.23 ships `agy acp`, an ACP server over stdio. Its changel
 - **Recommended:** C, then B if the approval relay and resume match the changelog; if the relay cannot be made to appear, A. Nothing in v2.0's M2 depends on it, since A works today.
 - **Decided (the owner, 2026-12-10, to orch-101): B.** "yes do B". The owner wants every soldier to work and send messages the same way. orch-101 runs a short check first (a permission request at cancel, `session/resume`), then the spec change (CH-5, CH-6, Q4) and an agy ACP adapter that shares grok's ACP code. Task: `.shadow/v2-tools/tasks/w494-agy-acp.md`.
 - **Can be undone:** yes, inside the repository.
-- **Status:** waits for the owner. CH-5 and Q4 are unchanged.
+- **Status:** done (2026-12-10, w494-agy-acp for orch-102). Spec v0.33 moves agy to `agy acp` (CH-5, CH-6, CH-9, CH-10, SES-2, section 5.1, M2-AC2, M2-AC7, M2-AC8, M4-AC1, S6, Q4). S5's finding stands: agy still runs in a discarded snapshot and never writes.
+- **Evidence from the check (S6 part 3, agy 1.5.23, `default` mode only, throwaway folders under `%TEMP%/w494-agy-acp/`; client and frames in `.shadow/v2-tools/spikes/agy-acp/`):**
+  - `session/resume` in a new `agy acp` process, given the id of a session whose process had exited, answered "ZEBRA-4417", the code word from the earlier turn. `session/load` answered the same and first replayed the history as `user_message_chunk` and `agent_message_chunk` updates.
+  - `session/new` with `_meta.antigravity.systemPrompt.append` (advertised in `initialize`'s `_meta`): the appended rule was followed in the first reply. This is the instructions slot Q4 asked about.
+  - Usage on each `session/prompt` answer, per turn: `inputTokens` (uncached), `cachedReadTokens` (not `cacheReadTokens`), `cachedWriteTokens`, `outputTokens` (holds `thoughtTokens`), `totalTokens`; plus `usage_update` notices with `used` and `size` (1,048,576).
+  - With fs and terminal advertised, no `session/request_permission` arrived in three more runs (new file, shell command, edit of an existing file). The cause is the owner's agy PreToolUse hook (`~/.gemini/config/hooks.json`, `agy_guard.py`): it denied `write_file` and the shell command (`tool_call_update` `failed`, "tool call denied by pre-tool hook") and allowed the edit, which agy made in `default` mode without asking. agy never called the client's `fs/*` or `terminal/*`. So the relay and a pending request at `session/cancel` are **not tested**; the hook was left as it is.
 
 ## S-12 Show soldier reports the way Claude Code shows a session's message (2026-12-05, the owner to orch-96)
 
