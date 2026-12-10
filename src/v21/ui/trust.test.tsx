@@ -156,4 +156,10 @@ describe("w418 trust card keys", () => {
     await app.waitUntilExit();
     expect(m.calls.some((c) => c.action === "trust")).toBe(false);
   });
+
+  it("marks a grok soldier's row untested and leaves the others", () => {
+    const row = (cli: string) => trustRows(100, { rows: [{ kind: "soldier", name: "Beru", cli, model: "m", autonomy: "auto" }] as never, typed: "", hint: "h" }, 12).map((r) => r.map((x) => x.text).join("")).join("\n");
+    expect(row("grok")).toContain("Beru · grok · m · auto · grok: untested");
+    expect(row("claude")).not.toContain("untested");
+  });
 });

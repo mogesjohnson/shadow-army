@@ -53,7 +53,7 @@ It is modeled on how Grok Bots work: a *chief of staff* bot delegates to special
 | Codex (gpt6.1-sol) | `codex` | Work-horse: builds features |
 | Claude (Opus 5.5) | `claude` | Second orchestrator, reviewer, high-effort work-horse |
 | Claude (Sonnet 5.5) | `claude` | Work-horse |
-| Grok Build | `grok` | Work-horse: builds features. **Never reviews.** |
+| Grok Build | `grok` | Work-horse: builds features. **Never reviews.** grok: untested (no subscription, 2026-12-10): built and tested against fakes only; live runs and recordings are not possible. |
 | Antigravity | `agy` | Research and testing only. **No coding** for now. |
 
 Routing is driven by [`orchestratorDelegate.md`](./orchestratorDelegate.md), which tells the monarch where each soldier excels and where it falls short. The hard rules (Grok never reviews, `agy` never writes) are enforced in code, not just suggested.

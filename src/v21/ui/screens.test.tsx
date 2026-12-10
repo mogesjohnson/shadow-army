@@ -11,6 +11,7 @@ import { ledgerRows } from "./ledgerRows.js";
 import { Ledger } from "./Ledger.js";
 import { plain, rowWidth, type Row } from "./layout.js";
 import type { ArmyView } from "./model.js";
+import { GROK_UNTESTED } from "./grokUntested.js";
 
 // The design's out/d1.txt without the canvas's right padding and the host's own last three lines.
 const SUMMARY_110 = String.raw`
@@ -57,7 +58,7 @@ const LEDGER_110 = [
 │ Iron          2       2  112k       2:14   $0.22   ✓ 2 files +42 −2 on shadow/iron                         │
 │ Igris         1       1  200k ⇥     2:45   $0.29   ⇥ handed off once, then a fresh session                 │
 │ Kaisel        1       1  142k ❄     0:22   $0.09   ✓ no blocking findings · began cold                     │
-│ Beru          1       1  64k        2:23   $0.04   ! 1 ask · answered Allow once                           │
+│ Beru          1       1  64k        2:23   $0.04   ! 1 ask · answered Allow once  grok: untested           │
 ╰────────────────────────────────────────────────────────────────────────────────────────────────────────────╯`.slice(1).split("\n"),
   SUMMARY_110[30],
 ];
@@ -128,6 +129,18 @@ describe("a narrow screen reflows instead of clipping", () => {
       expect(drawer).toContain(`$${l.costUsd!.toFixed(2)}`);
       expect(drawer).toContain(l.outcome.text);
     }
+  });
+  it("marks only the grok soldier untested in the ledger, at 110 and 44 columns, without clipping its name", () => {
+    for (const w of [110, 44]) {
+      const drawer = drawerText(from(text(ledgerRows(finishedTable(w), LEDGER_SCENE, LEDGER, 31)), "╭─ ✓ war ledger"));
+      expect(drawer.split(GROK_UNTESTED)).toHaveLength(2);
+      expect(drawer).toContain("Beru");
+    }
+  });
+  it("marks a grok worktree untested in the summary, and no other", () => {
+    const rows = (soldier: string) => drawerText(from(text(summaryRows(finishedTable(44), FINISHED_SCENE, { ...SUMMARY, worktrees: [{ soldier, line: "1 file" }] }, 31)), "╭─ ✓ summary"));
+    expect(rows("beru")).toContain(GROK_UNTESTED);
+    expect(rows("iron")).not.toContain("untested");
   });
   it("keeps each summary label with its value at 44x24", () => {
     const drawer = drawerText(from(text(summaryRows(finishedTable(44), FINISHED_SCENE, SUMMARY, 24)), "╭─ ✓ summary"));
