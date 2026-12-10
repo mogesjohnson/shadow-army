@@ -3,6 +3,7 @@ import { safeText, type ArmyView, type Tone } from "./model.js";
 import { drawerBox, finishedRows, rw, shown, wrapRow } from "./summaryRows.js";
 import { fit, type Row, type Seg } from "./layout.js";
 import type { TableScene } from "./tableRows.js";
+import { untested } from "./grokUntested.js";
 
 export interface LedgerLine {
   soldier: string; briefs: number; answers: number; peakK: number; time: string;
@@ -43,7 +44,8 @@ export function ledgerRows(view: ArmyView, scene: TableScene, lines: LedgerLine[
     const cost = Number.isFinite(l.costUsd) ? `$${l.costUsd!.toFixed(2)}` : "—";
     const t = (text: string) => shown(view, safeText(text));
     const name = seg(t(s?.name ?? l.soldier), s?.colour, true);
-    const outcome: Row = [seg(l.outcome.mark, l.outcome.mark === "✓" ? "ok" : "wn"), seg(` ${t(l.outcome.text)}`)];
+    const flag = untested(s?.host);
+    const outcome: Row = [seg(l.outcome.mark, l.outcome.mark === "✓" ? "ok" : "wn"), seg(` ${t(l.outcome.text)}`), ...(flag ? [seg(`  ${flag}`, "wn")] : [])];
     return { row: columns(name, String(l.briefs), String(l.answers), peak, t(l.time), cost, outcome), block: block(name, { ...l, time: t(l.time) }, peak, cost, outcome, inner) };
   });
   // The switch hint is kept: the descriptive text gives up cells before it does.

@@ -4,6 +4,7 @@ import { cardRows, type CardInfo } from "./cardRows.js";
 import { monarchRows } from "./boardRows.js";
 import { cells, fit, lr, rowWidth, type Row, type Seg } from "./layout.js";
 import { tableRows, type TableScene } from "./tableRows.js";
+import { GROK_UNTESTED, untested } from "./grokUntested.js";
 
 /** What the last answer said, and what each worktree holds. */
 export interface Summary {
@@ -180,7 +181,7 @@ export function summaryRows(view: ArmyView, scene: TableScene, sum: Summary, hei
   return finishedRows(view, scene, height, (room) => drawerBox(view, title, [
     ...field("answered", sum.answered),
     ...facts,
-    ...sum.worktrees.flatMap((tw) => flow([seg(who(tw.soldier), soldier(tw.soldier)?.colour), seg(`  ${t(tw.line)}`, "dm")])),
+    ...sum.worktrees.flatMap((tw) => flow([seg(who(tw.soldier), soldier(tw.soldier)?.colour), seg(`  ${t(tw.line)}`, "dm"), ...(untested(soldier(tw.soldier)?.host) ? [seg(`  ${GROK_UNTESTED}`, "wn")] : [])])),
     ...flow([seg("✓ The shadows return.", "ok", true), seg(spent && `  ${spent}${money(scene.briefs.costUsd) ? " where the CLIs report a cost" : ""}`, "dm")]),
     ...flow([seg("nothing is running · /send <soldier> <message> to type to one", "dm")]),
   ], room));

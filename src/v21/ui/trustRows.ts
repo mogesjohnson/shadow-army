@@ -4,6 +4,7 @@ import type { TrustRow } from "../../v2/cli.js";
 import { policyRowLines, SOLDIER_POLICY } from "../../v2/trustRows.js";
 import { escaped, TRUST_ANSWER, TRUST_QUESTION } from "../../v2/cli.js";
 import { fit, type Row } from "./layout.js";
+import { untested } from "./grokUntested.js";
 
 export interface TrustScene {
   rows: TrustRow[];
@@ -17,7 +18,7 @@ export const TRUST_HINT = `type "${TRUST_ANSWER}" then enter · esc clears · q 
 
 const rowLines = (r: TrustRow): string[] =>
   r.kind === "file" && r.name === SOLDIER_POLICY ? policyRowLines(r, escaped) : [r.kind === "file" ? `${r.state.padEnd(7)} ${escaped(r.name)}${r.soldier ? ` (${escaped(r.soldier)})` : ""}  ${r.hash.slice(0, 12)}`
-  : r.kind === "soldier" ? [r.name, r.cli, r.model, r.autonomy].map(escaped).join(" · ")
+  : r.kind === "soldier" ? [r.name, r.cli, r.model, r.autonomy, untested(r.cli)].filter(Boolean).map(escaped).join(" · ")
   : `${escaped(r.file)} server ${escaped(r.name)}: ${escaped(r.target)}`];
 
 /** `width` by `height` cells: a line is clipped with an ellipsis, never wrapped, and the question and the typed line stay in view. */
