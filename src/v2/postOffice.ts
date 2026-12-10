@@ -22,7 +22,8 @@ import { compareStart, containmentFailedMessage, DownSoldiers, holdGuardOpen, pa
 import { launcherChanged } from "./contain/windows.js";
 import { readVerifiedTrees, sweepTrees, systemOps, type SweepOps, type VerifiedTree } from "./contain/sweep.js";
 import type { LeaseRecord } from "./lease.js";
-import { resolveShadowNames, shadowName } from "./roster.js";
+import { policyStartLine, resolveShadowNames, shadowName, soldierStartLine } from "./roster.js";
+import { loadPolicy, resolveSoldier, type PolicyLoad } from "./policy.js";
 import { buildRoster, RosterError } from "../core/roster.js";
 import { parseConfig } from "../core/config.js";
 import { parseDelegateV2 } from "../core/delegate.js";
@@ -139,6 +140,16 @@ export interface OfficeOptions {
   backgroundPollMs?: number;
   /** ARM-7: the home whose `.shadow-army/trust/` holds the accepted hashes. Tests pass their own. */
   trustHome?: string;
+  /** ARM-9: the soldier policy as loaded; tests pass their own. Default: read once from `SHADOW_POLICY` at construction. */
+  policy?: PolicyLoad;
+}
+
+/** The channel's options with `env`, which the default `ClaudeChannel` launches from. */
+const withSoldierEnvironment = <T extends object>(options: T): T => ({ ...options, env: soldierEnvironment() });
+
+/** ARM-9 (CH-1): the post office's own environment without `SHADOW_POLICY`, in any case, so no soldier reads or passes it on. */
+export function soldierEnvironment(base: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  return Object.fromEntries(Object.entries(base).filter(([key]) => key.toUpperCase() !== "SHADOW_POLICY"));
 }
 
 /** PO-1: each turn's checkout baseline is kept on disk while the turn runs, so a later post office can close its guard. */
@@ -380,6 +391,8 @@ export class PostOffice {
    * roster is the caller's own and stands, but the folder's files are still checked before any session opens.
    */
   private roster: Roster;
+  /** ARM-9: read once at start; a bad one refuses every soldier start and is never replaced by the default. */
+  private readonly policy: PolicyLoad;
   /** ARM-3: a supplied roster's names are validated at construction; a loaded one's at each gate. */
   private names: ReadonlyMap<string, string>;
   /** ARM-7 (C4): the folder's one card as last shown; an acceptance must name its identity. */
@@ -464,6 +477,7 @@ export class PostOffice {
   private constructor(root: string, private readonly repo: GitRepo, private readonly git: GitFactory,
     private readonly snapshots: { ok: true; root: string } | { ok: false; reason: string }, private readonly options: OfficeOptions) {
     this.root = root;
+    this.policy = options.policy ?? loadPolicy(process.env);
     this.officeGit = this.harness(repo);
     if (options.processOps !== undefined) this.ops = options.processOps ?? undefined;
     else { try { this.ops = systemOps(); } catch { this.ops = undefined; } }
@@ -632,6 +646,8 @@ export class PostOffice {
     const office = new PostOffice(root, repo, gitFor, snapshots, options);
     office.lastLogEnd = await stat(join(root, ".shadow", "v2", "logs", "post-office.jsonl")).then((file) => file.mtime.toISOString(), () => undefined);
     await office.logs.write("post-office", { type: "started", time: new Date().toISOString(), pid: process.pid });
+    const policy = office.policy;
+    office.record({ type: "policy", data: { source: policy.source, ...(policy.ok ? { hash: policy.hash } : { error: policy.error }), message: policyStartLine(policy) } });
     if (!snapshots.ok) office.record({ type: "snapshot_root", data: { ok: false, reason: snapshots.reason } });
     // WSP-10: every office-side git call checks the repository's git state against the trusted one, before and after.
     // Its state sits beside the logs, not in them: a log folder that breaks must not take the hold's record with it.
@@ -1102,6 +1118,7 @@ export class PostOffice {
     if (spec.cli !== "claude") throw new Error(`${key}: ${spec.cli} live channels are not implemented in M1`);
     // Hard rule: writes need the build role and a soldier the roster lets write. Nothing starts otherwise.
     if (claims?.length && (!spec.write || !spec.roles.includes("build"))) throw new Error(`${key} cannot write: claims need the build role and write access in the roster`);
+    const startLines = this.admit(spec, policy.names.get(key) ?? key, !!claims?.length);
     // SI-3: the size refusal comes first, so nothing is allocated for a soldier that cannot open, and the log keeps the count and section.
     let instructions: string;
     try { instructions = buildStandingInstructions(policy.roster, spec, { readOnly: !claims?.length, names: policy.names }); }
@@ -1152,7 +1169,29 @@ export class PostOffice {
     }
     this.sessions.set(key, session);
     this.record({ soldier: key, type: "opened", data: { session: id, cwd, ...(ws ? { branch: ws.branch, claims: session.write!.claims } : {}) } }, session);
+    for (const line of startLines) this.record(line, session);
     return session;
+  }
+
+  /**
+   * ARM-9: the soldier policy loaded at start decides before anything of the session is made. A bad policy refuses every
+   * soldier, never falling back to the default; no entry, a `blocked` one, or claims for a soldier with no build refuse
+   * this one, naming why. A start that passes returns its line, and a line naming both files where they disagree.
+   */
+  private admit(spec: SoldierSpec, name: string, write: boolean): OfficeEvent[] {
+    const policy = this.policy;
+    const resolved = policy.ok ? resolveSoldier(policy.policy, spec, { roles: spec.roles, forbidden: spec.forbidden, write: spec.write }, policy.source) : undefined;
+    const noBuild = resolved?.ok && write && resolved.readOnly
+      ? `${spec.key} cannot write: ${resolved.readOnlyBy === "policy" ? `the soldier policy entry ${resolved.entry.cli} ${resolved.entry.model} (${policy.source}) gives it no build` : "orchestratorDelegate.md gives it no build"}` : undefined;
+    const reason = !policy.ok ? `${spec.key} can't start: ${policy.error}` : !resolved!.ok ? `${spec.key} can't start: ${resolved!.reason}` : noBuild;
+    if (reason !== undefined) {
+      this.record({ soldier: spec.key, type: "refused", data: { reason } });
+      throw new Error(reason);
+    }
+    if (!resolved?.ok) return [];
+    return [{ soldier: spec.key, type: "soldier_policy", data: { entry: `${resolved.entry.cli} ${resolved.entry.model}`, kinds: resolved.kinds, readOnly: resolved.readOnly,
+      ...(resolved.readOnlyBy ? { readOnlyBy: resolved.readOnlyBy } : {}), message: soldierStartLine(name, spec, resolved) } },
+    ...resolved.notes.map((note) => ({ soldier: spec.key, type: "policy_note", data: { message: note } }))];
   }
 
   /**
@@ -1404,7 +1443,8 @@ export class PostOffice {
     const generation = ++session.generation;
     session.restartPending = false;
     session.identified = false;
-    session.channel = this.factory({ cwd: session.cwd, model: session.spec.model, autonomy: session.spec.autonomy, instructions: session.instructions,
+    // ARM-9: the CLI's environment carries no `SHADOW_POLICY`; a test's factory passes it on with the rest of the options.
+    session.channel = this.factory(withSoldierEnvironment({ cwd: session.cwd, model: session.spec.model, autonomy: session.spec.autonomy, instructions: session.instructions,
       onEvent: (event: ChannelEvent) => {
         if (generation !== session.generation) return;
         this.recordNative(session, event);
@@ -1465,7 +1505,7 @@ export class PostOffice {
           if (!session.active) this.restart(session);
         }
       },
-    });
+    }));
     // PO-7: a session opened, restarted or reconnected while the backlog is full starts with its output unread.
     if (this.backlogFull) session.channel.pause?.();
   }
@@ -1539,6 +1579,7 @@ export class PostOffice {
       : spec.cli !== "claude" ? `${key}: ${spec.cli} live channels are not implemented in M1`
       : session.write && (!spec.write || !spec.roles.includes("build")) ? `${key} cannot write any more: claims need the build role and write access in the roster` : undefined;
     if (refused) throw new Error(`${refused}; reconnect`);
+    for (const line of this.admit(spec!, policy.names.get(key) ?? key, !!session.write)) this.record(line, session);
     if (session.write && !(await this.renewLease(session))) throw new Error("the claims lease was lost, so the files may have changed hands; reconnect to start fresh");
     session.spec = spec!;
     session.instructions = buildStandingInstructions(policy.roster, spec!, { readOnly: !session.write, names: policy.names });

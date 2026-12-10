@@ -5,6 +5,7 @@ import { loadConfig } from "../core/config.js";
 import { loadDelegateV2 } from "../core/delegate.js";
 import { buildRoster, RosterError, type Roster } from "../core/roster.js";
 import { loadRules, RulesError, type Rules } from "../core/rules.js";
+import { KINDS, type PolicyLoad, type Resolved } from "./policy.js";
 
 /** ARM-3: the shadow names 2.0 sets by default. */
 export const DEFAULT_SHADOW_NAMES: Readonly<Record<string, string>> = {
@@ -71,6 +72,20 @@ export function loadConfiguredShadowNames(cwd = process.cwd()): Record<string, s
     out[key] = value;
   }
   return out;
+}
+
+/** ARM-9: the policy's start line: its source and the start of its hash, or its error word for word, which names its source. */
+export function policyStartLine(load: PolicyLoad): string {
+  return load.ok ? `soldier policy · ${load.source} · ${load.hash.slice(0, 12)}` : `${load.error}; no soldier starts until it is fixed and the post office starts again`;
+}
+
+/** ARM-9: a soldier's start line: the entry it took, the kinds it has and lacks, and whether it is read-only, and by which file. */
+export function soldierStartLine(name: string, soldier: { readonly cli: string; readonly model?: string }, resolved: Extract<Resolved, { ok: true }>): string {
+  const missing = KINDS.filter((kind) => !resolved.kinds.includes(kind));
+  const by = resolved.readOnlyBy === "policy" ? "soldier policy" : "orchestratorDelegate.md";
+  return [`${name} · ${soldier.cli} ${soldier.model || "(no model)"}`, `entry ${resolved.entry.cli} ${resolved.entry.model}`,
+    resolved.kinds.join(", ") || "no kinds", ...(missing.length ? [`no ${missing.join(", no ")}`] : []),
+    resolved.readOnly ? `read-only (${by})` : "builds"].join(" · ");
 }
 
 export interface V2Roster {
