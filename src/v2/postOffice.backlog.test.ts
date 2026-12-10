@@ -13,7 +13,7 @@ useOfficeHooks();
 // Each test makes a real repository and opens (and often sends to) a soldier: a worktree, a snapshot and several git
 // processes, measured at about 1 s to create the office, 3 s to open and 5 s to send on a loaded machine. That is real work,
 // not a wait, so under load it passes the 5 s default (reviews 235, 239, 244, 247); the budget is stated here once.
-vi.setConfig({ testTimeout: 30_000 });
+vi.setConfig({ testTimeout: process.platform === "win32" ? 60_000 : 30_000 }); // Windows keeps vitest.config.ts's 60 s
 
 // `plain` stands for a CLI whose channel has no pause (other CLIs, test doubles).
 const roster = makeRoster({
@@ -213,7 +213,7 @@ describe("PO-8: the owner's stop line names each background task claude did not 
     offices.push(made);
     const run = async (text: string) => {
       const state = { done: false }, result = made.send("scout", text).finally(() => { state.done = true; });
-      await until(() => events.some((event) => event.type === "background_work"));
+      await until(() => events.some((event) => event.type === "background_work"), { timeoutMs: 20_000, what: "background_work event" });
       return { result, state };
     };
     return { office: made, run };
@@ -263,7 +263,7 @@ describe("PO-8: the owner's stop line names each background task claude did not 
     await made.open("scout");
     made.backlog(true);
     const result = made.send("scout", "run t2");
-    await until(() => events.some((event) => event.type === "background_work"));
+    await until(() => events.some((event) => event.type === "background_work"), { timeoutMs: 20_000, what: "background_work event" });
     await made.interrupt("scout");
     expect((await result).status).toBe("interrupted");
     await late;

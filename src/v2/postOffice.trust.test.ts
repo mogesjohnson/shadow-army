@@ -19,7 +19,7 @@ useOfficeHooks();
 // Each test makes a real repository and opens (and often sends to) a soldier: a worktree, a snapshot and several git
 // processes, measured at about 1 s to create the office, 3 s to open and 5 s to send on a loaded machine. That is real work,
 // not a wait, so under load it passes the 5 s default (reviews 235, 239, 244, 247); the budget is stated here once.
-vi.setConfig({ testTimeout: 30_000 });
+vi.setConfig({ testTimeout: process.platform === "win32" ? 60_000 : 30_000 }); // Windows keeps vitest.config.ts's 60 s
 const homes: string[] = [];
 afterEach(async () => { await Promise.all(homes.splice(0).map((home) => rm(home, { recursive: true, force: true }))); });
 

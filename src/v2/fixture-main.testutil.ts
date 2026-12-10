@@ -11,12 +11,13 @@ export const credential = "ab".repeat(32);
 export const roster = makeRoster({ scout: { cli: "claude", model: "synthetic", roles: ["review"], write: false } });
 const fake = fileURLToPath(new URL("../../test/fakes/claude.mjs", import.meta.url));
 export const factory: ChannelFactory = (options) => new ClaudeChannel({ ...options, interruptTimeoutMs: 500, command: { file: process.execPath, args: [fake] } });
-export async function until(check: () => boolean | Promise<boolean>): Promise<void> {
-  for (let i = 0; i < 600; i++) {
-    if (await check()) return;
+/** Polls every 10 ms for `timeoutMs` (6 s by default); `what` names the event in the failure, so a missing event reads differently from slow setup. */
+export async function until(check: () => boolean | Promise<boolean>, { timeoutMs = 6000, what = "expected integration event" } = {}): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!(await check())) {
+    if (Date.now() >= deadline) throw new Error(`${what} did not arrive within ${timeoutMs} ms`);
     await new Promise((done) => setTimeout(done, 10));
   }
-  throw new Error("expected integration event did not arrive");
 }
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   if (process.argv.includes("--launcher")) {
