@@ -868,6 +868,13 @@ describe("the mod's trust dialog (ARM-7, M1-AC13)", () => {
     expect(asks[0]!.options.options).toEqual(["Not now", "Trust these files"]);
   });
 
+  it("shows the soldier policy row with its source, state, hash and build added", async () => {
+    const { respond } = office(undefined, [ROWS[0], { kind: "file" as const, name: "soldier policy", state: "new" as const, hash: "d".repeat(64), source: "/r/policy\u001b.json", changes: [{ soldier: "Tusk", cli: "agy", model: "gemini-x", change: "build added" }] }]);
+    const { send, logs } = await mod(respond, { answer: "Not now", ownOpen: true });
+    await send(run);
+    expect(logs).toContain(`Shadow Army \u{b7} trust \u{b7} soldier policy \u{b7} /r/policy\\u{1b}.json \u{b7} new \u{b7} ${"d".repeat(12)} \u{b7} Tusk \u{b7} agy \u{b7} gemini-x \u{b7} build added`);
+  });
+
   it.each([["Not now"], ["trust these files"], ["Trust these files, and more"], [""], [new Error("dismissed")]])("starts nothing on %s", async (answer) => {
     const { state, respond } = office();
     const { send } = await mod(respond, { answer: answer as string | Error, ownOpen: true });
