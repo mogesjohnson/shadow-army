@@ -97,3 +97,179 @@ interface PendingTurn {
 }
 
 /** CH-4: one long-lived `grok agent <flags> stdio` process speaking ACP, one session, one `session/prompt` per message. */
+export class GrokChannel implements NativeChannel {
+  private readonly process: Promise<ManagedProcess>;
+  private readonly ready: Promise<void>;
+  private readonly requests = new Map<string, { resolve: (result: Frame) => void; reject: (error: Error) => void; timer?: NodeJS.Timeout }>();
+  /** CH-6: open `session/request_permission` requests, by the id the event names, to grok's own JSON-RPC id. */
+  private readonly approvals = new Map<string, unknown>();
+  private readonly decoder = new StringDecoder("utf8");
+  private readonly stderrDecoder = new StringDecoder("utf8");
+  /** The end of grok's standard error, redacted, for the message of a lost process. */
+  private stderrTail = "";
+  private buffer = "";
+  private nextId = 1;
+  private current?: PendingTurn;
+  private sessionId?: string;
+  private closePromise?: Promise<void>;
+  private closed = false;
+  private acceptFrames = true;
+  private badLines = 0;
+  private reason: NativeError = { kind: "transport", message: "grok channel closed" };
+  private stopTimer?: NodeJS.Timeout;
+  private stdout?: Readable;
+  private stderr?: Readable;
+  private paused = false;
+  private managed?: ManagedProcess;
+  private model?: string;
+  private stderrDone: Promise<void> = Promise.resolve();
+  private stdoutDone: Promise<void> = Promise.resolve();
+  private refusedStart = false;
+  private containmentFailed = false;
+  private resumeFailed = false;
+
+  constructor(private readonly options: GrokChannelOptions) {
+    this.process = this.spawn();
+    this.ready = this.open();
+    void this.ready.catch((error: unknown) => {
+      const flags = error as { refusedStart?: boolean; containmentFailed?: boolean; rpcError?: unknown } | undefined;
+      if (flags?.refusedStart) this.refusedStart = true;
+      if (flags?.containmentFailed) this.containmentFailed = true;
+      const kind = flags?.rpcError ? grokNativeError(flags.rpcError).kind : flags?.refusedStart ? "other" : "transport";
+      return this.failTransport(error instanceof Error ? error.message : String(error), kind);
+    });
+  }
+
+  private async spawn(): Promise<ManagedProcess> {
+    const command = this.options.command;
+    if (command && !isAbsolute(command.file)) throw Object.assign(new Error(`grok command ${command.file} is not an absolute path`), { refusedStart: true });
+    let launch;
+    try { launch = await resolveLaunch(command?.file ?? "grok", this.options.cwd, this.options.env ?? process.env); }
+    catch (error) {
+      const message = !command && (error as NodeJS.ErrnoException).code === "ENOENT" ? "grok was not found on PATH outside the soldier's folder; install grok" : `grok cannot be started: ${error instanceof Error ? error.message : String(error)}`;
+      throw Object.assign(new Error(message), { refusedStart: true });
+    }
+    if (launch.dropped.length) this.emit("raw", { type: "path", dropped: launch.dropped });
+    let child: ManagedProcess;
+    try { child = await spawnManagedProcess({ file: launch.file, identity: launch.real, args: grokArgs(this.options), cwd: this.options.cwd, env: launch.env }); }
+    catch (error) {
+      const flags = error as { launchRefused?: boolean; containmentFailed?: boolean } | undefined;
+      if (flags?.launchRefused) throw Object.assign(error as Error, { refusedStart: true });
+      if (flags?.containmentFailed) throw Object.assign(new Error(`grok process containment failed to start: ${(error as Error).message}`), { containmentFailed: true });
+      throw error;
+    }
+    if (child.droppedPath.length) this.emit("raw", { type: "path", dropped: child.droppedPath });
+    return child;
+  }
+
+  private emit(type: ChannelEvent["type"], data: unknown): void {
+    this.options.onEvent({ type, data });
+  }
+
+  private async ended(message: string): Promise<void> {
+    if (this.closed) return;
+    this.paused = false;
+    this.stdout?.resume(); this.stderr?.resume();
+    let timer: NodeJS.Timeout | undefined;
+    // Both streams are read to their end first, so a prompt's answer written just before the exit still ends its turn (PO-8).
+    await Promise.race([Promise.all([this.stderrDone, this.stdoutDone]), new Promise((resolve) => { timer = setTimeout(resolve, STDERR_DRAIN_MS); })]);
+    clearTimeout(timer);
+    const tail = this.stderrTail.trim();
+    const kind = tail ? grokNativeError({ message: tail }).kind : "other";
+    await this.failTransport(tail ? `${message}: ${tail}` : message, kind === "other" ? "transport" : kind);
+  }
+
+  private async open(): Promise<void> {
+    const child = await this.process;
+    this.managed = child;
+    if (this.closed) return;
+    this.stderrDone = new Promise((resolve) => { child.stderr.once("end", () => resolve()); child.stderr.once("close", () => resolve()); });
+    this.stdoutDone = new Promise((resolve) => { child.stdout.once("end", () => resolve()); child.stdout.once("close", () => resolve()); });
+    child.stdout.on("data", (chunk: Buffer) => this.read(this.decoder.write(chunk)));
+    child.stdout.on("end", () => {
+      this.read(this.decoder.end());
+      if (this.buffer.trim()) this.parseLine(this.buffer);
+      this.buffer = "";
+      void this.ended("grok output stream ended");
+    });
+    child.stdout.on("error", (error: Error) => { void this.failTransport(error.message); });
+    child.stdin.on("error", (error: Error) => { void this.failTransport(error.message); });
+    child.stderr.on("data", (chunk: Buffer) => {
+      const text = this.stderrDecoder.write(chunk);
+      this.stderrTail = String(redact(this.stderrTail + text)).slice(-500);
+      this.emit("raw", { type: "stderr", text });
+    });
+    this.stderr = child.stderr;
+    if (this.paused) child.stderr.pause();
+    void child.exited.then((exit) => this.ended(`grok process ended (${exit.code ?? exit.signal ?? "unknown"})`)).catch((error: unknown) => this.failTransport(error instanceof Error ? error.message : String(error)));
+    // No file system or terminal is offered: grok uses its own tools, under its own permission mode (CH-7).
+    const init = await this.request("initialize", { protocolVersion: 1, clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false }, clientInfo: { name: "shadow_army", title: "Shadow Army", version: "2" } });
+    this.noteVersion(string(object(init._meta)?.agentVersion) ?? string(object(init.agentInfo)?.version));
+    const resume = this.options.resumeSessionId;
+    // CH-4: the instructions go in `_meta.rules`, beside grok's own prompt, never in its place (CH-7).
+    const params = { cwd: this.options.cwd, mcpServers: [], _meta: { rules: this.options.instructions } };
+    let answer: Frame;
+    try {
+      if (resume && object(init.agentCapabilities)?.loadSession !== true) throw new Error("grok does not offer session/load, so the session cannot be resumed");
+      // CH-9: `session/load` replays the history as updates; with no running turn they are recorded, not shown as a reply.
+      answer = await this.request(resume ? "session/load" : "session/new", resume ? { sessionId: resume, ...params } : params);
+    } catch (error) { if (resume) this.resumeFailed = true; throw error; }
+    this.sessionId = resume ?? string(answer.sessionId);
+    if (!this.sessionId) throw new Error("grok answered session/new with no session id");
+    if (resume) this.emit("raw", { type: "resumed", sessionId: this.sessionId });
+    await this.chooseModel(answer);
+    // Pausing (PO-7) only once the session is open: earlier, it would starve the handshake's own answers.
+    this.stdout = child.stdout;
+    if (this.paused && !this.closed) child.stdout.pause();
+  }
+
+  /** The soldier's model, through the session's own `model` config option where grok lists one; a refusal is said, not fatal. */
+  private async chooseModel(answer: Frame): Promise<void> {
+    const options = Array.isArray(answer.configOptions) ? answer.configOptions.map(object) : [];
+    const option = options.find((entry) => entry?.id === "model");
+    const current = string(option?.currentValue) ?? string(object(answer.models)?.currentModelId);
+    this.model = current;
+    if (!this.options.model || current === this.options.model) return;
+    if (!option) { this.emit("raw", { type: "model_unavailable", requested: this.options.model, running: current ?? null, reason: "grok lists no model option for the session" }); return; }
+    try {
+      await this.request("session/set_config_option", { sessionId: this.sessionId, configId: "model", value: this.options.model });
+      this.emit("raw", { type: "model_changed", from: current, to: this.options.model });
+      this.model = this.options.model;
+    } catch (error) {
+      this.emit("error", { kind: "other", message: `grok runs model ${current ?? "(unknown)"}, and refused ${this.options.model}: ${error instanceof Error ? error.message : String(error)}` } satisfies NativeError);
+    }
+  }
+
+  /** CH-8: a grok newer than the fixtures connects, and says so once per version. */
+  private noteVersion(text: string | undefined): void {
+    const found = versionParts(text);
+    if (!found) return;
+    const version = found.join(".");
+    this.emit("raw", { type: "version", cli: "grok", version });
+    if (!isNewer(found, versionParts(GROK_FIXTURE_VERSION)!) || noticedVersions.has(version)) return;
+    noticedVersions.add(version);
+    this.emit("raw", { type: "version_newer", cli: "grok", version, fixtures: GROK_FIXTURE_VERSION, message: `grok ${version} is newer than its adapter's fixtures (${GROK_FIXTURE_VERSION})` });
+  }
+
+  pause(): void {
+    this.paused = true;
+    if (!this.closed) { this.stdout?.pause(); this.stderr?.pause(); }
+  }
+
+  resume(): void {
+    this.paused = false;
+    if (!this.closed) { this.stdout?.resume(); this.stderr?.resume(); }
+  }
+
+  get guardian(): Identity | undefined {
+    return this.managed?.guardian;
+  }
+
+  async list(): Promise<TreeListing> {
+    const managed = await this.process.catch(() => undefined);
+    if (!managed) return { status: "incomplete", reason: "the grok process did not start", lastVerified: [] };
+    if (!managed.list) return { status: "incomplete", reason: "this platform's containment driver cannot list its tree", lastVerified: [] };
+    const listing = await managed.list();
+    return Array.isArray(listing) ? { status: "listed", processes: listing.map(({ pid, startTime }) => ({ pid, startTime })) } : listing;
+  }
+
