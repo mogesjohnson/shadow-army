@@ -6,12 +6,19 @@ The owner pre-approved the orchestrator's recommendations on 2026-11-23. Each en
 
 ## S-13 Move agy's channel from stream-json to `agy acp` (2026-12-09, w460-s6-spec for aiconnections-ab)
 
-From spike S6. agy 1.5.23 ships `agy acp`, an ACP server over stdio. Its changelog (not tested live) lists `session/cancel` (ends the prompt as `cancelled`), `session/request_permission` (closed on cancel), steering a running turn by sending another prompt, `default`, `accept-edits` and `plan` modes, and `session/resume`. agy over stream-json has no stdin interrupt (only Ctrl+C) and no approval protocol, and a `control_request` ends the session with exit code 2 (S5). CH-5 now has agy on stream-json, so agy is stopped as a CLI with no interrupt and resumed by id (CH-10, CH-9, M2-AC6). Not tested: `agy acp` live, and agy's kill-and-resume over stream-json.
+From spike S6. agy 1.5.23 ships `agy acp`, an ACP server over stdio. Its changelog lists `session/cancel` (ends the prompt as `cancelled`), `session/request_permission` (closed on cancel), steering a running turn by sending another prompt, `default`, `accept-edits` and `plan` modes, and `session/resume`. S6 part 2 (2026-12-09, w463) then ran it live: cancel and steering match the changelog, and the approval relay was not reproduced (see Evidence). agy over stream-json has no stdin interrupt (only Ctrl+C) and no approval protocol, and a `control_request` ends the session with exit code 2 (S5). CH-5 now has agy on stream-json, so agy is stopped as a CLI with no interrupt and resumed by id (CH-10, CH-9, M2-AC6). Not tested: `agy acp`'s `session/request_permission` and `session/resume`, and agy's kill-and-resume over stream-json.
+
+**Evidence from the live run (agy 1.5.23, `agy acp`):**
+
+- `session/cancel` mid-turn: the original `session/prompt` ended with `stopReason: "cancelled"` 92 ms later, with non-zero `usage`, and the next prompt in the session knew the stopped one (history kept).
+- A second `session/prompt` mid-turn was accepted: the first ended early with a plain `end_turn` and no usage, and the second answered the combined request.
+- `session/request_permission` did not arrive in three runs (a file write, a shell command, the shell command under `accept-edits`), so it is **not reproduced**, not shown absent. The tool calls ended on their own, and the client advertised no fs or terminal capability, which may be why. The `auto` mode was not tried.
+- grok 1.0.70, the other half of the spike, was blocked: not signed in, so its cancel, approval and steer stay untested.
 
 - **Option A, stay on stream-json:** nothing changes in CH-5, CH-6 or Q4. agy keeps no stdin interrupt and no approval relay, and every stop is a kill and `--conversation` resume (not tested).
 - **Option B, move agy to `agy acp` like grok:** agy gets a cancel, an approval relay and ACP resume, and shares grok's ACP adapter code. It changes CH-5 (the channel), CH-6 (agy's requests join the relay) and Q4, and adds an agy ACP contract fixture. The S5 finding that agy writes even in plan mode still stands, so the discarded snapshot stays.
-- **Option C, try it first:** run `agy acp` live (cancel, a pending permission at the cancel, steer, resume) as a small spike, then decide between A and B.
-- **Recommended:** C, then B if the live run matches the changelog. Nothing in v2.0's M2 depends on it, since A works today.
+- **Option C, finish the spike first:** cancel and steer are now seen live; still to run are a pending permission at the cancel (needs a way to make agy ask) and `session/resume`, then decide between A and B.
+- **Recommended:** C, then B if the approval relay and resume match the changelog; if the relay cannot be made to appear, A. Nothing in v2.0's M2 depends on it, since A works today.
 - **Can be undone:** yes, inside the repository.
 - **Status:** waits for the owner. CH-5 and Q4 are unchanged.
 
