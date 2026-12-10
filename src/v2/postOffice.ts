@@ -152,6 +152,8 @@ export interface OfficeOptions {
   processOps?: SweepOps | null;
   /** How often a turn held for background work lists its tree again (PO-8: 1 s); tests pass less. */
   backgroundPollMs?: number;
+  /** PO-8: how long a turn waits on processes it started before the owner is told once that s stops them (10 min); tests pass less. */
+  treeNoticeMs?: number;
   /** ARM-7: the home whose `.shadow-army/trust/` holds the accepted hashes. Tests pass their own. */
   trustHome?: string;
   /** ARM-9: the soldier policy as loaded; tests pass their own. Default: read once from `SHADOW_POLICY` at construction. */
@@ -230,7 +232,7 @@ const taskFrame = (event: ChannelEvent): { subtype: "task_started" | "task_notif
     ? { subtype: frame.subtype, id: frame.task_id } : undefined;
 };
 /** How often a turn held for background work lists its tree again (PO-8). */
-const BACKGROUND_POLL_MS = 1_000;
+const BACKGROUND_POLL_MS = 1_000, TREE_NOTICE_MS = 600_000, STOP_END_MS = 10_000;
 /** A process's whole identity (PO-16): a reused pid is another process. */
 const identityKey = (one: Identity): string => `${one.pid}@${one.startTime}@${one.creationTime ?? ""}`;
 
@@ -276,6 +278,8 @@ interface Session {
   /** PO-8: claude's background tasks, from `task_started` until its `task_notification`, and the ids already reported. */
   tasks?: Set<string>;
   reportedTasks?: Set<string>;
+  /** PO-8: processes that joined the tree during the turn and still run, by identity; those in it at the turn's start are its session services. */
+  treeWork?: Map<string, Identity>;
   /** PO-8: the turn is held for its background tasks; `settle` wakes the hold. */
   holding?: boolean;
   settle?: () => void;
@@ -1375,9 +1379,9 @@ export class PostOffice {
 
   /**
    * PO-11: the tree's processes as the channel lists them go into its record; an incomplete listing is logged and its last
-   * verified ones kept. Returns the processes recorded, or `undefined` with no listing.
+   * verified ones kept. Returns the processes recorded, or `undefined` with no listing; `complete` is false for an incomplete one.
    */
-  private async listTree(session: Session): Promise<Identity[] | undefined> {
+  private async listTree(session: Session): Promise<{ processes: Identity[]; complete: boolean } | undefined> {
     const channel = session.channel, tree = session.tree;
     if (!channel?.list || !tree) return undefined;
     const listed = await channel.list().catch((error: unknown) => ({ status: "incomplete" as const, reason: `the channel's listing failed: ${message(error)}`, lastVerified: [] as Identity[] }));
@@ -1385,26 +1389,42 @@ export class PostOffice {
     if (listed.status === "incomplete") this.record({ soldier: session.spec.key, type: "tree_record", data: { listed: false, reason: listed.reason } }, session);
     const processes = listed.status === "listed" ? listed.processes : listed.lastVerified;
     await tree.listing(processes);
-    return processes;
+    return { processes, complete: listed.status === "listed" };
   }
 
   /**
    * PO-8: past its end event, a turn stays open, and its guard with it, while a background task claude reported with
-   * `task_started` has had no `task_notification`. Meanwhile the tree is listed again at each poll, so a process the work
-   * starts is recorded (PO-11). A process is known by its whole identity, so a reused pid is a new process, never the
-   * service that had it. The hold ends when the last task reports, the CLI's process ends, the session closes or the owner's
-   * stop has been answered for each task; only the last returns a line, naming each task claude did not stop, and those
-   * stay open, so the soldier's next turn waits for them.
+   * `task_started` has had no `task_notification`, or while a process that joined the tree during the turn still runs:
+   * one listed at the end and not at the turn's start (`started`; those are its session services), or one that joins while
+   * it is held and claude reports no task. Meanwhile the tree is listed again at each poll, so a process the work starts is recorded (PO-11). A
+   * process is known by its whole identity, so a reused pid is a new process, never the service that had it. A process
+   * leaves the hold only when a complete listing no longer has it. After `treeNoticeMs` the owner is told once that s
+   * stops them; nothing ends them by itself. The hold ends when the last task reports and the last process exits, the
+   * CLI's process ends, the session closes or the owner's stop has been answered for each task and has ended each
+   * process; only the last returns a line, naming each task claude did not stop, and those stay open, so the soldier's
+   * next turn waits for them.
    */
-  private async holdForTasks(session: Session, atEnd: readonly Identity[]): Promise<string | undefined> {
-    const tasks = session.tasks ??= new Set();
+  private async holdForTasks(session: Session, atEnd: { processes: Identity[]; complete: boolean } | undefined, started?: readonly Identity[]): Promise<string | undefined> {
+    const tasks = session.tasks ??= new Set(), work = session.treeWork = new Map();
+    const before = new Set(started?.map(identityKey));
+    // Without complete listings at the turn's start and end, nothing tells the turn's processes from its session services.
+    if (started && atEnd?.complete) for (const one of atEnd?.processes ?? []) if (!before.has(identityKey(one))) work.set(identityKey(one), one);
     // Review 220: past the owner's stop, the hold lasts until the channel's stop has answered for each task (claude's stop_task).
-    const working = (): boolean => tasks.size > 0 || session.followUp === true, open = (): boolean => working() && (!session.stopRequested || session.answering === true);
+    const working = (): boolean => tasks.size > 0 || session.followUp === true || work.size > 0;
+    const taskOpen = (): boolean => (tasks.size > 0 || session.followUp === true) && (!session.stopRequested || session.answering === true);
+    let unended = 0;
+    // endTasks drops `work` from the session when the CLI's process ends or the session closes, so a listing still in flight changes nothing.
+    const mine = (): boolean => session.treeWork === work;
+    const open = (): boolean => taskOpen() || (work.size > 0 && unended === 0 && mine());
     // Review 215 C1: the CLI's process may end, clearing the work, before this hold begins; its turn is still not completed.
     if (!working()) return this.lostLine(session);
-    const known = new Set(atEnd.map(identityKey)), joined: Identity[] = [], poll = this.options.backgroundPollMs ?? BACKGROUND_POLL_MS;
-    const key = session.spec.key;
-    this.record({ soldier: key, type: "background_work", data: { tasks: [...tasks], processes: [] } }, session);
+    const known = new Set([...before, ...(atEnd?.processes ?? []).map(identityKey)]), joined: Identity[] = [...work.values()];
+    const poll = this.options.backgroundPollMs ?? BACKGROUND_POLL_MS, noticeAt = performance.now() + (this.options.treeNoticeMs ?? TREE_NOTICE_MS);
+    const key = session.spec.key, plural = (n: number): string => `${n} process${n === 1 ? "" : "es"}`;
+    const running = (): Record<string, unknown> => work.size ? { line: `◐ ${plural(work.size)} still running` } : {};
+    let noticed = false, ended = 0, held = work.size > 0, stopAt: number | undefined;
+    const sent = new Set<string>();
+    this.record({ soldier: key, type: "background_work", data: { tasks: [...tasks], processes: [...work.values()], ...running() } }, session);
     session.holding = true;
     try {
       while (open()) {
@@ -1413,10 +1433,31 @@ export class PostOffice {
         clearTimeout(timer);
         session.settle = undefined;
         if (!open()) break;
-        const fresh = ((await this.listTree(session).catch(() => undefined)) ?? []).filter((one) => !known.has(identityKey(one)));
-        if (!fresh.length) continue;
-        for (const one of fresh) { known.add(identityKey(one)); joined.push(one); }
-        this.record({ soldier: key, type: "background_work", data: { tasks: [...tasks], processes: fresh } }, session);
+        // MSG-9: the owner's stop ends each process the turn started, once its tasks' stop has been answered.
+        if (session.stopRequested && !session.answering && work.size) {
+          const ops = this.ops;
+          stopAt ??= performance.now();
+          // PO-10's limit: a process still listed 10 s after the first end is reported, and the hold lets go.
+          if (!ops || performance.now() - stopAt > STOP_END_MS) { unended = work.size; break; }
+          for (const id of work.keys()) sent.add(id);
+          await this.processOps(ops, [...work.values()]).end([...work.values()]);
+        }
+        const listed = await this.listTree(session).catch(() => undefined);
+        if (!mine()) break;
+        if (listed?.complete) {
+          const now = new Set(listed.processes.map(identityKey));
+          for (const id of [...work.keys()]) if (!now.has(id)) { work.delete(id); if (sent.has(id)) ended++; }
+        }
+        const fresh = (listed?.processes ?? []).filter((one) => !known.has(identityKey(one)));
+        // While claude reports the work as tasks, its task frames say when that work ends; a process joining then is recorded only.
+        const byTasks = tasks.size > 0 || session.followUp === true;
+        for (const one of fresh) { known.add(identityKey(one)); joined.push(one); if (!byTasks) { work.set(identityKey(one), one); held = true; } }
+        if (fresh.length) this.record({ soldier: key, type: "background_work", data: { tasks: [...tasks], processes: fresh, ...running() } }, session);
+        if (!noticed && work.size && performance.now() >= noticeAt) {
+          noticed = true;
+          const limit = this.options.treeNoticeMs ?? TREE_NOTICE_MS, after = limit >= 60_000 ? `${Math.round(limit / 60_000)} min` : `${Math.round(limit / 1_000)} s`;
+          this.record({ soldier: key, type: "notice", data: { kind: "background_processes", message: `${key}: ${plural(work.size)} the turn started ${work.size === 1 ? "is" : "are"} still running after ${after}; s stops ${work.size === 1 ? "it" : "them"}` } }, session);
+        }
       }
     } finally {
       session.holding = false;
@@ -1437,8 +1478,13 @@ export class PostOffice {
     }
     if (session.followUp) return "the turn was stopped during the turn claude took after its background work; that turn can't be stopped yet, "
       + "so it may still change files, and the soldier's next turn waits for it; nothing is applied";
-    return asked.length && session.stopRequested
-      ? `the turn was stopped, and claude stopped background task${asked.length === 1 ? "" : "s"} ${asked.join(", ")} (stop_task); nothing is applied` : undefined;
+    const parts = [
+      ...(asked.length && session.stopRequested ? [`claude stopped background task${asked.length === 1 ? "" : "s"} ${asked.join(", ")} (stop_task)`] : []),
+      ...(unended ? [`${plural(unended)} it started could not be ended, so ${unended === 1 ? "it" : "they"} may still change files`]
+        : ended && session.stopRequested ? [`${plural(ended)} it started ${ended === 1 ? "was" : "were"} ended`]
+          : held && session.stopRequested ? ["the processes it started had already exited"] : []),
+    ];
+    return parts.length ? `the turn was stopped, and ${parts.join(", and ")}; nothing is applied` : undefined;
   }
 
   /** PO-8: the line for work the CLI's process took with it, once; `undefined` when none was lost. */
@@ -1454,6 +1500,9 @@ export class PostOffice {
     const open = [...session.tasks ?? []];
     if (session.active && open.length) session.lostWork = `background task${open.length === 1 ? "" : "s"} ${open.join(", ")} reported`;
     else if (session.active && session.followUp) session.lostWork = "the turn claude took after its background work ended";
+    else if (session.active && session.treeWork?.size) session.lostWork = `${session.treeWork.size} process${session.treeWork.size === 1 ? "" : "es"} the turn started had exited`;
+    session.treeWork?.clear();
+    session.treeWork = undefined;
     session.followUp = false;
     session.tasks?.clear();
     // A new process may reuse a task id.
@@ -1740,6 +1789,11 @@ export class PostOffice {
     await this.hold?.setTurnOpen(++this.openTurns > 0).catch((error: unknown) => { startFailure ??= `the hold could not mark the turn open: ${String(error)}`; session.stopRequested = true; });
     // PO-11: the guardian goes into the tree's record before the channel's first turn; a failed write sends nothing.
     if (!session.stopRequested) await this.identify(session).catch((error: unknown) => { startFailure ??= message(error); session.stopRequested = true; });
+    // PO-8: what runs in the tree as the turn starts is the session's services; a process that joins after it is the turn's work.
+    // The CLI's own start (codex's and grok's handshake) is not the turn's: the start list waits for it. `ready` is each channel's own.
+    await (session.channel as { ready?: Promise<unknown> } | undefined)?.ready?.catch(() => undefined);
+    const startList = session.stopRequested ? undefined : await this.listTree(session).catch(() => undefined);
+    const started = startList?.complete ? startList.processes : undefined;
     let result: TurnResult;
     try {
       this.check();
@@ -1760,7 +1814,7 @@ export class PostOffice {
     else if (result.error?.kind === "login_needed") session.loginNeeded = true;
     const atEnd = await this.listTree(session).catch((error: unknown) => { this.record({ soldier: session.spec.key, type: "tree_record", data: { listed: false, reason: message(error) } }, session); return undefined; });
     // PO-8: the turn is not over at its end event while a background task claude reported still runs; its guard stays open.
-    const stopped = await this.holdForTasks(session, atEnd ?? []);
+    const stopped = await this.holdForTasks(session, atEnd, started);
     // Review 219 C1: the stopped turn's end has been read; while the backlog is still full, its channel waits for the drain.
     session.stopRead = true;
     if (session.stopping) { session.stopping = false; this.pauseIfFull(session); }
