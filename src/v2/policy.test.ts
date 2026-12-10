@@ -262,3 +262,22 @@ describe("review 272 C2: a JSON error names its reason and place, never the poli
     expect(load.error).not.toContain("claude");
   });
 });
+
+describe("review 272 C2: a value that is not a path never becomes the source label", () => {
+  it.each([
+    ["inline JSON in quotes (cmd keeps them)", `"{"version":1,"models":[{"cli":"claude","model":"secret-model"}]}"`],
+    ["inline JSON in single quotes", `'{"version":1,"models":[{"cli":"claude","model":"secret-model"}]}'`],
+    ["an inline array", `[{"cli":"claude","model":"secret-model"}]`],
+  ])("%s is labelled environment", (_name, value) => {
+    const load = loadPolicy({ SHADOW_POLICY: value }, POSIX);
+    expect(load.ok).toBe(false);
+    if (load.ok) return;
+    expect(load.source).toBe("environment");
+    expect(load.error).toContain("fully qualified");
+    expect(load.error).not.toContain("secret-model");
+  });
+  it("still names a relative path as the source", () => {
+    const load = loadPolicy({ SHADOW_POLICY: "policy.json" }, POSIX);
+    expect(!load.ok && load.source).toBe("policy.json");
+  });
+});

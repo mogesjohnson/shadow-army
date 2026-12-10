@@ -139,7 +139,8 @@ export function loadPolicy(env: Readonly<Record<string, string | undefined>>, op
   if (trimmed === "") return fail("environment", "SHADOW_POLICY is empty");
   if (trimmed.startsWith("{")) return parsePolicy(value, "environment", adapters);
   if (!isFullyQualified(trimmed, options.platform)) {
-    return fail(trimmed, `SHADOW_POLICY is not a fully qualified path (a relative path, or on Windows one with no drive, reads whatever the current folder or drive holds); give the whole path or inline JSON`);
+    // Review 272 C2: JSON the owner quoted or wrapped (cmd keeps quotes) is policy text, not a path: it is never the source label.
+    return fail(/^["'[]|[{"]/.test(trimmed) ? "environment" : trimmed, `SHADOW_POLICY is not a fully qualified path (a relative path, or on Windows one with no drive, reads whatever the current folder or drive holds); give the whole path or inline JSON`);
   }
   let text: string;
   try {
