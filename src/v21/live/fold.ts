@@ -3,6 +3,7 @@
 import type { OfficeEvent } from "../../v2/postOffice.js";
 import type { ArmyView, Briefs, Colour, Decision, HandoffCard, Message, Soldier, SoldierState } from "../ui/model.js";
 import { safeText } from "../ui/model.js";
+import { boundPolicyLine } from "../../v2/policyLine.js";
 
 /** The window assumed when no event or army() row reports one (C3: none does today). */
 const DEFAULT_WINDOW = 200_000;
@@ -140,7 +141,7 @@ export function fold(s: FoldState, ev: OfficeEvent, at = "--:--:--"): FoldState 
   const id = ev.soldier;
   const data = ev.data;
   // ARM-9: the policy start lines come before any soldier opens (the office has no soldier on `policy`), so they log whatever the soldier's state.
-  if (POLICY_LINES.has(ev.type)) { const line = str(obj(data)?.message); return line ? push(s, { time: at, from: "office", to: "monarch", kind: "summary", text: text(line, 200), status: "delivered" }) : s; }
+  if (POLICY_LINES.has(ev.type)) { const line = str(obj(data)?.message); return line ? push(s, { time: at, from: "office", to: "monarch", kind: "summary", text: boundPolicyLine(safeText(line)), status: "delivered" }) : s; }
   if (!id) return ev.type === "shutdown" ? { ...s, soldiers: s.soldiers.map((x) => ({ ...x, life: "closed" as Life })), decisions: [], handoffs: [] } : s;
   let me = find(s, id);
   if (ev.type === "opened") {
