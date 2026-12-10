@@ -56,6 +56,11 @@ describe("w418 trust card frames", () => {
 });
 
 describe("w418 trust card in the app", () => {
+  it("draws the soldier policy row with its source, state, hash and build added", () => {
+    const out = trustRows(120, { rows: [{ kind: "file" as const, name: "soldier policy", state: "new" as const, hash: "d".repeat(64), source: "/r/policy\u001b.json", changes: [{ soldier: "Tusk", cli: "agy", model: "gemini-x", change: "build added" }] }] as never, typed: "", hint: "h" }, 14).map((r) => r.map((s) => s.text).join(""));
+    expect(out.some((l) => l.includes(`soldier policy \u{b7} /r/policy\\u{1b}.json \u{b7} new \u{b7} ${"d".repeat(12)} \u{b7} Tusk \u{b7} agy \u{b7} gemini-x \u{b7} build added`))).toBe(true);
+  });
+
   it("the card is shown instead of an empty army and army() is asked once, not in a loop", async () => {
     const m = memory(() => TRUST);
     await m.model.start();

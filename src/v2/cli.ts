@@ -4,7 +4,7 @@ import type { Command } from "commander";
 import { OfficeClient } from "./client.js";
 import type { TurnResult } from "./channel.js";
 import { runPostOffice } from "./main.js";
-import { isTrustRow, trustHashes, type TrustRow } from "./trustRows.js";
+import { isTrustRow, policyRowLines, SOLDIER_POLICY, trustHashes, type TrustRow } from "./trustRows.js";
 
 // ARM-7, `sa live` side (M1b-28 part A). When the folder's policy files need the owner's trust, the post
 // office answers an `open` or a `send` with a TrustAnswer instead of its usual result, and starts nothing.
@@ -46,9 +46,9 @@ export function readTrustAnswer(result: unknown): TrustAnswer | undefined {
 }
 
 export function renderTrustRows(rows: TrustRow[]): string {
-  return rows.map((row) => row.kind === "file" ? `  ${row.state.padEnd(7)} ${escaped(row.name)}${row.soldier ? ` (${escaped(row.soldier)})` : ""}  ${escaped(row.hash.slice(0, 12))}`
+  return rows.flatMap((row) => row.kind === "file" && row.name === SOLDIER_POLICY ? policyRowLines(row, escaped).map((line) => `  ${line}`) : [row.kind === "file" ? `  ${row.state.padEnd(7)} ${escaped(row.name)}${row.soldier ? ` (${escaped(row.soldier)})` : ""}  ${escaped(row.hash.slice(0, 12))}`
     : row.kind === "soldier" ? `  ${[row.name, row.cli, row.model, row.autonomy].map(escaped).join(" \u{b7} ")}`
-    : `  ${escaped(row.file)} server ${escaped(row.name)}: ${escaped(row.target)}`).join("\n");
+    : `  ${escaped(row.file)} server ${escaped(row.name)}: ${escaped(row.target)}`]).join("\n");
 }
 
 /** One typed line from `input`, read without readline so lines after it stay in the stream. Only a newline-terminated line counts; end of input gives undefined. */

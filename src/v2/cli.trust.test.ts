@@ -106,6 +106,11 @@ describe("the trust question", () => {
     expect(escaped("\t\n\u2028\u2029\u00ad\u{e0041}")).toBe("\\u{9}\\u{a}\\u{2028}\\u{2029}\\u{ad}\\u{e0041}");
   });
 
+  it("draws the soldier policy row with its source, state, hash and changes", () => {
+    const rendered = renderTrustRows([{ kind: "file" as const, name: "soldier policy", state: "new" as const, hash: "d".repeat(64), source: "/r/policy\u001b.json", changes: [{ soldier: "Tusk", cli: "agy", model: "gemini-x", change: "build added" }] }]);
+    expect(rendered).toBe(`  soldier policy \u{b7} /r/policy\\u{1b}.json \u{b7} new \u{b7} ${"d".repeat(12)} \u{b7} Tusk \u{b7} agy \u{b7} gemini-x \u{b7} build added`);
+  });
+
   it("leaves the lines after the answer in the stream", async () => {
     const t = terminal("Not now\nhello\nsecond\n");
     await askTrust(card(), t);
