@@ -1115,10 +1115,10 @@ export class PostOffice {
     const policy = await this.trusted();
     const spec = policy.roster.soldiers.get(key);
     if (!spec) throw new Error(`unknown soldier ${key}`);
-    if (spec.cli !== "claude") throw new Error(`${key}: ${spec.cli} live channels are not implemented in M1`);
     // Hard rule: writes need the build role and a soldier the roster lets write. Nothing starts otherwise.
     if (claims?.length && (!spec.write || !spec.roles.includes("build"))) throw new Error(`${key} cannot write: claims need the build role and write access in the roster`);
     const startLines = this.admit(spec, policy.names.get(key) ?? key, !!claims?.length);
+    if (spec.cli !== "claude") throw new Error(`${key}: ${spec.cli} live channels are not implemented in M1`);
     // SI-3: the size refusal comes first, so nothing is allocated for a soldier that cannot open, and the log keeps the count and section.
     let instructions: string;
     try { instructions = buildStandingInstructions(policy.roster, spec, { readOnly: !claims?.length, names: policy.names }); }
@@ -1183,7 +1183,7 @@ export class PostOffice {
     const resolved = policy.ok ? resolveSoldier(policy.policy, spec, { roles: spec.roles, forbidden: spec.forbidden, write: spec.write }, policy.source) : undefined;
     const noBuild = resolved?.ok && write && resolved.readOnly
       ? `${spec.key} cannot write: ${resolved.readOnlyBy === "policy" ? `the soldier policy entry ${resolved.entry.cli} ${resolved.entry.model} (${policy.source}) gives it no build` : "orchestratorDelegate.md gives it no build"}` : undefined;
-    const reason = !policy.ok ? `${spec.key} can't start: ${policy.error}` : !resolved!.ok ? `${spec.key} can't start: ${resolved!.reason}` : noBuild;
+    const reason = !policy.ok ? `${spec.key} can't start: ${policy.error}` : !resolved!.ok ? `${spec.key} can't start: ${resolved!.reason} (${policy.source})` : noBuild;
     if (reason !== undefined) {
       this.record({ soldier: spec.key, type: "refused", data: { reason } });
       throw new Error(reason);

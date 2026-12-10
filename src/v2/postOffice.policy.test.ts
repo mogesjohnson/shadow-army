@@ -46,7 +46,7 @@ describe("the soldier policy at post office start (ARM-9)", () => {
     const t = await office();
     vi.stubEnv("SHADOW_POLICY", inline([{ cli: "claude", model: "*", kinds: ["review"] }]));
     expect(t.of("policy")[0]?.data).toMatchObject({ source: "environment" });
-    await expect(t.office.open("scout")).rejects.toThrow("scout can't start: soldier policy entry claude synthetic blocks claude synthetic");
+    await expect(t.office.open("scout")).rejects.toThrow("scout can't start: soldier policy entry claude synthetic blocks claude synthetic (environment)");
     expect(t.of("refused", "scout")).toHaveLength(1);
     expect(t.of("opened", "scout")).toHaveLength(0);
     await t.office.open("smith");
@@ -58,7 +58,7 @@ describe("the soldier policy at post office start (ARM-9)", () => {
   it("refuses a soldier no entry matches, and starts the others (M2-AC14)", async () => {
     vi.stubEnv("SHADOW_POLICY", inline([{ cli: "claude", model: "smith*", kinds: ["review"] }]));
     const t = await office();
-    await expect(t.office.open("scout")).rejects.toThrow("scout can't start: no soldier policy entry matches claude synthetic");
+    await expect(t.office.open("scout")).rejects.toThrow("scout can't start: no soldier policy entry matches claude synthetic (environment)");
     await t.office.open("smith");
     expect(t.of("opened", "smith")).toHaveLength(1);
   });
