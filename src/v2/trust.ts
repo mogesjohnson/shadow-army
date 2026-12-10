@@ -8,13 +8,16 @@ import { dirname, join } from "node:path";
 import { execa } from "execa";
 import { z } from "zod";
 import type { FolderFacts } from "./snapshot.js";
+import { SOLDIER_POLICY } from "./trustRows.js";
 import { aclFacts } from "./winAcl.js";
 
 export const POLICY_FILES = ["shadow.config.json", "orchestratorDelegate.md", "rules.md", "agent.md", ".mcp.json"] as const;
 export type PolicyFile = (typeof POLICY_FILES)[number];
+/** What the store accepts hashes for: the folder's policy files, and from M2 the soldier policy (ARM-9), which is never `gone`. */
+export type TrustName = PolicyFile | typeof SOLDIER_POLICY;
 
 export interface PolicyFileRead { name: PolicyFile; bytes: Buffer; hash: string }
-export interface Untrusted { name: PolicyFile; status: "new" | "changed" | "gone"; hash: string | null }
+export interface Untrusted { name: TrustName; status: "new" | "changed" | "gone"; hash: string | null }
 export interface McpServer { name: string; target: string }
 
 export interface TrustDeps {
@@ -300,9 +303,10 @@ export async function readRecord(deps: TrustDeps, commonDir: string): Promise<Tr
 }
 /**
  * The files the card must show for one working tree: present files whose hash was accepted in no working tree of
- * the repository, and files last trusted in this working tree that are now gone.
+ * the repository, and files last trusted in this working tree that are now gone. The soldier policy is never gone: its
+ * variable unset means the shipped default, which needs no trust (ARM-9).
  */
-export function untrustedFiles(record: TrustRecord | null, worktree: string, current: readonly { name: PolicyFile; hash: string }[]): Untrusted[] {
+export function untrustedFiles(record: TrustRecord | null, worktree: string, current: readonly { name: TrustName; hash: string }[]): Untrusted[] {
   const untrusted: Untrusted[] = [];
   for (const file of current) {
     const accepted = record?.accepted[file.name] ?? [];
@@ -316,14 +320,14 @@ export function untrustedFiles(record: TrustRecord | null, worktree: string, cur
 }
 
 /** Whether one file's bytes, as a session's snapshot or worktree holds them, were accepted anywhere in the repository. */
-export function isAccepted(record: TrustRecord | null, name: PolicyFile, hash: string): boolean {
+export function isAccepted(record: TrustRecord | null, name: TrustName, hash: string): boolean {
   return record?.accepted[name]?.includes(hash) ?? false;
 }
 /** `unsafe`: the store failed its owner, ACL or link check (TrustStoreUnsafe); `failed`: it couldn't be written. */
 export type TrustFailure = { ok: false; kind: "unsafe" | "failed"; reason: string };
 export type AcceptResult = { ok: true; record: TrustRecord; warning?: string } | TrustFailure;
 export type ObserveResult = { ok: true; record: TrustRecord | null; warning?: string } | TrustFailure;
-type Input = { commonDir: string; worktree: string; shown: readonly Untrusted[]; current: readonly { name: PolicyFile; hash: string }[] };
+type Input = { commonDir: string; worktree: string; shown: readonly Untrusted[]; current: readonly { name: TrustName; hash: string }[] };
 
 /**
  * Records exactly the hashes the card showed, for every working tree of the repository. `current` is this working

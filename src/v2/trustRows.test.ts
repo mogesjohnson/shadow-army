@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { POLICY_FILES } from "./trust.js";
-import { isTrustRow, trustHashes, TRUST_FILE_NAMES, type TrustRow } from "./trustRows.js";
+import { isTrustRow, policyRowLines, SOLDIER_POLICY, trustHashes, TRUST_FILE_NAMES, type TrustRow } from "./trustRows.js";
 
 const A = "a".repeat(64);
 
@@ -25,5 +25,28 @@ describe("the trust card's rows, as `sa live` and the mod share them (F9)", () =
       { kind: "server", file: ".mcp.json", name: "docs", target: "npx docs" },
     ];
     expect(trustHashes(rows)).toEqual([A, ""]);
+  });
+
+  it("takes the soldier policy as a file row with a source, never gone, and keeps source and changes off other files", () => {
+    const policy = { kind: "file", name: SOLDIER_POLICY, state: "new", hash: A, source: "environment" };
+    const change = { soldier: "Tusk", cli: "agy", model: "gemini-x", change: "build added" };
+    for (const [row, ok] of [
+      [policy, true], [{ ...policy, state: "changed", changes: [change] }, true], [{ ...policy, state: "gone" }, false],
+      [{ ...policy, source: undefined }, false], [{ ...policy, source: "" }, false], [{ ...policy, hash: "" }, false],
+      [{ ...policy, changes: [{ ...change, change: "" }] }, false], [{ ...policy, changes: change }, false], [{ ...policy, soldier: "Tusk" }, false],
+      [{ kind: "file", name: "rules.md", state: "new", hash: A, source: "x" }, false], [{ kind: "file", name: "rules.md", state: "new", hash: A, changes: [] }, false],
+    ] as const) expect(isTrustRow(row), JSON.stringify(row).slice(0, 80)).toBe(ok);
+    expect(trustHashes([policy as TrustRow])).toEqual([A]);
+  });
+
+  it("draws the policy row once per changed soldier, escaping the text that came from files", () => {
+    const row = { kind: "file" as const, name: SOLDIER_POLICY, state: "changed" as const, hash: A, source: "/p\n.json" };
+    const escape = (text: string) => text.replace(/\n/g, "\\n");
+    expect(policyRowLines(row, escape)).toEqual([`soldier policy · /p\\n.json · changed · ${A.slice(0, 12)}`]);
+    const changes = [{ soldier: "Tusk", cli: "agy", model: "gemini-x", change: "build added" }, { soldier: "Igris", cli: "codex", model: "o3", change: "build removed" }];
+    expect(policyRowLines({ ...row, changes }, escape)).toEqual([
+      `soldier policy · /p\\n.json · changed · ${A.slice(0, 12)} · Tusk · agy · gemini-x · build added`,
+      `soldier policy · /p\\n.json · changed · ${A.slice(0, 12)} · Igris · codex · o3 · build removed`,
+    ]);
   });
 });
