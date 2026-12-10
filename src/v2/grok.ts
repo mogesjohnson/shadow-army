@@ -39,9 +39,14 @@ export function grokAgentFlags(autonomy: ChannelOptions["autonomy"]): string[] {
   return ["--permission-mode", "plan"];
 }
 
-/** CH-4: `grok agent <flags> stdio`, on every start and resume, so `~/.grok/config.toml`'s `permission_mode` never applies. */
+/**
+ * CH-4: `grok <flags> agent --no-leader stdio`, on every start and resume, so `~/.grok/config.toml`'s `permission_mode` never applies.
+ * `--permission-mode` is a top-level option that `grok agent` rejects (exit 2), so the flags go before `agent`. `--no-leader`
+ * starts the soldier's own agent even when the owner's config turns leader mode on, which would run it in a shared process
+ * outside its containment (PO-9, PO-11); it disables no vendor safeguard.
+ */
 export function grokArgs(options: Pick<ChannelOptions, "autonomy" | "command">): string[] {
-  return [...(options.command?.args ?? []), "agent", ...grokAgentFlags(options.autonomy), "stdio"];
+  return [...(options.command?.args ?? []), ...grokAgentFlags(options.autonomy), "agent", "--no-leader", "stdio"];
 }
 
 /** CH-8: classify a grok JSON-RPC error; the vendor's message is kept word for word. */

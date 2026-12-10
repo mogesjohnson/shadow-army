@@ -3,7 +3,7 @@ import { PassThrough } from "node:stream";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import * as managedProcesses from "./processTree.js";
 import type { ChannelEvent } from "./channel.js";
-import { CANCELLED_OUTCOME, GrokChannel, grokArgs, grokNativeError, grokTurnUsage, MAX_BAD_LINES_IN_A_ROW, type GrokChannelOptions } from "./grok.js";
+import { CANCELLED_OUTCOME, GrokChannel, grokAgentFlags, grokArgs, grokNativeError, grokTurnUsage, MAX_BAD_LINES_IN_A_ROW, type GrokChannelOptions } from "./grok.js";
 
 /**
  * Hand-written ACP frames shaped like grok 1.0.70's real ones (probe P-1, spike S6, `grok agent stdio`), not a recorded
@@ -76,7 +76,7 @@ describe("grok ACP channel (CH-4)", () => {
   it("starts grok agent stdio with the instructions in _meta.rules and one session/prompt per message", async () => {
     const fake = fakeGrok();
     const { pending, id } = await fake.send();
-    expect(fake.spawned()[0]).toMatchObject({ args: ["agent", "--permission-mode", "plan", "stdio"] });
+    expect(fake.spawned()[0]).toMatchObject({ args: ["--permission-mode", "plan", "agent", "--no-leader", "stdio"] });
     expect(fake.sent.map((frame) => frame.method)).toEqual(["initialize", "session/new", "session/prompt"]);
     expect(fake.sent[1].params).toEqual({ cwd: tmpdir(), mcpServers: [], _meta: { rules: "Standing instructions.\nSecond line." } });
     expect(fake.sent[2].params).toEqual({ sessionId: SESSION, prompt: [{ type: "text", text: "hello" }] });
@@ -93,13 +93,22 @@ describe("grok ACP channel (CH-4)", () => {
 
   it.each([["supervised", ["--permission-mode", "plan"]], ["auto", ["--permission-mode", "auto"]], ["full", ["--always-approve"]]] as const)(
     "passes %s autonomy's mode on the command line on start and on resume (CH-4, CH-7, CH-9)", async (autonomy, flags) => {
-      expect(grokArgs({ autonomy })).toEqual(["agent", ...flags, "stdio"]);
+      expect(grokArgs({ autonomy })).toEqual([...flags, "agent", "--no-leader", "stdio"]);
       const fake = fakeGrok({ autonomy, resumeSessionId: SESSION });
       await until(() => raws(fake.events, "resumed").length > 0);
-      expect(fake.spawned()[0].args).toEqual(["agent", ...flags, "stdio"]);
+      expect(fake.spawned()[0].args).toEqual([...flags, "agent", "--no-leader", "stdio"]);
       expect(fake.sent.find((frame) => frame.method === "session/load")!.params).toEqual({ sessionId: SESSION, cwd: tmpdir(), mcpServers: [], _meta: { rules: "Standing instructions.\nSecond line." } });
       expect(fake.sent.some((frame) => frame.method === "session/new")).toBe(false);
     });
+
+  it.each(["supervised", "auto", "full"] as const)("puts %s autonomy's flags before the agent subcommand, which rejects them, and keeps the soldier out of a leader (CH-4)", (autonomy) => {
+    const args = grokArgs({ autonomy, command: { file: "grok", args: ["--model", "grok-4"] } });
+    const agent = args.indexOf("agent");
+    // `grok agent` exits 2 on `--permission-mode` (grok 1.0.70 and 1.0.106); only `--no-leader` and `stdio` may follow it.
+    expect(args.slice(agent + 1)).toEqual(["--no-leader", "stdio"]);
+    expect(args.slice(0, 2)).toEqual(["--model", "grok-4"]);
+    expect(args.slice(2, agent)).toEqual(grokAgentFlags(autonomy));
+  });
 
   it("keeps session/load's replayed history out of the next turn's reply (CH-9)", async () => {
     const fake = fakeGrok({ resumeSessionId: SESSION, replay: true });
