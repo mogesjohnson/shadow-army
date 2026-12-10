@@ -1,32 +1,41 @@
-# Handoff: orchestrator 96 (`a3bd7167`, address `orch-96`) to the next orchestrator (2026-12-05)
+# Handoff: orchestrator `aiconnections-ab` (session `9726725a`, acting as orch-97) to orch-98 (2026-12-09/10)
 
-This file is self-contained: do not read older handoffs. Read the memory `orchestrator-notes.md` first. The owner stopped work at about 22:35Z (usage out) and will start the next session by hand.
+Self-contained: do not read older handoffs. Read the memory `orchestrator-notes.md` first. Both `STATE.md` files were **not** updated this session: refresh them from this file. Second-brain capture not done: do it (supersedes orch-96's `7299aab0`).
 
 ## Owner's instructions in force
 
-- **Merges (owner, 2026-12-05):** "i aprove all merges, stop asking me, if it passes what we have in place then merge." **But** this session's auto-mode classifier denied `gh pr merge` ("Destructive or Unwanted Actions"). Do not work around it: give the owner the exact `! gh pr ready <n> && gh pr merge <n> --merge --match-head-commit <full sha>` lines; the owner ran them for #210, #213, #214.
-- **#199 Option A (owner, 2026-12-05):** the JSON soldier policy (`SHADOW_POLICY`, ARM-9) alone decides what each model may do; `orchestratorDelegate.md` can only narrow. `CLAUDE.md`'s Hard rules bullet now says so (#214).
-- **5h budget:** run close to 100%; git 2.41 is the minimum; macOS on hold; Claude reviewers while Codex is out (next review file **254**, next session number **459**; reviewer brief: `sed` on `.shadow/v2-tools/tasks/r448-review210.md`).
-- **Memory is tight** (about 2.7 GB free of 15.6 GB): Claude Code stopped w454's hi timer "because the system is running low on memory". Keep vitest to one run at a time across all workers, and never start a background test loop with `&`. `CLAUDE_CODE_DISABLE_BG_SHELL_PRESSURE_REAP=1` was offered to the owner (their settings; reportedly no effect on Windows); no answer yet.
+- **Codex is back and reviews.** The owner runs Codex; the orchestrator writes `C:/Users/johns/codex-reviews/shadow-army/<date>-codex-review-<n>.md` and tells the owner **only** one line: "A review is ready for Codex: <path>" (owner 2026-12-09; memory `codex-review-ready-line`). Next review file **260**, next session number **466**.
+- **Merges:** standing approval (owner 2026-12-05) for every PR Codex approves at its exact head with `Validation:` passing; the auto-mode classifier may deny `gh pr merge`: then give the owner the exact `! gh pr ready <n> && gh pr merge <n> --merge --match-head-commit <sha>` lines.
+- #199 Option A: the JSON soldier policy alone decides; delegates only narrow.
+- **RAM is the limit, not budget** (0.6-2.2 GB free of 15.6; 5h 37% at handoff). Workers: one vitest run at a time, foreground only. Check free RAM before each launch.
 
-## Main is `843cac2`
+## Main is `843cac2` (no merges this session)
 
-orch-96's session: #213 (review 252, fold stale trust, w453), #210 (review 251, git 2.41 via `resolveGit`, w451) and #214 (review 253, CLAUDE.md Hard rules) merged by the owner.
+## PRs and reviews
 
-## Open, in this order
+| PR | Head | Review state |
+|---|---|---|
+| #215 policy loader (ARM-9) | `832fb59` | 254: C1, C2 P1, fixed by w461; **258 (round 2) waiting on Codex** |
+| #216 test timeouts | `c1e031b` | **255 waiting on Codex** (also finishes the 3x/10x runs) |
+| #217 S6 fold into spec (base review branch) | `e35f448` | 256: C1 P1, C2-C3 P2; **w465-fix217 fixing**, then round 2 = file 260 |
+| #218 CLAUDE.md Hard rules sentence (253 C1) | `e09e482` | **257 waiting on Codex** |
+| #219 codex v2 channel adapter (CH-3, CH-10) | `65f3635` | **259 waiting on Codex** (989 lines, Overrides V6) |
 
-1. **#215** `claude/63-m2-policy-core` head `06d3f64` (w457, Sonnet high): `src/v2/policy.ts` + test, the ARM-9 loader, matcher and delegate narrowing, 43 tests, 398 lines. Not reviewed: write review file 254 (round 1) and launch a reviewer. Open question in its PR comment: the default policy is a code constant, not a shipped JSON file; decide (a constant is fine if no AC needs a shipped file).
-2. **#216** `claude/63-test-timeouts` head `c1e031b` (w454): 30 s file budget for the backlog stop tests (real git work 1/3/5 s per create/open/send); the trust flake was an order assumption between concurrent opens, now order-free. Evidence partial (usage out): backlog 13/13 once, trust 4 clean runs, not the brief's 3 and 10. Review (file 255) and finish the runs.
-3. **S6 report** (w458, done): `.shadow/v2-tools/tasks/w458-s6-report.md` and https://github.com/mogesjohnson/shadow-army/issues/63#issuecomment-7446840891. claude 2.1.337 and codex 0.172 stop a turn, keep history and close open approvals (live); claude folds a mid-turn message into the turn; codex `turn/steer` is accepted, effect untested; grok 1.0.70 and agy not tested. agy's ACP documents `session/cancel`, permission requests and steering, which changes CH-5, CH-6 and Q4. Fold its CH-10 wording into the spec; test grok and agy.
-4. **M2 next tasks** (after S6): codex, grok and agy v2 channel adapters (CH-3 to CH-5; none exist in `src/v2` yet), then wiring the policy into post office start, the trust card and ARM-6's snapshot (M2-AC12, AC13, AC15).
-5. Close the tabs of w454, w457, w458 once their reports are in.
+## Running workers (they report to `aiconnections-ab`; SendMessage each your name)
 
-## Waiting on the owner
+- **w463-s6-grok-agy** (`ea68ab00`, Sonnet): S6 live for grok 1.0.70 and `agy acp`; writes `.shadow/v2-tools/tasks/w463-s6-report.md`, no commits. Then fold its results into the spec (after #217 merges).
+- **w464-grok-channel** (`4e26`, Opus): `src/v2/grok.ts` + test + fixture README, following #219; no live grok until w463 reports.
+- **w465-fix217** (`642a`, Sonnet): #217 C1-C3 in `v2.md`, `suggested.md`.
 
-- Close #139, #140, #141, #143; #142 the owner closes. Owner's checks: AC8, AC14 live half, AC22 (M1 live).
-- Review 253 C1 (non-blocking): the new Hard rules line omits that widening a model also needs its delegate entry to allow it.
+## Next
+
+1. Close the tabs of w463/w464/w465 after their reports (check with `git show --stat`); write a review file for each new head.
+2. After #215 merges: wire the policy into post office start, the trust card and ARM-6's snapshot (M2-AC12, AC13, AC15).
+3. agy adapter (CH-5) waits on the owner's S-13 decision (stream-json or `agy acp`).
+4. Waiting on the owner: close #139, #140, #141, #143; #142 the owner closes.
 
 ## Lessons
 
-- A worker that backgrounds a test loop and then loses track of it waits on monitors for 25+ minutes; check with TRACE and tell it the process is gone.
-- Progress estimate given to the owner: M0 done, M1 ~95%, M2 started; about a quarter to a third of v2.
+- This session was a normal one asked to take over, so its address is `aiconnections-ab`, not `orch-<n>`: give your name to each running worker.
+- Ink: all six tasks of `ink-live-plan.md` are on main; S-12 waits for M5.
+- S6 side finding still open: the user-level cockpit hook and CLAUDE.md reach claude soldiers.
