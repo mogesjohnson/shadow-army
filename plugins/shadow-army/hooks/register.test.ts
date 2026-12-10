@@ -706,6 +706,51 @@ describe("the event stream's transcript lines", () => {
   });
 });
 
+describe("review 272 C1: the policy start lines reach the transcript", () => {
+  async function lines(events: Array<{ type: string; soldier?: string; data: unknown }>, wanted: number) {
+    const harness = await mod(() => ({ status: "completed", summary: "ok" }));
+    const probe = harness.$.process.spawn;
+    const ready = { type: "ready", data: { url: URL_, root: "/repo" } };
+    // The office's real order: `policy` before `ready`; the soldier's line and note after it.
+    const [first, ...rest] = events;
+    harness.$.process.spawn = ((options: { argv: string[] }) => options.argv[1] === "--version" ? probe(options) : (async function* () {
+        yield { stream: "stdout", text: `${JSON.stringify(first)}\n${JSON.stringify(ready)}\n` };
+        yield { stream: "stdout", text: rest.map((line) => `${JSON.stringify(line)}\n`).join("") };
+        await new Promise(() => {});
+      })()) as never;
+    await harness.send("claude-sonnet --claim a go");
+    await vi.waitFor(() => expect(harness.logs).toHaveLength(wanted));
+    return harness.logs;
+  }
+  it("shows policy, then soldier_policy and policy_note, each as one plain line, and nothing for an event with no message", async () => {
+    const logs = await lines([
+      { type: "policy", data: { source: "default", hash: "abcdef123456", message: "soldier policy · default · abcdef123456" } },
+      { type: "soldier_policy", soldier: "claude-sonnet", data: { entry: "claude *", message: "claude-sonnet · claude sonnet · entry claude * · review · read-only (orchestratorDelegate.md)" } },
+      { type: "policy_note", soldier: "claude-sonnet", data: { message: "claude-sonnet: the policy holds and it takes no build" } },
+      { type: "policy", data: { source: "x" } },
+    ], 3);
+    expect(logs).toEqual([
+      "Shadow Army: soldier policy · default · abcdef123456",
+      "Shadow Army: claude-sonnet · claude sonnet · entry claude * · review · read-only (orchestratorDelegate.md)",
+      "Shadow Army: claude-sonnet: the policy holds and it takes no build",
+    ]);
+  });
+  it("bounds a long note keeping its decision, and shows controls as placeholders and a credential as [redacted]", async () => {
+    const long = `claude-sonnet: orchestratorDelegate.md allows build, but the soldier policy entry claude * (${"C:\\Users\\owner\\policies\\team\\".repeat(8)}policy.json) doesn't, so the policy holds and it takes no build`;
+    const logs = await lines([
+      { type: "policy", data: { source: "x", message: "soldier policy (environment): not valid JSON (unexpected character); no soldier starts" } },
+      { type: "policy_note", soldier: "claude-sonnet", data: { message: long } },
+      { type: "policy_note", soldier: "claude-sonnet", data: { message: `a\u001b[2Jb ${"f".repeat(64)}\nc` } },
+      { type: "policy_note", soldier: "claude-sonnet", data: { message: "y".repeat(900) } },
+    ], 4);
+    expect(logs[0]).toBe("Shadow Army: soldier policy (environment): not valid JSON (unexpected character); no soldier starts");
+    expect(logs[1]).toMatch(/^Shadow Army: claude-sonnet: orchestratorDelegate\.md allows build, but the soldier policy entry claude \* \(…\/policy\.json\) doesn't, so the policy holds and it takes no build$/);
+    expect(logs[2]).toBe("Shadow Army: a\\u{1b}[2Jb [redacted] c");
+    expect(logs[3]!.length).toBeLessThanOrEqual(215);
+    expect(logs[3]).toMatch(/…$/);
+  });
+});
+
 describe("the mod's preflight (HOST-2, M1b-29)", () => {
   beforeEach(() => { vi.restoreAllMocks(); });
   const cases: [string, Parameters<typeof mod>[1], RegExp][] = [

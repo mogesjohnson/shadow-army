@@ -278,6 +278,11 @@ function event($: EngineInterface, runtime: Runtime, line: string): void {
     $.ui.log(safeText(`Shadow Army: ${value.data.message}`, runtime.credential));
     return;
   }
+  // ARM-9 start lines: `policy` comes before `ready`, the soldier's line and note after it. Each carries its own readable message.
+  if (!runtime.closing && POLICY_LINES.has(value.type)) {
+    if (typeof value.data?.message === "string" && value.data.message) $.ui.log(safeText(`Shadow Army: ${boundPolicyLine(value.data.message)}`, runtime.credential));
+    return;
+  }
   if (!runtime.closing && ["error", "channel_down", "containment_uncertain"].includes(value.type)) {
     uiLog($, `Shadow Army${value.soldier ? ` · ${value.soldier}` : ""}: ${JSON.stringify(value.data)}`, runtime.credential);
   }
@@ -838,6 +843,20 @@ async function ensure($: EngineInterface): Promise<Runtime> {
 interface Soldier { key: string; name: string; roles: string[]; supported: boolean }
 /** The turn result the post office returns. The claim audit and the apply (B3, B4) put their outcome in `write`. */
 type Delivery = Pick<TurnResult, "status" | "summary" | "error" | "write" | "refusal" | "logFailure">;
+
+const POLICY_LINES = new Set(["policy", "soldier_policy", "policy_note"]);
+const POLICY_LINE_MAX = 200;
+
+/**
+ * Review 272 C1 and C2: a policy start line as the transcript shows it: on one line, controls as placeholders (SEC-6) and at most 200 characters.
+ * A path in parentheses (the policy file) gives way to its file name first, so the decision the line ends with stays; only then is it cut.
+ * A copy of `boundPolicyLine` in `src/v2/cli.ts`: this file imports nothing from the CLI.
+ */
+function boundPolicyLine(message: string): string {
+  let line = sanitize(message).replace(/\s+/g, " ").trim();
+  if (line.length > POLICY_LINE_MAX) line = line.replace(/\((?:[A-Za-z]:|[\\/])[^()]*?[\\/]([^\\/()]+)\)/g, "(…/$1)");
+  return line.length > POLICY_LINE_MAX ? `${line.slice(0, POLICY_LINE_MAX - 1)}…` : line;
+}
 
 /** SEC-6: every drawn text goes through M1b-9's placeholder function. */
 const prefixed = (message: string): string => message.startsWith("Shadow Army") ? message : `Shadow Army: ${message}`;
