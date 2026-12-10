@@ -1,0 +1,193 @@
+// M2-AC12 (first and third bullets) and CH-3, CH-4: codex and grok soldiers run through the post office, in the snapshot a
+// soldier without claims gets, with each vendor's own flags for its autonomy and a write in the snapshot reported (WSP-11, ARM-6).
+// Both CLIs are fakes on in-memory streams, shaped like the frames codex.test.ts and grok.test.ts use; nothing here runs a real
+// codex or grok. grok: untested (no subscription), so its fake is the only evidence for it.
+import { existsSync, writeFileSync } from "node:fs";
+import { mkdtemp, rm } from "node:fs/promises";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import { PassThrough } from "node:stream";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { makeRoster } from "../core/roster.testutil.js";
+import { makeRepo } from "../workspace/testRepo.testutil.js";
+import type { ChannelOptions } from "./channel.js";
+import { CodexChannel } from "./codex.js";
+import { credential } from "./fixture-main.testutil.js";
+import { GrokChannel } from "./grok.js";
+import { PostOffice, TrustNeeded, type OfficeEvent } from "./postOffice.js";
+import { offices, repos, useOfficeHooks } from "./postOffice.testutil.js";
+import * as managedProcesses from "./processTree.js";
+
+useOfficeHooks();
+const homes: string[] = [];
+afterEach(async () => {
+  vi.restoreAllMocks(); vi.unstubAllEnvs();
+  await Promise.all(homes.splice(0).map((home) => rm(home, { recursive: true, force: true })));
+});
+
+type Frame = Record<string, any>;
+const THREAD = "01a24852-b536-7a52-8109-8f4b03de8412";
+const SESSION = "01a183c7-5b2e-7c30-ac1e-13815a77a3eb";
+const real = managedProcesses.spawnManagedProcess;
+
+/** One fake app-server or ACP agent per spawn; `onTurn` runs inside each turn with the folder the CLI was started in. */
+function fakeVendors(onTurn: (cwd: string) => void = () => {}) {
+  const spawned: Array<{ args: string[]; cwd: string; exit: () => void; sent: Frame[] }> = [];
+  vi.spyOn(managedProcesses, "spawnManagedProcess").mockImplementation(async (options) => {
+    const args = options.args ?? [];
+    const codex = args.includes("app-server");
+    if (!codex && !args.includes("stdio")) return real(options);
+    const stdin = new PassThrough(), stdout = new PassThrough(), stderr = new PassThrough();
+    const sent: Frame[] = [];
+    const emit = (frame: Frame) => stdout.write(`${JSON.stringify(codex ? frame : { jsonrpc: "2.0", ...frame })}\n`);
+    let turns = 0, buffer = "";
+    stdin.on("data", (chunk: Buffer) => {
+      buffer += chunk.toString();
+      let newline: number;
+      while ((newline = buffer.indexOf("\n")) >= 0) {
+        const frame = JSON.parse(buffer.slice(0, newline)); buffer = buffer.slice(newline + 1);
+        sent.push(frame);
+        if (codex) {
+          if (frame.method === "initialize") emit({ id: frame.id, result: { userAgent: "shadow_army/0.172.0 (Windows 10.0.26300; x86_64)", platformOs: "windows" } });
+          if (frame.method === "thread/start") emit({ id: frame.id, result: { thread: { id: THREAD, cliVersion: "0.172.0", status: { type: "idle" } }, model: frame.params.model } });
+          if (frame.method === "turn/start") {
+            const turn = `turn-${++turns}`;
+            emit({ id: frame.id, result: { turn: { id: turn, items: [], status: "inProgress", error: null } } });
+            onTurn(options.cwd!);
+            emit({ method: "item/completed", params: { threadId: THREAD, turnId: turn, item: { type: "agentMessage", id: `msg-${turns}`, text: "codex done" } } });
+            emit({ method: "turn/completed", params: { threadId: THREAD, turn: { id: turn, items: [], status: "completed", error: null } } });
+          }
+        } else {
+          if (frame.method === "initialize") emit({ id: frame.id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true }, authMethods: [], _meta: { agentVersion: "1.0.70" } } });
+          if (frame.method === "session/new") emit({ id: frame.id, result: { sessionId: SESSION, models: null, configOptions: [{ id: "model", currentValue: "grok-test" }] } });
+          if (frame.method === "session/set_config_option") emit({ id: frame.id, result: {} });
+          if (frame.method === "session/prompt") {
+            onTurn(options.cwd!);
+            emit({ method: "session/update", params: { sessionId: SESSION, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "grok done" } } } });
+            emit({ id: frame.id, result: { stopReason: "end_turn" } });
+          }
+        }
+      }
+    });
+    let exit!: (value: { code: number | null; signal: null }) => void;
+    const record = { args, cwd: options.cwd!, sent, exit: () => { stdout.end(); stderr.end(); exit({ code: 1, signal: null }); } };
+    spawned.push(record);
+    return { pid: 1, stdin, stdout, stderr, exited: new Promise((resolve) => { exit = resolve; }), close: async () => { stdout.end(); stderr.end(); exit({ code: 0, signal: null }); }, droppedPath: [] } as never;
+  });
+  return spawned;
+}
+
+/** The trusted office over a roster, with codex and grok channels that find their CLI at this process's own executable. */
+async function office(soldiers: Parameters<typeof makeRoster>[0]) {
+  vi.stubEnv("SHADOW_POLICY", undefined);
+  const repo = makeRepo(); repos.push(repo);
+  const events: OfficeEvent[] = [];
+  const launched: Array<ChannelOptions> = [];
+  const home = await mkdtemp(join(homedir(), ".sa-test-vendors-home-")); homes.push(home);
+  const command = { file: process.execPath };
+  const made = await PostOffice.create({ cwd: repo.dir, credential, roster: makeRoster(soldiers), trustHome: home, restartDelaysMs: [0, 0, 0], onEvent: (event) => events.push(event),
+    codexFactory: (options) => { launched.push(options); return new CodexChannel({ ...options, command }); },
+    grokFactory: (options) => { launched.push(options); return new GrokChannel({ ...options, command }); } });
+  offices.push(made);
+  const shown = await made.armyTrusted().then(() => undefined, (error: unknown) => error);
+  if (shown instanceof TrustNeeded) await made.trust(shown.answer.trust.card, shown.answer.trust.rows.flatMap((row) => row.kind === "file" ? [row.hash] : []));
+  else if (shown) throw shown;
+  const of = (type: string, soldier?: string) => events.filter((event) => event.type === type && (soldier === undefined || event.soldier === soldier));
+  return { office: made, repo, events, launched, of };
+}
+
+const SOLDIERS = {
+  cody: { cli: "codex", model: "gpt-test", roles: ["build", "review"], write: true, autonomy: "auto" },
+  gro: { cli: "grok", model: "grok-test", roles: ["build", "review"], write: true, autonomy: "supervised" },
+  gala: { cli: "agy", model: "gemini-test", roles: ["research", "test"], write: false },
+} as const satisfies Parameters<typeof makeRoster>[0];
+const tick = () => new Promise((resolve) => setTimeout(resolve, 20));
+async function until(check: () => boolean): Promise<void> {
+  for (let tries = 0; tries < 500; tries++) { if (check()) return; await new Promise((resolve) => setTimeout(resolve, 10)); }
+  throw new Error("expected state not reached");
+}
+
+describe("codex and grok soldiers through the post office (CH-3, CH-4)", () => {
+  it("opens a codex soldier through its app-server in a snapshot, with codex's own flags for its autonomy and the standing instructions appended", async () => {
+    const spawned = fakeVendors();
+    const t = await office(SOLDIERS);
+    const opened = await t.office.open("cody");
+    expect(opened.cwd).not.toBe(t.repo.dir);
+    const reply = await t.office.send("cody", "hello");
+    expect(reply).toMatchObject({ status: "completed", text: "codex done" });
+    expect(spawned).toHaveLength(1);
+    expect(spawned[0]!.args.at(-1)).toBe("app-server");
+    expect(spawned[0]!.cwd).toBe(opened.cwd);
+    // `auto`: codex's own workspace-write sandbox with its automatic review, nothing of ours added or taken away.
+    expect(spawned[0]!.sent.find((frame) => frame.method === "thread/start")!.params).toMatchObject({ cwd: opened.cwd, model: "gpt-test", sandbox: "workspace-write", approvalPolicy: "on-request", approvalsReviewer: "auto_review", developerInstructions: expect.stringContaining("cody") });
+    expect(t.launched[0]).toMatchObject({ autonomy: "auto", model: "gpt-test" });
+  }, 60_000);
+
+  it("opens a grok soldier through `grok agent stdio` with the flags before `agent`, and the rules in the session's own field", async () => {
+    const spawned = fakeVendors();
+    const t = await office(SOLDIERS);
+    const opened = await t.office.open("gro");
+    expect(await t.office.send("gro", "hello")).toMatchObject({ status: "completed", text: "grok done" });
+    expect(spawned[0]!.args).toEqual(["--permission-mode", "plan", "agent", "--no-leader", "stdio"]);
+    expect(spawned[0]!.cwd).toBe(opened.cwd);
+    expect(spawned[0]!.sent.find((frame) => frame.method === "session/new")!.params).toMatchObject({ cwd: opened.cwd, _meta: { rules: expect.stringContaining("gro") } });
+  }, 60_000);
+
+  it("refuses an agy soldier, naming why, and starts no process (S-13)", async () => {
+    const spawned = fakeVendors();
+    const t = await office(SOLDIERS);
+    await expect(t.office.open("gala")).rejects.toThrow("gala: agy has no live channel yet (its adapter is on hold behind S-13)");
+    expect(spawned).toHaveLength(0);
+    expect(t.launched).toHaveLength(0);
+  });
+
+  it("lists claude, codex and grok soldiers as supported and agy as not", async () => {
+    fakeVendors();
+    const t = await office(SOLDIERS);
+    expect((t.office.army() as Array<{ key: string; supported: boolean }>).map((s) => [s.key, s.supported])).toEqual([["cody", true], ["gro", true], ["gala", false]]);
+  });
+
+  it("restarts a codex soldier whose process died through the codex channel again, in a fresh snapshot (CH-9)", async () => {
+    const spawned = fakeVendors();
+    const t = await office(SOLDIERS);
+    const first = await t.office.open("cody");
+    await t.office.send("cody", "hello");
+    spawned[0]!.exit();
+    await until(() => spawned.length === 2 || t.of("down", "cody").length > 0);
+    expect(t.of("down", "cody")).toHaveLength(0);
+    expect(spawned[1]!.args.at(-1)).toBe("app-server");
+    expect(spawned[1]!.cwd).not.toBe(first.cwd);
+    expect(await t.office.send("cody", "again")).toMatchObject({ status: "completed", text: "codex done" });
+  }, 60_000);
+});
+
+describe("the default policy with codex and grok soldiers (M2-AC12)", () => {
+  it("shows the source `default` and a grok soldier without review, whatever the delegate file gives it", async () => {
+    fakeVendors();
+    const t = await office(SOLDIERS);
+    expect(t.of("policy")[0]?.data).toMatchObject({ source: "default" });
+    await t.office.open("gro");
+    const grok = t.of("soldier_policy", "gro")[0]?.data as { kinds: string[]; message: string };
+    expect(grok.kinds).toContain("build");
+    expect(grok.kinds).not.toContain("review");
+    expect(grok.message).toMatch(/no review/);
+    await t.office.open("cody");
+    expect((t.of("soldier_policy", "cody")[0]?.data as { kinds: string[] }).kinds).toEqual(expect.arrayContaining(["build", "review"]));
+  }, 60_000);
+
+  it.each(["cody", "gro"] as const)("runs the builder %s in WSP-11's snapshot, and a file it writes there is reported as a read-violation, never dropped unreported", async (key) => {
+    const spawned = fakeVendors((cwd) => writeFileSync(join(cwd, "stray.txt"), "written by the soldier\n"));
+    const t = await office(SOLDIERS);
+    const opened = await t.office.open(key);
+    expect(opened).not.toHaveProperty("branch");
+    expect(opened.cwd).not.toBe(t.repo.dir);
+    await t.office.send(key, "write a file");
+    const violation = t.of("read_violation", key)[0]?.data as { files: string[]; cwd: string } | undefined;
+    expect(violation).toMatchObject({ files: ["stray.txt"], cwd: opened.cwd });
+    // The report came first; the owner's folder never held the file, and the snapshot is put back before the next turn.
+    expect(existsSync(join(t.repo.dir, "stray.txt"))).toBe(false);
+    await tick();
+    expect(existsSync(join(opened.cwd, "stray.txt"))).toBe(false);
+    expect(spawned[0]!.cwd).toBe(opened.cwd);
+  }, 60_000);
+});
