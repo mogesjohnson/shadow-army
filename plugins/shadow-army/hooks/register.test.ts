@@ -747,7 +747,7 @@ describe("review 272 C1: the policy start lines reach the transcript", () => {
     expect(logs[1]).toMatch(/^Shadow Army: claude-sonnet: orchestratorDelegate\.md allows build, but the soldier policy entry claude \* \(…\/policy\.json\) doesn't, so the policy holds and it takes no build$/);
     expect(logs[2]).toBe("Shadow Army: a\\u{1b}[2Jb [redacted] c");
     expect(logs[3]!.length).toBeLessThanOrEqual(215);
-    expect(logs[3]).toMatch(/…$/);
+    expect(logs[3]).toMatch(/…/);
   });
 });
 

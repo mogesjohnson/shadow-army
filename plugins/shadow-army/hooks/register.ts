@@ -2,6 +2,7 @@ import type {
   EngineInterface, HookStream, ProcessSpawnChunk, ProcessSpawnResult, Register, Timer,
 } from "claude-code";
 import type { TurnResult } from "../../../src/v2/channel.js";
+import { boundPolicyLine } from "../../../src/v2/policyLine.js";
 import { sanitize } from "../../../src/v2/sanitize.js";
 import { isTrustRow, policyRowLines, SOLDIER_POLICY, trustHashes, type TrustRow } from "../../../src/v2/trustRows.js";
 
@@ -845,18 +846,6 @@ interface Soldier { key: string; name: string; roles: string[]; supported: boole
 type Delivery = Pick<TurnResult, "status" | "summary" | "error" | "write" | "refusal" | "logFailure">;
 
 const POLICY_LINES = new Set(["policy", "soldier_policy", "policy_note"]);
-const POLICY_LINE_MAX = 200;
-
-/**
- * Review 272 C1 and C2: a policy start line as the transcript shows it: on one line, controls as placeholders (SEC-6) and at most 200 characters.
- * A path in parentheses (the policy file) gives way to its file name first, so the decision the line ends with stays; only then is it cut.
- * A copy of `boundPolicyLine` in `src/v2/cli.ts`: this file imports nothing from the CLI.
- */
-function boundPolicyLine(message: string): string {
-  let line = sanitize(message).replace(/\s+/g, " ").trim();
-  if (line.length > POLICY_LINE_MAX) line = line.replace(/\((?:[A-Za-z]:|[\\/])[^()]*?[\\/]([^\\/()]+)\)/g, "(…/$1)");
-  return line.length > POLICY_LINE_MAX ? `${line.slice(0, POLICY_LINE_MAX - 1)}…` : line;
-}
 
 /** SEC-6: every drawn text goes through M1b-9's placeholder function. */
 const prefixed = (message: string): string => message.startsWith("Shadow Army") ? message : `Shadow Army: ${message}`;
