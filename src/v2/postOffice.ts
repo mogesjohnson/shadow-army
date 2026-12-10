@@ -65,13 +65,18 @@ export function rosterFromFiles(files: readonly PolicyFileRead[]): { roster: Ros
   }
   const delegate = parseDelegateV2(text("orchestratorDelegate.md"));
   const roster = buildRoster(parseConfig(configText), { guide: delegate.guide, policy: { soldiers: delegate.policy.soldiers, monarch: { default: "" } } }, rules);
+  return { roster, names: resolveShadowNames([...roster.soldiers.keys()], configuredNames(configText)) };
+}
+
+/** The `shadowName` each soldier in a `shadow.config.json` text sets, by key. */
+function configuredNames(configText: string): Record<string, string> {
   const configured: Record<string, string> = {};
   for (const [key, entry] of Object.entries((JSON.parse(configText) as { soldiers?: Record<string, { shadowName?: unknown }> }).soldiers ?? {})) {
     if (entry?.shadowName === undefined) continue;
     if (typeof entry.shadowName !== "string") throw new RosterError(`"${key}" has a shadowName that is not a string`);
     configured[key] = entry.shadowName;
   }
-  return { roster, names: resolveShadowNames([...roster.soldiers.keys()], configured) };
+  return configured;
 }
 
 /** The soldiers a folder's `shadow.config.json` sets above supervised, as the card names them. Unparseable bytes name none. */
@@ -960,9 +965,16 @@ export class PostOffice {
    * gate already hashed: a config that doesn't parse names none here, and its own error comes after the card is accepted.
    */
   private policySoldiers(files: readonly PolicyFileRead[]): PolicySoldier[] {
-    if (this.options.roster) return [...this.roster.soldiers.values()].map(({ key, cli, model }) => ({ key, cli, model }));
+    // Review 274 C1: the card names a soldier by its shown name, not its config key; `key` here is only what the row displays.
+    if (this.options.roster) return [...this.roster.soldiers.values()].map(({ key, cli, model }) => ({ key: this.names.get(key) ?? key, cli, model }));
     const config = files.find((file) => file.name === "shadow.config.json");
-    try { return Object.entries(parseConfig(config ? config.bytes.toString("utf8") : shipped("shadow.config.json")).soldiers).map(([key, one]) => ({ key, cli: one.cli, model: one.model })); } catch { return []; }
+    try {
+      const text = config ? config.bytes.toString("utf8") : shipped("shadow.config.json");
+      const soldiers = Object.entries(parseConfig(text).soldiers);
+      let names: ReadonlyMap<string, string> = new Map();
+      try { names = resolveShadowNames(soldiers.map(([key]) => key), configuredNames(text)); } catch { /* a bad name is the config's own error after the card */ }
+      return soldiers.map(([key, one]) => ({ key: names.get(key) ?? key, cli: one.cli, model: one.model }));
+    } catch { return []; }
   }
 
   /**

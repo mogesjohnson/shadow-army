@@ -90,12 +90,12 @@ describe("the soldier policy's trust card at post office start (ARM-9, M2-AC13)"
   });
 
   it("shows what the policy adds over the default, per soldier, on the policy's row", async () => {
-    const config = JSON.stringify({ soldiers: { tusk: { cli: "agy", model: "gemini-x" } } });
-    const delegate = "---\nsoldiers:\n  tusk:\n    roles: [review]\n    write: false\n---\nguide\n";
+    const config = JSON.stringify({ soldiers: { agy: { cli: "agy", model: "gemini-x", shadowName: "Hunter" } } });
+    const delegate = "---\nsoldiers:\n  agy:\n    roles: [review]\n    write: false\n---\nguide\n";
     const policy = JSON.stringify({ version: 1, models: [{ cli: "agy", model: "gemini-x", kinds: ["build", "review", "research", "test"] }] });
     const t = await folder(policy, [], { "shadow.config.json": config, "orchestratorDelegate.md": delegate, "agent.md": "" });
     const shown = await card(t.office.armyTrusted());
-    expect(policyRow(shown)).toMatchObject({ state: "new", changes: [{ soldier: "tusk", cli: "agy", model: "gemini-x", change: "build added" }] });
+    expect(policyRow(shown)).toMatchObject({ state: "new", changes: [{ soldier: "Hunter", cli: "agy", model: "gemini-x", change: "build added" }] });
     expect(t.started).toHaveLength(0);
   });
 
