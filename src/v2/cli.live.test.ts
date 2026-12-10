@@ -2,7 +2,7 @@ import { PassThrough } from "node:stream";
 import { Command } from "commander";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { registerLiveCommand, TRUST_ANSWER, TRUST_QUESTION } from "./cli.js";
-import { parsePolicy } from "./policy.js";
+import { loadPolicy, parsePolicy } from "./policy.js";
 import { policyStartLine } from "./roster.js";
 import { TRUST_FILE_NAMES } from "./trustRows.js";
 
@@ -265,10 +265,21 @@ describe("sa live shows the policy start lines (ARM-9)", () => {
     expect(JSON.parse(logs.join("\n"))).toMatchObject({ status: "completed" });
   });
 
+  it("shows a missing policy file by its label and reason, and still says no soldier starts", async () => {
+    const path = "C:\\Users\\jsmith\\OneDrive - Contoso (work)\\Documents\\shadow\\policies\\team-a\\policy.json";
+    const load = loadPolicy({ SHADOW_POLICY: path }, { platform: "win32", readFile: (file) => { throw new Error(`ENOENT: no such file or directory, open '${file}'`); } });
+    expect(load.ok).toBe(false);
+    await started({ type: "policy", data: { source: path, error: load.ok ? "" : load.error, message: policyStartLine(load) } });
+    expect(errors[0]!.length).toBeLessThanOrEqual(210);
+    expect(errors[0]).toMatch(/^policy: soldier policy \(C:\\Users/);
+    expect(errors[0]).toMatch(/no soldier starts until it is fixed and the post office starts again$/);
+    expect(JSON.parse(logs.join("\n"))).toMatchObject({ status: "completed" });
+  });
+
   it("cuts a very long line and shows each control character as a placeholder", async () => {
     await started({ type: "policy", data: { source: "x", message: `soldier policy (${"x".repeat(500)}\u001b[2J)` } });
     expect(errors[0]!.length).toBeLessThanOrEqual(210);
-    expect(errors[0]).toMatch(/…$/);
+    expect(errors[0]).toMatch(/…[^…]*\[2J\)$/);
     await started({ type: "policy", data: { source: "x", message: "a\u001b[2Jb\nc" } });
     expect(errors.at(-3)).toBe("policy: a\\u{1b}[2Jb c");
   });
