@@ -25,7 +25,7 @@ async function until(check: () => boolean): Promise<void> {
   throw new Error("fake codex did not reach the expected state");
 }
 
-function fakeServer(options: Partial<CodexChannelOptions> & { cliVersion?: string; reported?: Frame } = {}) {
+function fakeServer(options: Partial<CodexChannelOptions> & { cliVersion?: string; reported?: Frame; refuseResume?: boolean } = {}) {
   const stdin = new PassThrough(), stdout = new PassThrough(), stderr = new PassThrough();
   const sent: Frame[] = [];
   let turns = 0;
@@ -40,7 +40,8 @@ function fakeServer(options: Partial<CodexChannelOptions> & { cliVersion?: strin
       buffer = buffer.slice(newline + 1);
       sent.push(frame);
       if (frame.method === "initialize") reply(frame.id, { userAgent: "shadow_army/0.172.0 (Windows 10.0.26300; x86_64)", platformOs: "windows" });
-      if (frame.method === "thread/start" || frame.method === "thread/resume") {
+      if (frame.method === "thread/resume" && options.refuseResume) emit({ id: frame.id, error: { code: -32600, message: `no rollout found for thread id ${frame.params.threadId}` } });
+      else if (frame.method === "thread/start" || frame.method === "thread/resume") {
         reply(frame.id, { thread: { id: frame.params.threadId ?? THREAD, cliVersion: options.cliVersion ?? "0.172.0", status: { type: "idle" } }, model: frame.params.model, ...(options.reported ?? {}) });
       }
       if (frame.method === "turn/start") reply(frame.id, { turn: { id: `turn-${++turns}`, items: [], status: "inProgress", error: null } });
@@ -127,15 +128,15 @@ describe("codex usage (CH-3, section 5.1)", () => {
     fake.usage(first.turnId, breakdown(2200, 1300, 80, 10), breakdown(1200, 900, 30, 0));
     fake.completed(first.turnId, "completed");
     const one = await first.pending;
-    expect(one.usage).toMatchObject({ inputTokens: 2200, cachedInputTokens: 1300, outputTokens: 80 } satisfies Partial<TurnUsage>);
+    expect(one.usage).toMatchObject({ inputTokens: 900, cachedInputTokens: 1300, outputTokens: 80 } satisfies Partial<TurnUsage>);
     expect(one.contextTokens).toBe(1230);
     const second = await fake.send("two");
     fake.usage(second.turnId, breakdown(3700, 2500, 100, 20), breakdown(1500, 1200, 20, 10));
     fake.completed(second.turnId, "completed");
     const two = await second.pending;
-    expect(two.usage).toMatchObject({ inputTokens: 1500, cachedInputTokens: 1200, outputTokens: 20, raw: { source: "total_less_baseline", share: { reasoningOutputTokens: 10 } } });
-    // Section 5.1's measure: input plus output. Cached input sits inside input and reasoning inside output.
-    expect(two.usage!.inputTokens! + two.usage!.outputTokens!).toBe(1520);
+    expect(two.usage).toMatchObject({ inputTokens: 300, cachedInputTokens: 1200, outputTokens: 20, raw: { source: "total_less_baseline", share: { reasoningOutputTokens: 10 } } });
+    // Section 5.1's measure: uncached plus cached input plus output, each once; reasoning sits inside output.
+    expect(two.usage!.inputTokens! + two.usage!.cachedInputTokens! + two.usage!.outputTokens!).toBe(1520);
     expect(ofType(fake.events, "usage").filter((usage) => usage.scope === "turn").at(-1)).toMatchObject({ contextWindow: 475000 });
   });
 
@@ -152,7 +153,7 @@ describe("codex usage (CH-3, section 5.1)", () => {
     fake.emit({ method: "thread/tokenUsage/updated", params: { threadId: "subagent-thread", turnId: "other", tokenUsage: { total: breakdown(5000, 0, 5), last: breakdown(5000, 0, 5) } } });
     fake.usage(turnId, breakdown(100, 0, 10));
     fake.completed(turnId, "completed");
-    expect((await pending).usage).toMatchObject({ inputTokens: 100, outputTokens: 10 });
+    expect((await pending).usage).toMatchObject({ inputTokens: 100, cachedInputTokens: 0, outputTokens: 10 });
     expect(ofType(fake.events, "usage").map((usage) => usage.scope)).toEqual(["auxiliary", "main", "turn"]);
   });
 });
@@ -192,7 +193,7 @@ describe("codex stop (CH-10) and approvals (CH-6)", () => {
     // S6: `serverRequest/resolved` for the open request comes in the same ms as `turn/completed`, after it.
     fake.completed(turnId, "interrupted");
     fake.note("serverRequest/resolved", { requestId: 0 });
-    await expect(pending).resolves.toMatchObject({ status: "interrupted", text: "Once upon a time", usage: { inputTokens: 800, outputTokens: 40 } });
+    await expect(pending).resolves.toMatchObject({ status: "interrupted", text: "Once upon a time", usage: { inputTokens: 800, cachedInputTokens: 0, outputTokens: 40 } });
     expect(fake.sent.some((frame) => frame.id === 0 && !frame.method)).toBe(false);
     // The session stays open, and the next message has the thread's history.
     const next = await fake.send("what did I ask?");
@@ -331,5 +332,24 @@ describe("codex stopped-turn usage (live finding, codex 0.172.0)", () => {
     const stopped = await second.pending;
     expect(stopped.status).toBe("interrupted");
     expect(stopped.usage).toBeUndefined();
+  });
+});
+
+describe("codex resume and the final answer (CH-9, CH-3)", () => {
+  it("counts a resumed thread's first turn from its own `last` figures, and its reply from the final answer", async () => {
+    const fake = fakeServer({ resumeThreadId: THREAD });
+    const { pending, turnId } = await fake.send();
+    expect(fake.events.some((event) => (event.data as Frame).type === "resumed")).toBe(true);
+    fake.note("item/completed", { turnId, item: { type: "agentMessage", id: "c", text: "Let me look.", phase: "commentary" } });
+    fake.note("item/completed", { turnId, item: { type: "agentMessage", id: "f", text: "It is a CLI.", phase: "final_answer" } });
+    fake.usage(turnId, breakdown(90000, 0, 900), breakdown(400, 100, 9));
+    fake.completed(turnId, "completed");
+    await expect(pending).resolves.toMatchObject({ text: "It is a CLI.", usage: { inputTokens: 300, cachedInputTokens: 100, outputTokens: 9, raw: { source: "sum_of_last" } } });
+  });
+
+  it("says the resume failed when codex refuses thread/resume", async () => {
+    const fake = fakeServer({ resumeThreadId: "gone", refuseResume: true });
+    await until(() => ofType(fake.events, "closed").length === 1);
+    expect(ofType(fake.events, "closed")[0]).toMatchObject({ resumeFailed: true, reason: { kind: "transport", message: "no rollout found for thread id gone" } });
   });
 });

@@ -118,6 +118,8 @@ interface PendingTurn {
   setId: (id: string | undefined) => void;
   /** Each agent message's text by item id, in order: streamed deltas until the item completes. */
   messages: Map<string, string>;
+  /** Items codex marks as the final answer (`phase: "final_answer"`), as opposed to commentary. */
+  finals: Set<string>;
   streamed: Set<string>;
   stopped: boolean;
   error?: NativeError;
@@ -352,7 +354,7 @@ export class CodexChannel implements NativeChannel {
         const requestId = String(frame.id);
         this.approvals.set(requestId, frame.id);
         this.emit("approval", { ...frame, request_id: requestId });
-      }
+      } else this.emit("raw", { type: "request_ignored", request_id: String(frame.id), method, reason: turn && !turn.stopped ? "another turn's request" : "no running turn" });
       return;
     }
     // Shadow Army registers no dynamic tools and manages no tokens: codex is told so rather than left waiting.
@@ -403,6 +405,7 @@ export class CodexChannel implements NativeChannel {
       const itemId = string(item.id) ?? "", text = string(item.text) ?? "";
       if (!turn.streamed.has(itemId) && text) this.emit("text", text);
       turn.messages.set(itemId, text);
+      if (item.phase === "final_answer") turn.finals.add(itemId);
     } else if (!MESSAGE_ITEMS.has(type)) {
       if (method === "item/started") this.emit("tool_call", item);
       else if (method === "item/completed") this.emit("tool_result", item);
@@ -420,7 +423,8 @@ export class CodexChannel implements NativeChannel {
       const repeated = total !== undefined && this.lastTotal !== undefined && TOKEN_FIELDS.every((key) => total[key] === this.lastTotal![key]);
       if (last && !repeated) turn.lasts.push(last);
       if (total) turn.total = total;
-      turn.contextTokens = last ? last.totalTokens ?? last.inputTokens! + last.outputTokens! : turn.contextTokens;
+      // A repeated total names no new request, so it leaves the meter where it was.
+      if (last && !repeated) turn.contextTokens = last.totalTokens ?? last.inputTokens! + last.outputTokens!;
       turn.contextWindow = number(usage?.modelContextWindow) ?? turn.contextWindow;
       this.emit("usage", { scope: "main", contextTokens: turn.contextTokens, ...(turn.contextWindow === undefined ? {} : { contextWindow: turn.contextWindow }), raw: usage });
     } else if (this.current && !this.current.lasts.length && total) this.current.baseline = total;
@@ -433,7 +437,8 @@ export class CodexChannel implements NativeChannel {
     if (!counted || TOKEN_FIELDS.every((key) => !counted.share[key])) return undefined;
     const { share, source } = counted;
     return {
-      inputTokens: share.inputTokens, cachedInputTokens: share.cachedInputTokens, outputTokens: share.outputTokens,
+      // TurnUsage keeps claude's meaning: `inputTokens` is uncached input, beside `cachedInputTokens`. codex's input holds its cached input.
+      inputTokens: share.inputTokens === undefined ? undefined : share.inputTokens - (share.cachedInputTokens ?? 0), cachedInputTokens: share.cachedInputTokens, outputTokens: share.outputTokens,
       raw: { source, share, ...(turn.baseline ? { baseline: turn.baseline } : {}), ...(turn.total ? { total: turn.total } : {}), lasts: turn.lasts, ...(this.model ? { model: this.model } : {}) },
     };
   }
@@ -446,7 +451,8 @@ export class CodexChannel implements NativeChannel {
     const error = ended && ended.kind !== "other" ? ended : turn.error ?? ended;
     const usage = this.turnUsage(turn);
     if (usage) this.emit("usage", { scope: "turn", ...usage, ...(turn.contextWindow === undefined ? {} : { contextWindow: turn.contextWindow }) });
-    const text = [...turn.messages.values()].filter(Boolean).join("\n\n");
+    // The reply is codex's final answer where it marks one; otherwise every message, commentary included.
+    const text = [...turn.messages].filter(([id, value]) => value && (!turn.finals.size || turn.finals.has(id))).map(([, value]) => value).join("\n\n");
     const result: TurnResult = status === "completed"
       ? { status: "completed", text, refusal: false, sessionId: this.threadId, contextTokens: turn.contextTokens, usage }
       : status === "interrupted"
@@ -480,7 +486,7 @@ export class CodexChannel implements NativeChannel {
     return new Promise((resolve) => {
       let setId!: (id: string | undefined) => void;
       const idKnown = new Promise<string | undefined>((done) => { setId = done; });
-      const turn: PendingTurn = { resolve, idKnown, setId: (id) => { if (id !== undefined) turn.id ??= id; setId(id); }, messages: new Map(), streamed: new Set(), stopped: false, lasts: [] };
+      const turn: PendingTurn = { resolve, idKnown, setId: (id) => { if (id !== undefined) turn.id ??= id; setId(id); }, messages: new Map(), finals: new Set(), streamed: new Set(), stopped: false, lasts: [] };
       this.current = turn;
       void this.ready.then(async () => {
         if (this.current !== turn || this.closed) return;

@@ -18,6 +18,11 @@ Every line is kept as codex wrote it, in order, with each line the channel wrote
 - for the stop: the `turn/interrupt` answer, everything codex sent before `turn/completed` with status `interrupted`, and whether a `thread/tokenUsage/updated` came for the stopped turn (S6 saw one in one run and none in the other);
 - for the approval: the request, the owner's answer, and `serverRequest/resolved`; and, if the owner also records a stop with a request open, the order of `turn/completed` and `serverRequest/resolved` (S6: the same ms, `turn/completed` first).
 
+## Open probes for the recording
+
+- **Subagents.** Whether a parent thread's `total` already holds a subagent thread's tokens. The channel counts only its own thread's updates for the turn, and reports another thread's as `auxiliary` usage. If the parent total leaves them out, the turn's usage is short of section 5.1's measure.
+- **auto and full.** The `auto` thread's `approvalsReviewer: "auto_review"` and the resume's `excludeTurns` are in codex 0.172.0's generated app-server schema (`codex app-server generate-ts`), but only `supervised` ran live. One `thread/start` and one `thread/resume` at each level, with codex's answers, settle it.
+
 ## Header (VER-4)
 
 The file records its date, the codex version (`thread.cliVersion`) and the model. It was recorded in a clean checkout of the commit under test, in a throwaway folder, with no secret in the file tree or in codex's environment beyond its own login, redacted (WSP-8), and read whole by the owner before it was committed; the PR says so. When it is recorded, `CODEX_FIXTURE_VERSION` in `src/v2/codex.ts` is set to its version (CH-8).
