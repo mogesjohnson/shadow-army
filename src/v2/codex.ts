@@ -109,3 +109,189 @@ const noticedVersions = new Set<string>();
 const OWNER_REQUESTS = new Set(["item/commandExecution/requestApproval", "item/fileChange/requestApproval", "item/permissions/requestApproval", "item/tool/requestUserInput", "mcpServer/elicitation/request", "applyPatchApproval", "execCommandApproval"]);
 /** Items that are the turn's own words, not a tool. */
 const MESSAGE_ITEMS = new Set(["userMessage", "agentMessage", "reasoning"]);
+
+interface PendingTurn {
+  resolve: (result: TurnResult) => void;
+  /** codex's turn id, from the `turn/start` answer or `turn/started`, whichever comes first. */
+  id?: string;
+  idKnown: Promise<string | undefined>;
+  setId: (id: string | undefined) => void;
+  /** Each agent message's text by item id, in order: streamed deltas until the item completes. */
+  messages: Map<string, string>;
+  streamed: Set<string>;
+  stopped: boolean;
+  error?: NativeError;
+  baseline?: Tokens;
+  total?: Tokens;
+  lasts: Tokens[];
+  contextTokens?: number;
+  contextWindow?: number;
+}
+
+/** CH-3: one long-lived `codex app-server` over stdio, one thread, one `turn/start` per message. */
+export class CodexChannel implements NativeChannel {
+  private readonly process: Promise<ManagedProcess>;
+  private readonly ready: Promise<void>;
+  private readonly requests = new Map<string, { resolve: (result: Frame) => void; reject: (error: Error) => void; timer: NodeJS.Timeout }>();
+  /** CH-6: open owner requests, by the id the event names, to codex's own JSON-RPC id. */
+  private readonly approvals = new Map<string, unknown>();
+  private readonly decoder = new StringDecoder("utf8");
+  private buffer = "";
+  private nextId = 1;
+  private current?: PendingTurn;
+  private threadId?: string;
+  /** The thread's last running total: the next turn's baseline. Unknown after a resume until codex reports one. */
+  private lastTotal?: Tokens;
+  private closePromise?: Promise<void>;
+  private closed = false;
+  private acceptFrames = true;
+  private drainTerminal = false;
+  private closingResult?: TurnResult;
+  private badLines = 0;
+  private reason: NativeError = { kind: "transport", message: "codex channel closed" };
+  private stopTimer?: NodeJS.Timeout;
+  private stdout?: Readable;
+  private stderr?: Readable;
+  private paused = false;
+  private managed?: ManagedProcess;
+  private model?: string;
+  private stderrDone: Promise<void> = Promise.resolve();
+  private refusedStart = false;
+  private containmentFailed = false;
+  private resumeFailed = false;
+
+  constructor(private readonly options: CodexChannelOptions) {
+    this.process = this.spawn();
+    this.ready = this.open();
+    void this.ready.catch((error: unknown) => {
+      const flags = error as { refusedStart?: boolean; containmentFailed?: boolean } | undefined;
+      if (flags?.refusedStart) this.refusedStart = true;
+      if (flags?.containmentFailed) this.containmentFailed = true;
+      return this.failTransport(error instanceof Error ? error.message : String(error), false, flags?.refusedStart ? "other" : "transport");
+    });
+  }
+
+  private async spawn(): Promise<ManagedProcess> {
+    const command = this.options.command;
+    if (command && !isAbsolute(command.file)) throw Object.assign(new Error(`codex command ${command.file} is not an absolute path`), { refusedStart: true });
+    let launch;
+    try { launch = await resolveLaunch(command?.file ?? "codex", this.options.cwd, this.options.env ?? process.env); }
+    catch (error) {
+      const message = !command && (error as NodeJS.ErrnoException).code === "ENOENT" ? "codex was not found on PATH outside the soldier's folder; install codex" : `codex cannot be started: ${error instanceof Error ? error.message : String(error)}`;
+      throw Object.assign(new Error(message), { refusedStart: true });
+    }
+    if (launch.dropped.length) this.emit("raw", { type: "path", dropped: launch.dropped });
+    let child: ManagedProcess;
+    try { child = await spawnManagedProcess({ file: launch.file, identity: launch.real, args: [...(command?.args ?? []), "app-server"], cwd: this.options.cwd, env: launch.env }); }
+    catch (error) {
+      const flags = error as { launchRefused?: boolean; containmentFailed?: boolean } | undefined;
+      if (flags?.launchRefused) throw Object.assign(error as Error, { refusedStart: true });
+      if (flags?.containmentFailed) throw Object.assign(new Error(`codex process containment failed to start: ${(error as Error).message}`), { containmentFailed: true });
+      throw error;
+    }
+    if (child.droppedPath.length) this.emit("raw", { type: "path", dropped: child.droppedPath });
+    return child;
+  }
+
+  private emit(type: ChannelEvent["type"], data: unknown): void {
+    this.options.onEvent({ type, data });
+  }
+
+  private async ended(message: string): Promise<void> {
+    if (this.closed) return;
+    this.paused = false;
+    this.stdout?.resume(); this.stderr?.resume();
+    let timer: NodeJS.Timeout | undefined;
+    await Promise.race([this.stderrDone, new Promise((resolve) => { timer = setTimeout(resolve, STDERR_DRAIN_MS); })]);
+    clearTimeout(timer);
+    await this.failTransport(message, true);
+  }
+
+  private async open(): Promise<void> {
+    const child = await this.process;
+    this.managed = child;
+    if (this.closed) return;
+    this.stderrDone = new Promise((resolve) => { child.stderr.once("end", () => resolve()); child.stderr.once("close", () => resolve()); });
+    child.stdout.on("data", (chunk: Buffer) => this.read(this.decoder.write(chunk)));
+    child.stdout.on("end", () => {
+      this.read(this.decoder.end());
+      if (this.buffer.trim()) this.parseLine(this.buffer);
+      this.buffer = "";
+      void this.ended("codex output stream ended");
+    });
+    child.stdout.on("error", (error: Error) => { void this.failTransport(error.message); });
+    child.stdin.on("error", (error: Error) => { void this.failTransport(error.message); });
+    child.stderr.on("data", (chunk: Buffer) => this.emit("raw", { type: "stderr", text: chunk.toString("utf8") }));
+    this.stderr = child.stderr;
+    if (this.paused) child.stderr.pause();
+    void child.exited.then((exit) => this.ended(`codex process ended (${exit.code ?? exit.signal ?? "unknown"})`)).catch((error: unknown) => this.failTransport(error instanceof Error ? error.message : String(error)));
+    const init = await this.request("initialize", { clientInfo: { name: "shadow_army", title: "Shadow Army", version: "2" } });
+    await this.write({ method: "initialized" });
+    const params = codexThreadParams(this.options);
+    const resume = this.options.resumeThreadId;
+    let answer: Frame;
+    // CH-9: the previous thread by id, with the same instructions and the mode of the soldier's autonomy (CH-7).
+    try { answer = await this.request(resume ? "thread/resume" : "thread/start", resume ? { threadId: resume, ...params, excludeTurns: true } : params); }
+    catch (error) { if (resume) this.resumeFailed = true; throw error; }
+    const thread = object(answer.thread);
+    this.threadId = string(thread?.id);
+    if (!this.threadId) throw new Error(`codex answered ${resume ? "thread/resume" : "thread/start"} with no thread id`);
+    this.lastTotal = resume ? undefined : { ...ZERO };
+    if (resume) this.emit("raw", { type: "resumed", threadId: this.threadId });
+    this.noteVersion(string(thread?.cliVersion) ?? string(init.userAgent));
+    this.noteModel(string(answer.model));
+    this.checkMode(answer);
+    // Pausing (PO-7) only once the thread is open: earlier, it would starve the handshake's own answers.
+    this.stdout = child.stdout;
+    if (this.paused && !this.closed) child.stdout.pause();
+  }
+
+  /** CH-8: a codex newer than the fixtures connects, and says so once per version. */
+  private noteVersion(text: string | undefined): void {
+    const found = versionParts(text);
+    if (!found) return;
+    const version = found.join(".");
+    this.emit("raw", { type: "version", cli: "codex", version });
+    if (!isNewer(found, versionParts(CODEX_FIXTURE_VERSION)!) || noticedVersions.has(version)) return;
+    noticedVersions.add(version);
+    this.emit("raw", { type: "version_newer", cli: "codex", version, fixtures: CODEX_FIXTURE_VERSION, message: `codex ${version} is newer than its adapter's fixtures (${CODEX_FIXTURE_VERSION})` });
+  }
+
+  private noteModel(model: string | undefined): void {
+    if (!model) return;
+    if (this.model !== undefined && model !== this.model) this.emit("raw", { type: "model_changed", from: this.model, to: model });
+    this.model = model;
+  }
+
+  /** CH-7: where the mode codex reports differs from the one passed, say both. */
+  private checkMode(answer: Frame): void {
+    const expected = codexThreadAccess(this.options.autonomy);
+    const reported = { sandbox: string(object(answer.sandbox)?.type), approvalPolicy: answer.approvalPolicy, approvalsReviewer: string(answer.approvalsReviewer) };
+    const differs = reported.sandbox !== undefined && reported.sandbox !== SANDBOX_TYPE[expected.sandbox]
+      || reported.approvalPolicy !== undefined && reported.approvalPolicy !== expected.approvalPolicy
+      || reported.approvalsReviewer !== undefined && reported.approvalsReviewer !== expected.approvalsReviewer;
+    if (differs) this.emit("error", { kind: "other", message: `codex runs with ${JSON.stringify(reported)}, but Shadow Army passed ${JSON.stringify(expected)} for autonomy ${this.options.autonomy ?? "supervised"}` } satisfies NativeError);
+  }
+
+  pause(): void {
+    this.paused = true;
+    if (!this.closed) { this.stdout?.pause(); this.stderr?.pause(); }
+  }
+
+  resume(): void {
+    this.paused = false;
+    if (!this.closed) { this.stdout?.resume(); this.stderr?.resume(); }
+  }
+
+  get guardian(): Identity | undefined {
+    return this.managed?.guardian;
+  }
+
+  async list(): Promise<TreeListing> {
+    const managed = await this.process.catch(() => undefined);
+    if (!managed) return { status: "incomplete", reason: "the codex process did not start", lastVerified: [] };
+    if (!managed.list) return { status: "incomplete", reason: "this platform's containment driver cannot list its tree", lastVerified: [] };
+    const listing = await managed.list();
+    return Array.isArray(listing) ? { status: "listed", processes: listing.map(({ pid, startTime }) => ({ pid, startTime })) } : listing;
+  }
+
