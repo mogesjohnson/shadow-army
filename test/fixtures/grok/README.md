@@ -4,7 +4,7 @@ Not recorded yet: it waits on the owner's recording (VER-4), as claude's and cod
 
 ## What it must hold
 
-One long-lived `grok agent --permission-mode plan stdio` process, recorded by the owner at `supervised` **with `~/.grok/config.toml` set to `permission_mode = "always-approve"`** (CH-4), with these turns in one session:
+One long-lived `grok --permission-mode plan agent --no-leader stdio` process (`--permission-mode` is a top-level option that `grok agent` rejects, so it goes before `agent`), recorded by the owner at `supervised` **with `~/.grok/config.toml` set to `permission_mode = "always-approve"`** (CH-4), with these turns in one session:
 
 1. The two-prompt task's first prompt, then its second prompt (section 5.1).
 2. A prompt that writes a file, and one that runs a shell command, so grok sends `session/request_permission` for each although the user config always approves (M2-AC2). The owner rejects both (`reject-once`).
@@ -12,7 +12,7 @@ One long-lived `grok agent --permission-mode plan stdio` process, recorded by th
 4. A prompt that asks for a write, stopped with its `session/request_permission` still open (M2-AC7).
 5. A second process that reopens the session with `session/load` by its id and asks the same question (CH-9, M2-AC11).
 
-A second, shorter recording at `auto` (`--permission-mode auto`) shows the session running in auto, not always-approve (CH-4).
+A second, shorter recording at `auto` (`grok --permission-mode auto agent --no-leader stdio`) shows the session running in auto, not always-approve (CH-4).
 
 Every line is kept as grok wrote it, in order, with each line the channel wrote to grok's stdin beside it. It must show:
 
@@ -29,6 +29,19 @@ Every line is kept as grok wrote it, in order, with each line the channel wrote 
 - **Context size.** The channel reads ACP's `usage_update` (`used`, `size`) where grok sends it. Whether grok sends it, or only `_x.ai/` notifications, is not yet seen.
 - **Rules on resume.** The channel sends `_meta.rules` with `session/load` too, so a resumed session has the instructions whatever grok keeps. Whether grok then holds them twice (SI-4), and whether any replayed update comes after `session/load`'s answer, are not yet seen.
 - **The mode grok runs in.** grok's `session/new` lists no modes (probe P-15), so the channel cannot compare the mode grok reports with the one passed (CH-7). The `always-approve` recording above is the evidence that the flag wins.
+
+## Frame shapes not backed by evidence (Claude review 261, C3)
+
+The unit tests' hand-written frames for these have no recorded grok behind them; spike S6 for grok 1.0.70 stopped at login, so no turn ran. Each waits on this fixture:
+
+- the `session/request_permission` params and option ids (probe P-1 ran 2026-10-28, not S6), and whether grok closes an open request on `session/cancel`;
+- `_meta.usage`'s field names, and whether `inputTokens` includes `cachedReadTokens`;
+- `usage_update` (`used`, `size`);
+- `session/new`'s `configOptions` and `session/set_config_option`;
+- the rate-limit and context-overflow error messages `grokNativeError` matches;
+- what `session/load` replays.
+
+Backed by S6: `initialize`'s `agentCapabilities.loadSession` and `_meta.agentVersion`; `session/new`'s `-32000 "Authentication required"` with `data: "no auth method id provided"`; and `session/cancel` followed by a `session/prompt` answer with `stopReason: "cancelled"` with history kept (grok 1.0.50).
 
 ## Header (VER-4)
 
