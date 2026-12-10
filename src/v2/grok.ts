@@ -8,8 +8,6 @@ import { redact } from "./logs.js";
 import { AcpChannel, acpNativeError, CANCELLED_OUTCOME, MAX_BAD_LINES_IN_A_ROW, number, object, string, type AcpChannelOptions, type Frame, type PendingTurn } from "./acp.js";
 import { resolveLaunch, spawnManagedProcess, type ManagedProcess } from "./processTree.js";
 
-const MAX_FRAME_BYTES = 16 * 1024 * 1024;
-const BAD_LINE_EXCERPT = 200;
 /** CH-8: the grok version this adapter's frames were read from (probe P-1 and spike S6, `grok agent stdio`). */
 export const GROK_FIXTURE_VERSION = "1.0.70";
 /** How long a setup request (initialize, session/new, session/load) waits for its answer. A prompt waits for its turn. */
@@ -100,95 +98,8 @@ export class GrokChannel extends AcpChannel implements NativeChannel {
     }
   }
 
-  pause(): void {
-    this.paused = true;
-    if (!this.closed) { this.stdout?.pause(); this.stderr?.pause(); }
-  }
-
-  resume(): void {
-    this.paused = false;
-    if (!this.closed) { this.stdout?.resume(); this.stderr?.resume(); }
-  }
-
-  get guardian(): Identity | undefined {
-    return this.managed?.guardian;
-  }
-
-  async list(): Promise<TreeListing> {
-    const managed = await this.process.catch(() => undefined);
-    if (!managed) return { status: "incomplete", reason: "the grok process did not start", lastVerified: [] };
-    if (!managed.list) return { status: "incomplete", reason: "this platform's containment driver cannot list its tree", lastVerified: [] };
-    const listing = await managed.list();
-    return Array.isArray(listing) ? { status: "listed", processes: listing.map(({ pid, startTime }) => ({ pid, startTime })) } : listing;
-  }
-
-  protected read(chunk: string): void {
-    if (!this.acceptFrames) return;
-    this.buffer += chunk;
-    let newline: number;
-    while ((newline = this.buffer.indexOf("\n")) >= 0 && this.acceptFrames) {
-      const line = this.buffer.slice(0, newline);
-      this.buffer = this.buffer.slice(newline + 1);
-      if (Buffer.byteLength(line, "utf8") > MAX_FRAME_BYTES) { void this.failTransport("grok JSON frame exceeded 16 MiB"); return; }
-      if (line.trim()) this.parseLine(line);
-    }
-    if (Buffer.byteLength(this.buffer, "utf8") > MAX_FRAME_BYTES) void this.failTransport("grok JSON frame exceeded 16 MiB");
-  }
-
-  protected parseLine(line: string): void {
-    let frame: Frame | undefined;
-    try { frame = object(JSON.parse(line)); } catch { /* reported below */ }
-    if (!frame || typeof frame.method !== "string" && frame.id === undefined) {
-      // CH-8: never silently dropped. The whole line is redacted before it is cut, so no secret is cut in half.
-      this.badLines++;
-      const redacted = String(redact(line));
-      this.emit("raw", { type: "unparseable_line", text: redacted });
-      this.emit("error", { kind: "other", message: `grok emitted an unparseable line: ${redacted.length > BAD_LINE_EXCERPT ? `${redacted.slice(0, BAD_LINE_EXCERPT)}...` : redacted}` } satisfies NativeError);
-      if (this.badLines >= MAX_BAD_LINES_IN_A_ROW) void this.failTransport(`grok connection lost: ${MAX_BAD_LINES_IN_A_ROW} unparseable lines in a row`);
-      return;
-    }
-    this.badLines = 0;
-    this.emit("raw", frame);
-    const method = string(frame.method);
-    if (method === undefined) { this.answered(frame); return; }
-    if (frame.id !== undefined && frame.id !== null) { this.agentRequest(method, frame); return; }
-    if (method === "session/update") this.update(object(frame.params) ?? {});
-  }
-
-  /** The answer to one of this channel's requests. */
-  private answered(frame: Frame): void {
-    const key = String(frame.id);
-    const pending = this.requests.get(key);
-    if (!pending) return;
-    clearTimeout(pending.timer);
-    this.requests.delete(key);
-    const error = object(frame.error);
-    if (error) pending.reject(Object.assign(new Error(string(error.message) ?? "grok request failed"), { rpcError: error }));
-    else pending.resolve(object(frame.result) ?? {});
-  }
-
-  /** CH-6: grok asks the owner. No adapter answers by itself; a request with no running turn waits for grok to clear it. */
-  private agentRequest(method: string, frame: Frame): void {
-    if (method === "session/request_permission") {
-      const turn = this.current;
-      const ours = string(object(frame.params)?.sessionId) === undefined || string(object(frame.params)?.sessionId) === this.sessionId;
-      const requestId = String(frame.id);
-      if (turn?.prompted && ours && turn.stopped) {
-        // CH-6: a request a stopped turn still sends is the stop's too: answered `cancelled` at once, never shown.
-        void this.write({ jsonrpc: "2.0", id: frame.id, result: CANCELLED_OUTCOME }).catch(() => undefined);
-        this.emit("raw", { type: "approval_closed", request_id: requestId, reason: "stopped" });
-      } else if (turn?.prompted && ours) {
-        this.approvals.set(requestId, frame.id);
-        this.emit("approval", { ...frame, request_id: requestId });
-      } else this.emit("raw", { type: "request_ignored", request_id: requestId, method, reason: turn?.prompted ? "another session's request" : "no running turn" });
-      return;
-    }
-    // No file system or terminal was offered: grok is told so rather than left waiting.
-    void this.write({ jsonrpc: "2.0", id: frame.id, error: { code: -32601, message: `Shadow Army does not handle ${method}` } }).catch(() => undefined);
-  }
-
   /** ACP `session/update`: what grok streams during a turn. Events before the prompt's answer belong to the turn, a stopped one too. */
-  private update(params: Frame): void {
+  protected update(params: Frame): void {
     const turn = this.current;
     const update = object(params.update);
     const kind = string(update?.sessionUpdate);
@@ -267,7 +178,7 @@ export class GrokChannel extends AcpChannel implements NativeChannel {
     });
   }
 
-  private async write(frame: Frame, evenClosing = false): Promise<void> {
+  protected async write(frame: Frame, evenClosing = false): Promise<void> {
     if (this.closed && !evenClosing) throw new Error(this.reason.message);
     const child = await this.process;
     if (!child.stdin.writable) throw new Error("grok input is closed");

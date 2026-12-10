@@ -2,6 +2,8 @@ import { isAbsolute } from "node:path";
 import type { Readable } from "node:stream";
 import { StringDecoder } from "node:string_decoder";
 import type { ChannelEvent, ChannelOptions, NativeError, TurnResult } from "./channel.js";
+import type { Identity } from "./contain/trees.js";
+import type { TreeListing } from "./contain/windows.js";
 import { redact } from "./logs.js";
 import { resolveLaunch, spawnManagedProcess, type ManagedProcess } from "./processTree.js";
 
@@ -13,6 +15,8 @@ export const string = (value: unknown): string | undefined => typeof value === "
 /** CH-8: one unparseable line is an error and the session carries on; this many in a row is a lost connection. */
 export const MAX_BAD_LINES_IN_A_ROW = 10;
 const STDERR_DRAIN_MS = 500;
+const MAX_FRAME_BYTES = 16 * 1024 * 1024;
+const BAD_LINE_EXCERPT = 200;
 /** ACP: the client answers each open permission request of a cancelled turn with this outcome. */
 export const CANCELLED_OUTCOME = { outcome: { outcome: "cancelled" } } as const;
 
@@ -143,8 +147,8 @@ export abstract class AcpChannel {
   /** The vendor's own settings once the session is open, before any prompt (a model, a mode). */
   protected afterSession(_answer: Frame): Promise<void> { return Promise.resolve(); }
   protected abstract request(method: string, params: Frame, timeoutMs?: number | false): Promise<Frame>;
-  protected abstract read(chunk: string): void;
-  protected abstract parseLine(line: string): void;
+  protected abstract update(params: Frame): void;
+  protected abstract write(frame: Frame, evenClosing?: boolean): Promise<void>;
   protected abstract failTransport(message: string, kind?: NativeError["kind"]): Promise<void>;
 
   protected async ended(message: string): Promise<void> {
@@ -217,5 +221,92 @@ export abstract class AcpChannel {
 
   protected emit(type: ChannelEvent["type"], data: unknown): void {
     this.options.onEvent({ type, data });
+  }
+
+  pause(): void {
+    this.paused = true;
+    if (!this.closed) { this.stdout?.pause(); this.stderr?.pause(); }
+  }
+
+  resume(): void {
+    this.paused = false;
+    if (!this.closed) { this.stdout?.resume(); this.stderr?.resume(); }
+  }
+
+  get guardian(): Identity | undefined {
+    return this.managed?.guardian;
+  }
+
+  async list(): Promise<TreeListing> {
+    const managed = await this.process.catch(() => undefined);
+    if (!managed) return { status: "incomplete", reason: `the ${this.vendor.cli} process did not start`, lastVerified: [] };
+    if (!managed.list) return { status: "incomplete", reason: "this platform's containment driver cannot list its tree", lastVerified: [] };
+    const listing = await managed.list();
+    return Array.isArray(listing) ? { status: "listed", processes: listing.map(({ pid, startTime }) => ({ pid, startTime })) } : listing;
+  }
+
+  protected read(chunk: string): void {
+    if (!this.acceptFrames) return;
+    this.buffer += chunk;
+    let newline: number;
+    while ((newline = this.buffer.indexOf("\n")) >= 0 && this.acceptFrames) {
+      const line = this.buffer.slice(0, newline);
+      this.buffer = this.buffer.slice(newline + 1);
+      if (Buffer.byteLength(line, "utf8") > MAX_FRAME_BYTES) { void this.failTransport(`${this.vendor.cli} JSON frame exceeded 16 MiB`); return; }
+      if (line.trim()) this.parseLine(line);
+    }
+    if (Buffer.byteLength(this.buffer, "utf8") > MAX_FRAME_BYTES) void this.failTransport(`${this.vendor.cli} JSON frame exceeded 16 MiB`);
+  }
+
+  protected parseLine(line: string): void {
+    let frame: Frame | undefined;
+    try { frame = object(JSON.parse(line)); } catch { /* reported below */ }
+    if (!frame || typeof frame.method !== "string" && frame.id === undefined) {
+      // CH-8: never silently dropped. The whole line is redacted before it is cut, so no secret is cut in half.
+      this.badLines++;
+      const redacted = String(redact(line));
+      this.emit("raw", { type: "unparseable_line", text: redacted });
+      this.emit("error", { kind: "other", message: `${this.vendor.cli} emitted an unparseable line: ${redacted.length > BAD_LINE_EXCERPT ? `${redacted.slice(0, BAD_LINE_EXCERPT)}...` : redacted}` } satisfies NativeError);
+      if (this.badLines >= MAX_BAD_LINES_IN_A_ROW) void this.failTransport(`${this.vendor.cli} connection lost: ${MAX_BAD_LINES_IN_A_ROW} unparseable lines in a row`);
+      return;
+    }
+    this.badLines = 0;
+    this.emit("raw", frame);
+    const method = string(frame.method);
+    if (method === undefined) { this.answered(frame); return; }
+    if (frame.id !== undefined && frame.id !== null) { this.agentRequest(method, frame); return; }
+    if (method === "session/update") this.update(object(frame.params) ?? {});
+  }
+
+  /** The answer to one of this channel's requests. */
+  protected answered(frame: Frame): void {
+    const key = String(frame.id);
+    const pending = this.requests.get(key);
+    if (!pending) return;
+    clearTimeout(pending.timer);
+    this.requests.delete(key);
+    const error = object(frame.error);
+    if (error) pending.reject(Object.assign(new Error(string(error.message) ?? `${this.vendor.cli} request failed`), { rpcError: error }));
+    else pending.resolve(object(frame.result) ?? {});
+  }
+
+  /** CH-6: the agent asks the owner. No adapter answers by itself; a request with no running turn waits for the agent to clear it. */
+  protected agentRequest(method: string, frame: Frame): void {
+    if (method === "session/request_permission") {
+      const turn = this.current;
+      const ours = string(object(frame.params)?.sessionId) === undefined || string(object(frame.params)?.sessionId) === this.sessionId;
+      const requestId = String(frame.id);
+      if (turn?.prompted && ours && turn.stopped) {
+        // CH-6: a request a stopped turn still sends is the stop's too: answered `cancelled` at once, never shown.
+        void this.write({ jsonrpc: "2.0", id: frame.id, result: CANCELLED_OUTCOME }).catch(() => undefined);
+        this.emit("raw", { type: "approval_closed", request_id: requestId, reason: "stopped" });
+      } else if (turn?.prompted && ours) {
+        this.approvals.set(requestId, frame.id);
+        this.emit("approval", { ...frame, request_id: requestId });
+      } else this.emit("raw", { type: "request_ignored", request_id: requestId, method, reason: turn?.prompted ? "another session's request" : "no running turn" });
+      return;
+    }
+    // No file system or terminal was offered: the agent is told so rather than left waiting.
+    void this.write({ jsonrpc: "2.0", id: frame.id, error: { code: -32601, message: `Shadow Army does not handle ${method}` } }).catch(() => undefined);
   }
 }
