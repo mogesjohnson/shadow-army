@@ -3,7 +3,7 @@ import type {
 } from "claude-code";
 import type { TurnResult } from "../../../src/v2/channel.js";
 import { sanitize } from "../../../src/v2/sanitize.js";
-import { isTrustRow, trustHashes, type TrustRow } from "../../../src/v2/trustRows.js";
+import { isTrustRow, policyRowLines, SOLDIER_POLICY, trustHashes, type TrustRow } from "../../../src/v2/trustRows.js";
 
 interface Runtime {
   session: string;
@@ -940,6 +940,7 @@ const cardKey = (rows: TrustRow[]) => rows.map((row) => row.kind === "file" ? `$
 async function showCard($: EngineInterface, runtime: Runtime, { card, rows }: { card: string; rows: TrustRow[] }, refreshed: boolean): Promise<CardOutcome> {
   if (refreshed) $.ui.log("Shadow Army · trust · the files changed while the question was open; these are their new hashes");
   for (const row of rows) {
+    if (row.kind === "file" && row.name === SOLDIER_POLICY) { for (const line of policyRowLines(row, (text) => text)) $.ui.log(show(`Shadow Army · trust · ${line}`)); continue; }
     $.ui.log(show(row.kind === "file" ? `Shadow Army · trust · ${row.state} · ${row.name}${row.soldier ? ` (${row.soldier})` : ""}${row.hash ? ` · ${row.hash.slice(0, 12)}` : ""}`
       : row.kind === "soldier" ? `Shadow Army · trust · soldier · ${[row.name, row.cli, row.model, row.autonomy].join(" · ")}`
       : `Shadow Army · trust · ${row.file} server · ${row.name} · ${row.target}`));
