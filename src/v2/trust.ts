@@ -11,7 +11,9 @@ import type { FolderFacts } from "./snapshot.js";
 import { SOLDIER_POLICY } from "./trustRows.js";
 import { aclFacts } from "./winAcl.js";
 
-export const POLICY_FILES = ["shadow.config.json", "orchestratorDelegate.md", "rules.md", "agent.md", ".mcp.json"] as const;
+// Claude Code's project settings are policy too: `claude -p` runs their hooks (and `statusLine`, `apiKeyHelper`) with no
+// trust dialog. Named with `/` on every platform, so the record's keys are the same; `join` makes the Windows path.
+export const POLICY_FILES = ["shadow.config.json", "orchestratorDelegate.md", "rules.md", "agent.md", ".mcp.json", ".claude/settings.json", ".claude/settings.local.json"] as const;
 export type PolicyFile = (typeof POLICY_FILES)[number];
 /** What the store accepts hashes for: the folder's policy files, and from M2 the soldier policy (ARM-9), which is never `gone`. */
 export type TrustName = PolicyFile | typeof SOLDIER_POLICY;
@@ -98,13 +100,16 @@ export function sha256(bytes: Buffer | string): string {
   return createHash("sha256").update(bytes).digest("hex");
 }
 
-/** Reads each policy file at the folder's top level once and hashes those same bytes. Absent files are left out. */
+/**
+ * Reads each policy file once, at its path under the folder, and hashes those same bytes. Absent files are left out,
+ * and so is a `.claude` settings file when `.claude` is not a folder (ENOTDIR): Claude Code reads nothing there either.
+ */
 export async function readPolicyFiles(folder: string): Promise<PolicyFileRead[]> {
   const read: PolicyFileRead[] = [];
   for (const name of POLICY_FILES) {
     let bytes: Buffer;
     try { bytes = await readFile(join(folder, name)); } catch (error) {
-      if (code(error) === "ENOENT") continue;
+      if (code(error) === "ENOENT" || code(error) === "ENOTDIR") continue;
       throw error;
     }
     read.push({ name, bytes, hash: sha256(bytes) });

