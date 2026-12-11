@@ -1611,15 +1611,17 @@ export class PostOffice {
         }
         const listed = await this.listWithin(session, budget);
         if (!mine()) break;
+        const exited: Identity[] = [];
         if (listed?.complete) {
           const now = new Set(listed.processes.map(identityKey));
-          for (const id of [...work.keys()]) if (!now.has(id)) { work.delete(id); if (sent.has(id)) ended++; }
+          for (const [id, one] of [...work]) if (!now.has(id)) { work.delete(id); exited.push(one); if (sent.has(id)) ended++; }
         }
         const fresh = (listed?.processes ?? []).filter((one) => !known.has(identityKey(one)));
         for (const one of fresh) { known.add(identityKey(one)); joined.push(one); }
         // C5: a process that joins while claude's task is open is held for its own lifetime, past the task's end and its follow-up.
         for (const one of await this.withoutServices(session, fresh)) { work.set(identityKey(one), one); held = true; }
-        if (fresh.length) this.record({ soldier: key, type: "background_work", data: { tasks: [...tasks], processes: fresh, ...running() } }, session);
+        // The line is the whole running count, so a process that exits mid-hold lowers it too; a listing with no change records nothing.
+        if (fresh.length || exited.length) this.record({ soldier: key, type: "background_work", data: { tasks: [...tasks], processes: fresh, ...(exited.length ? { exited } : {}), ...running() } }, session);
         if (!noticed && work.size && performance.now() >= noticeAt) {
           noticed = true;
           const limit = this.options.treeNoticeMs ?? TREE_NOTICE_MS, after = limit >= 60_000 ? `${Math.round(limit / 60_000)} min` : `${Math.round(limit / 1_000)} s`;
