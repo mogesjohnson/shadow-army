@@ -39,7 +39,8 @@ export function today(now: Date): [number, number] {
 /**
  * Folds session logs into one row per soldier, sorted by name. `logs` maps a session id to its records. A session counts when it
  * was opened today or delivered a turn today; a message is a delivered turn (answered or interrupted). The normalized usage
- * leaves cached reads out of `inputTokens`, so input is their sum; a turn that reports input without cached reads read none.
+ * leaves cached reads, and claude's cache writes, out of `inputTokens`, so input is their sum; a turn that reports input without
+ * either read or wrote none. The cached share counts reads only: a cache write is input processed in full.
  */
 export function foldUsage(logs: Iterable<[session: string, records: Iterable<LogRecord>]>, now: Date): SoldierUsage[] {
   const [start, end] = today(now);
@@ -55,9 +56,10 @@ export function foldUsage(logs: Iterable<[session: string, records: Iterable<Log
       if (record.type !== "delivery") continue;
       row.messages += 1;
       const usage = object(object(object(record.data)?.result)?.usage);
-      const input = count(usage?.inputTokens), cached = count(usage?.cachedInputTokens) ?? 0, output = count(usage?.outputTokens), cost = count(usage?.costUsd);
+      const input = count(usage?.inputTokens), cached = count(usage?.cachedInputTokens) ?? 0, written = count(usage?.cacheCreationInputTokens) ?? 0;
+      const output = count(usage?.outputTokens), cost = count(usage?.costUsd);
       if (input === undefined) row.partial.input = true;
-      else { row.input = add(row.input, input + cached); row.cached = add(row.cached, cached); }
+      else { row.input = add(row.input, input + cached + written); row.cached = add(row.cached, cached); }
       if (output === undefined) row.partial.output = true; else row.output = add(row.output, output);
       if (cost === undefined) row.partial.cost = true;
       else { row.costUsd = add(row.costUsd, cost); if (usage?.costSource === "native_cli_estimate") row.costEstimated = true; }

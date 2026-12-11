@@ -23,6 +23,12 @@ describe("foldUsage (SES-7)", () => {
     expect(rows[0]!.costUsd).toBeUndefined();
   });
 
+  it("counts claude's cache writes in input but not in the cached share (C1, review 304)", () => {
+    const rows = foldUsage([["s1", [opened("iron"), delivery("iron", { inputTokens: 6, cachedInputTokens: 14210, cacheCreationInputTokens: 21844, outputTokens: 412, raw: {} })]]], now);
+    expect(rows[0]).toMatchObject({ input: 36060, cached: 14210 });
+    expect(renderUsage({ rows, unread: [] })).toMatch(/iron\s+1\s+1\s+36,060\s+39%\s+412\s+—/);
+  });
+
   it("leaves out other days, other records and bad figures, and marks what a turn did not report", () => {
     const rows = foldUsage([
       ["old", [opened("iron", 9, 10), delivery("iron", { inputTokens: 999, outputTokens: 9, raw: {} }, 23, 10)]],
