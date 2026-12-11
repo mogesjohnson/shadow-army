@@ -280,12 +280,28 @@ describe("vendor output split across notifications (review 280 C2)", () => {
     expect(text).toMatch(/"type":"output","item":"cmd-1","unfinished":true,"text":"rotating/);
   }, 60_000);
 
-  // Review 293 C1: a bound of 20 bytes here; the office's own is PO-7's 16 MiB.
+  // Review 293 C1: a bound of 20 bytes for each item here; the office's own is its event-backlog bound, 16 MiB.
   const LONG = ["alpha\n", "beta-partial", "rest\n", "more\n"];
-  const streamLong = (turn: { id: string; emit: (frame: Frame) => void }) => {
+  const streamLong = (turn: { id: string; emit: (frame: Frame) => void }, alongside?: string) => {
     turn.emit({ method: "item/started", params: { threadId: THREAD, turnId: turn.id, item: { type: "commandExecution", id: "cmd-1", command: "make", status: "inProgress" } } });
-    for (const delta of LONG) turn.emit({ method: "item/commandExecution/outputDelta", params: { threadId: THREAD, turnId: turn.id, itemId: "cmd-1", delta } });
+    for (const delta of LONG) {
+      turn.emit({ method: "item/commandExecution/outputDelta", params: { threadId: THREAD, turnId: turn.id, itemId: "cmd-1", delta } });
+      if (alongside) turn.emit({ method: "item/commandExecution/outputDelta", params: { threadId: THREAD, turnId: turn.id, itemId: alongside, delta: `${delta.length}\n` } });
+    }
   };
+
+  it("keeps a concurrent command's output whole while another passes its own bound (review 302 C2)", async () => {
+    fakeVendors((_cwd, turn) => {
+      streamLong(turn, "cmd-2");
+      for (const id of ["cmd-1", "cmd-2"]) turn.emit({ method: "item/completed", params: { threadId: THREAD, turnId: turn.id, item: { type: "commandExecution", id, command: "make", status: "completed", exitCode: 0 } } });
+    });
+    const t = await office(SOLDIERS, { heldOutputBytes: 20 });
+    await t.office.open("cody");
+    expect(await t.office.send("cody", "build it")).toMatchObject({ status: "completed" });
+    const text = await logged(t.repo.dir, "codex done");
+    expect(text).toMatch(/"type":"output","item":"cmd-1","text":"alpha\\n","droppedBytes":22/);
+    expect(text).toMatch(/"type":"output","item":"cmd-2","text":"6\\n12\\n5\\n5\\n","time"/);
+  }, 60_000);
 
   it("holds a command's output up to the bound, cut back to a whole line, and records the bytes dropped (review 293 C1)", async () => {
     fakeVendors((_cwd, turn) => {
