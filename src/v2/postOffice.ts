@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmdirSync, rmSync, statSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmdirSync, rmSync, statSync } from "node:fs";
 import { mkdir, open, readdir, readFile, rename, stat, unlink } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
@@ -188,7 +188,10 @@ async function completeTurn(root: string, entry: { turn: string } & Record<strin
 
 /** The repository `cwd` is in, found from its `.git` as git finds it, so nothing the repository names runs to find it. */
 export function findRepo(cwd: string): GitRepo {
-  for (let dir = resolve(cwd), past = ""; dir !== past; past = dir, dir = dirname(dir)) {
+  // Like git, walk up from the folder a junction or symlink leads to, not from the link's own parents. A missing folder fails below.
+  let start = resolve(cwd);
+  try { start = realpathSync(start); } catch { /* keep the path as given */ }
+  for (let dir = start, past = ""; dir !== past; past = dir, dir = dirname(dir)) {
     const dotGit = join(dir, ".git");
     let gitDir: string;
     try { gitDir = statSync(dotGit).isDirectory() ? dotGit : resolve(dir, readFileSync(dotGit, "utf8").replace(/^gitdir:\s*/, "").trim()); } catch { continue; }
