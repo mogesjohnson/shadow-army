@@ -29,6 +29,14 @@ describe("foldUsage (SES-7)", () => {
     expect(renderUsage({ rows, unread: [] })).toMatch(/iron\s+1\s+1\s+36,060\s+39%\s+412\s+—/);
   });
 
+  it("marks input with + when a turn's cache write is a known subtotal (review 306 C2)", () => {
+    const rows = foldUsage([["s1", [opened("iron"), delivery("iron", { inputTokens: 6, cachedInputTokens: 4, cacheCreationInputTokens: 10, cacheCreationPartial: true, outputTokens: 2, costUsd: 0.1, raw: {} })]]], now);
+    expect(rows[0]).toMatchObject({ input: 20, partial: { input: true, output: false, cost: false } });
+    const text = renderUsage({ rows, unread: [] });
+    expect(text).toMatch(/iron\s+1\s+1\s+20\+/);
+    expect(text).toContain("+ some turns did not report this figure");
+  });
+
   it("leaves out other days, other records and bad figures, and marks what a turn did not report", () => {
     const rows = foldUsage([
       ["old", [opened("iron", 9, 10), delivery("iron", { inputTokens: 999, outputTokens: 9, raw: {} }, 23, 10)]],
