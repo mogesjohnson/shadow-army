@@ -241,6 +241,11 @@ export abstract class AcpChannel implements NativeChannel {
     return this.managed?.guardian;
   }
 
+  /** PO-8 (review 282 C6): settles once the ACP handshake is over, whether or not it succeeded. */
+  started(): Promise<void> {
+    return this.ready.catch(() => undefined);
+  }
+
   async list(): Promise<TreeListing> {
     const managed = await this.process.catch(() => undefined);
     if (!managed) return { status: "incomplete", reason: `the ${this.vendor.cli} process did not start`, lastVerified: [] };
