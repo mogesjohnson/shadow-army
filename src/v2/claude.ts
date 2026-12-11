@@ -601,6 +601,7 @@ export class ClaudeChannel implements NativeChannel {
     return {
       inputTokens: sum("input_tokens"), cachedInputTokens: sum("cache_read_input_tokens"),
       cacheCreationInputTokens: known.length ? known.reduce((total, value) => total + value, 0) : undefined,
+      ...(known.length && known.length < steps.length ? { cacheCreationPartial: true as const } : {}),
       // Assistant output_tokens is a placeholder. If any response lacks a message_delta,
       // the output total stays unknown rather than substituting that placeholder.
       outputTokens: outputs.every((value) => value !== undefined) ? outputs.reduce<number>((total, value) => total + value!, 0) : undefined,
@@ -670,7 +671,7 @@ export class ClaudeChannel implements NativeChannel {
     } else if (noBaseline && !startedOver && cumulative !== undefined && cumulative > 0) {
       // CH-2: with no result before it, input and cache are summed over the main-loop messages and output comes from `usage`.
       const summed = this.eventUsage(turn, terminal);
-      usage = { inputTokens: summed?.inputTokens, cachedInputTokens: summed?.cachedInputTokens, cacheCreationInputTokens: summed?.cacheCreationInputTokens, outputTokens: number(nativeUsage?.output_tokens), raw: summed?.raw ?? terminal };
+      usage = { inputTokens: summed?.inputTokens, cachedInputTokens: summed?.cachedInputTokens, cacheCreationInputTokens: summed?.cacheCreationInputTokens, ...(summed?.cacheCreationPartial ? { cacheCreationPartial: true as const } : {}), outputTokens: number(nativeUsage?.output_tokens), raw: summed?.raw ?? terminal };
     } else if (nativeUsage || cumulative !== undefined) usage = {
       inputTokens: number(nativeUsage?.input_tokens), cachedInputTokens: number(nativeUsage?.cache_read_input_tokens),
       cacheCreationInputTokens: number(nativeUsage?.cache_creation_input_tokens), outputTokens: number(nativeUsage?.output_tokens), ...costUsage, raw: terminal,
