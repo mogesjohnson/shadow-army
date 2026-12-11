@@ -28,7 +28,8 @@ export function agyNativeError(error: unknown): NativeError {
 
 /**
  * Section 5.1, CH-5: a turn's figures from its `session/prompt` answer's `usage`, for that turn alone. agy's `inputTokens`
- * leaves out cached input, and `outputTokens` holds `thoughtTokens`, so nothing is counted twice. The raw figures also carry
+ * leaves out cached input, read or written (ACP's `totalTokens` sums every kind), and `outputTokens` holds `thoughtTokens`, so
+ * nothing is counted twice. Not tested: a recorded answer with a non-zero `cachedWriteTokens`. The raw figures also carry
  * the meter's names (`cacheReadTokens`, `cacheWriteTokens`). An answer with no usage, as when a second prompt closes a turn
  * early, is "not reported", never a turn that cost nothing.
  */
@@ -40,6 +41,7 @@ export function agyTurnUsage(answer: unknown, model?: string): TurnUsage | undef
   return {
     inputTokens: input,
     cachedInputTokens: read,
+    cacheCreationInputTokens: write,
     outputTokens: output,
     raw: { source: "prompt_result_usage", usage, cacheReadTokens: read, cacheWriteTokens: write, ...(model ? { model } : {}) },
   };
