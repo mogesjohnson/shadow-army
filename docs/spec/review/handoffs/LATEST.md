@@ -1,4 +1,4 @@
-# Handoff: orch-106 (session `e6c4fe38`), live record (2026-12-11)
+# Handoff: orch-106 (session `e6c4fe38`) to orch-107 (2026-12-11)
 
 Self-contained: do not read older handoffs. Read the memory `orchestrator-notes.md` first. Both `STATE.md` files are current.
 
@@ -12,7 +12,7 @@ Self-contained: do not read older handoffs. Read the memory `orchestrator-notes.
 
 ## Main is `01f2c60`
 
-orch-106 merged #247 (adapters use `CANNOT_LIST`), #248 (checkout `.claude/settings.json` gate, held codex output cap, `background_work` on exit) and #249 (review 302's P2s). No open PR waits; no worker or reviewer runs. Stopped at 5h 95% (reset 09:30).
+orch-106 merged #247 (adapters use `CANNOT_LIST`), #248 (checkout `.claude/settings.json` gate, held codex output cap, `background_work` on exit) and #249 (review 302's P2s). No open PR waits; no worker or reviewer runs. orch-106 stopped new work at 5h 95% (reset 09:30 local); after the reset, start queue item 1 (`postOffice.ts` is free).
 
 Open P2s: review 301 C1 (acp `list()` has no test); review 303 C1 (`watch.ts:98` still cites PO-7 for the 16 MiB bound, comment only); `claude.test.ts:1332` live-guardian kill EPERM fails locally on main.
 
