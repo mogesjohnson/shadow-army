@@ -2,7 +2,7 @@
 // end (C3) and a declared language server (C4). A fake channel with a fake tree and fake process operations; no real CLI runs
 // and no real process is ended.
 import { describe, expect, it } from "vitest";
-import type { ChannelOptions, NativeChannel, SessionService } from "./channel.js";
+import { CANNOT_LIST, servesAs, type ChannelEvent, type ChannelOptions, type NativeChannel, type SessionService } from "./channel.js";
 import type { EndResult, SweepOps } from "./contain/sweep.js";
 import type { Identity } from "./contain/trees.js";
 import { credential, roster, until } from "./fixture-main.testutil.js";
@@ -19,7 +19,12 @@ interface Fake {
   tree: Identity[];
   /** How many listings in a row come back incomplete. */
   fail: number;
-  onTurn?: (turn: number) => void;
+  /** The platform's driver cannot list at all (review 296 C1). */
+  cannot?: boolean;
+  onTurn?: (turn: number, emit: (event: ChannelEvent) => void) => void;
+  /** What the CLI reports when it is asked to stop; `closed`: it reports its close, as a real CLI does. */
+  onInterrupt?: (emit: (event: ChannelEvent) => void) => void;
+  closed?: boolean;
   services?: SessionService[];
   /** `hang`: each end waits until its signal aborts, as a busy host's helper call would. */
   end?: "ended" | "declined" | "hang";
@@ -29,7 +34,7 @@ interface Fake {
 async function office(fake: Fake) {
   const repo = makeRepo(); repos.push(repo);
   const events: OfficeEvent[] = [], signals: (AbortSignal | undefined)[] = [];
-  let sends = 0, closes = 0, turns = 0;
+  let sends = 0, closes = 0, turns = 0, lists = 0;
   const ops: SweepOps = { platform: "linux", trust: null, wait: async () => {}, now: () => 0,
     commandOf: async (pid) => fake.commands?.[pid] ?? `fake ${pid}`,
     probe: async (pid) => pid === process.pid ? 1 : fake.tree.find((one) => one.pid === pid)?.startTime ?? "absent",
@@ -45,30 +50,61 @@ async function office(fake: Fake) {
     async started() {},
     ...(fake.services ? { services: async () => fake.services! } : {}),
     async list() {
+      lists++;
+      if (fake.cannot) return { status: "incomplete", reason: CANNOT_LIST, lastVerified: [] };
       if (fake.fail > 0) { fake.fail--; return { status: "incomplete", reason: "the supervisor timed out", lastVerified: [...fake.tree] }; }
       return { status: "listed", processes: [...fake.tree] };
     },
-    async send(text) { sends++; fake.onTurn?.(++turns); void options; return { status: "completed", text, refusal: false }; },
-    async interrupt() {}, async respondApproval() {},
-    async close() { closes++; fake.tree.splice(0); },
+    async send(text) { sends++; fake.onTurn?.(++turns, options.onEvent); return { status: "completed", text, refusal: false }; },
+    async interrupt() { fake.onInterrupt?.(options.onEvent); }, async respondApproval() {},
+    async close() { closes++; fake.tree.splice(0); if (fake.closed) options.onEvent({ type: "closed", data: {} }); },
   });
   const made = await PostOffice.create({ cwd: repo.dir, credential, roster, processOps: ops, backgroundPollMs: 5, treeNoticeMs: 600_000, restartDelaysMs: [0, 0, 0],
     onEvent: (event) => events.push(event), channelFactory: channel });
   offices.push(made);
   const of = (type: string) => events.filter((event) => event.type === type).map((event) => event.data as Record<string, any>);
-  return { made, repo, of, signals, sent: () => sends, closed: () => closes };
+  return { made, repo, of, signals, sent: () => sends, closed: () => closes, lists: () => lists };
 }
 
 describe("review 282: PO-8's process-tree hold", () => {
   it("C1: tries a transient incomplete start listing again, and sends nothing when it never completes", async () => {
     const fake: Fake = { tree: [], fail: 1 };
-    const { made, sent } = await office(fake);
+    fake.onTurn = (turn) => { if (turn === 1) fake.tree.push(CHILD); };
+    const { made, sent, of } = await office(fake);
     await made.open("scout");
-    expect((await made.send("scout", "one")).status).toBe("completed");
+    // Review 296 C1: the session's first turn too; the child it starts is its work, and the turn is held for it.
+    let done = false;
+    const first = made.send("scout", "one").finally(() => { done = true; });
+    await until(() => of("background_work").length > 0);
+    expect(of("background_work")[0]).toMatchObject({ processes: [CHILD] });
+    await wait(40);
+    expect(done).toBe(false);
+    fake.tree.splice(0);
+    expect((await first).status).toBe("completed");
     fake.fail = Infinity;
     const result = await made.send("scout", "two");
     expect([result.status, sent()]).toEqual(["interrupted", 1]);
     expect(result.error?.message).toMatch(/could not be listed before the turn.*nothing was sent/);
+  });
+
+  it("C1 (review 296): sends nothing on a session's first turn when its start listing never completes", async () => {
+    const fake: Fake = { tree: [], fail: Infinity };
+    const { made, sent } = await office(fake);
+    await made.open("scout");
+    const result = await made.send("scout", "one");
+    expect([result.status, sent()]).toEqual(["interrupted", 0]);
+    expect(result.error?.message).toMatch(/could not be listed before the turn.*nothing was sent/);
+  });
+
+  it("C1 (review 296): a driver that cannot list sends each turn without a process hold, and lists once a turn end", async () => {
+    const fake: Fake = { tree: [], fail: 0, cannot: true };
+    fake.onTurn = () => fake.tree.push(CHILD);
+    const { made, sent, lists } = await office(fake);
+    await made.open("scout");
+    const before = lists();
+    expect((await made.send("scout", "one")).status).toBe("completed");
+    expect((await made.send("scout", "two")).status).toBe("completed");
+    expect([sent(), lists() - before]).toEqual([2, 4]);
   });
 
   it("C1: tries a transient incomplete end listing again under the guard, and holds the turn for the child it then finds", async () => {
@@ -125,6 +161,27 @@ describe("review 282: PO-8's process-tree hold", () => {
     expect(fake.tree).toEqual([]);
     expect((await made.send("scout", "next")).status).toBe("completed");
   }, 30_000);
+
+  it("C3 (review 296): the owner's line names the pid s could not end beside a task claude refused to stop", async () => {
+    const fake: Fake = { tree: [], fail: 0, end: "declined", closed: true };
+    const task = (subtype: string) => ({ type: "raw" as const, data: { type: "system", subtype, task_id: "t1" } });
+    fake.onTurn = (turn, emit) => { if (turn === 1) { fake.tree.push(CHILD); emit(task("task_started")); } };
+    fake.onInterrupt = (emit) => emit({ type: "error", data: { kind: "other", message: "Claude did not stop background task t1 (refused)", task: "t1" } });
+    const { made, of } = await office(fake);
+    await made.open("scout");
+    const run = made.send("scout", "build");
+    await until(() => of("background_work").length > 0);
+    await made.interrupt("scout");
+    expect((await run).error?.message).toMatch(/background task t1 reported, and 1 process the turn started could not be ended \(pid 900\), so the session was closed to end it/);
+    await made.open("scout");
+  });
+
+  it("C4 (review 296): on Windows a server's path matches in another case; elsewhere case still counts", () => {
+    const service: SessionService = { name: "typescript7", command: "node", args: ["C:\\Repo\\Plugins\\ts\\start-server.mjs"], helpers: ["--LSP --stdio"] };
+    const line = `"c:\\Program Files\\nodejs\\node.exe" c:/repo/plugins/ts/start-server.mjs`;
+    expect([servesAs(service, line, false, "win32"), servesAs(service, "/tools/tsgo --lsp --stdio", true, "win32")]).toEqual([true, true]);
+    expect([servesAs(service, line, false, "linux"), servesAs(service, "/tools/tsgo --lsp --stdio", true, "linux")]).toEqual([false, false]);
+  });
 
   it("C4: a declared language server and its helper started during a turn hold nothing, and s leaves them running", async () => {
     const services: SessionService[] = [{ name: "typescript7", command: "node", args: ["/plugins/ts/scripts/start-server.mjs"], helpers: ["--lsp --stdio"] }];

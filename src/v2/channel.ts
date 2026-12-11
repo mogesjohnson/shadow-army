@@ -112,7 +112,8 @@ export interface NativeChannel {
   /**
    * PO-11: the processes in the CLI's containment, each with its identity (on Windows, with the exact
    * FILETIME creation time as a string, never milliseconds alone). The post office calls it
-   * as `channel.list?.()`. Missing evidence is "incomplete", never an empty list.
+   * as `channel.list?.()`. Missing evidence is "incomplete", never an empty list; where the platform's driver cannot
+   * list at all, its reason is exactly `CANNOT_LIST` (review 296 C1).
    */
   list?(): Promise<TreeListing>;
   /** PO-8: settles once the CLI's own start (its handshake) is over, so a turn's start listing leaves it out. Never rejects. */
@@ -133,15 +134,19 @@ const unquoted = (line: string): string => line.replace(/"/g, "").replace(/\\/g,
 const programName = (path: string): string => (path.split("/").at(-1) ?? "").replace(/\.exe$/i, "").toLowerCase();
 /**
  * PO-8: whether a process's command line is the declared server's: the same program, ending with its declared arguments.
- * `helper` matches one of the server's named helpers instead. Quotes and path separators are ignored.
+ * `helper` matches one of the server's named helpers instead. Quotes and path separators are ignored, and on Windows,
+ * whose paths ignore case, so is case (review 296 C4).
  */
-export function servesAs(service: SessionService, commandLine: string | undefined, helper = false): boolean {
+export function servesAs(service: SessionService, commandLine: string | undefined, helper = false, platform: NodeJS.Platform = process.platform): boolean {
   if (!commandLine) return false;
-  const line = unquoted(commandLine);
-  if (helper) return service.helpers.some((fragment) => fragment && line.includes(unquoted(fragment)));
-  const args = unquoted(service.args.join(" "));
+  const plain = (text: string): string => platform === "win32" ? unquoted(text).toLowerCase() : unquoted(text);
+  const line = plain(commandLine);
+  if (helper) return service.helpers.some((fragment) => fragment && line.includes(plain(fragment)));
+  const args = plain(service.args.join(" "));
   if (args && !line.endsWith(args)) return false;
   const program = line.slice(0, args ? line.length - args.length : line.length).trim();
-  return programName(program) === programName(unquoted(service.command));
+  return programName(program) === programName(plain(service.command));
 }
+/** Review 296 C1: an incomplete listing's reason where the platform's containment driver cannot list its tree at all. */
+export const CANNOT_LIST = "this platform's containment driver cannot list its tree";
 export type ChannelFactory = (options: ChannelOptions) => NativeChannel;

@@ -15,7 +15,7 @@ import { HarnessHold, type GitRepo } from "./git/hold.js";
 import { requireHarnessGit } from "./git/version.js";
 import { beginTurn, discardWrites, findWrites, FOLDER_FILE, openSnapshot, realish, removeInside, snapshotSubfolder, validateSnapshotRoot, within, type FolderFacts, type GitFactory, type RunGit, type Snapshot, type TurnStart } from "./snapshot.js";
 import { platformInspect } from "./winAcl.js";
-import { servesAs, type ChannelEvent, type ChannelFactory, type NativeChannel, type RetryNotice, type TurnResult, type WriteOutcome } from "./channel.js";
+import { CANNOT_LIST, servesAs, type ChannelEvent, type ChannelFactory, type NativeChannel, type RetryNotice, type TurnResult, type WriteOutcome } from "./channel.js";
 import { ClaudeChannel } from "./claude.js";
 import { CodexChannel } from "./codex.js";
 import { GrokChannel } from "./grok.js";
@@ -254,6 +254,8 @@ const taskFrame = (event: ChannelEvent): { subtype: "task_started" | "task_notif
 const BACKGROUND_POLL_MS = 1_000, TREE_NOTICE_MS = 600_000, STOP_END_MS = 10_000;
 /** Review 282 C1: a loaded host's supervisor can time out listing the tree; a listing is tried this many times. */
 const LIST_TRIES = 3;
+/** A tree listing as the post office records it; `unsupported` where the driver cannot list at all (review 296 C1). */
+interface Listing { processes: Identity[]; complete: boolean; unsupported?: boolean }
 /** A process's whole identity (PO-16): a reused pid is another process. */
 const identityKey = (one: Identity): string => `${one.pid}@${one.startTime}@${one.creationTime ?? ""}`;
 
@@ -304,8 +306,6 @@ interface Session {
   /** PO-8 (review 282 C4): the session services, and their helpers, recognized by the command their configuration declares. */
   services?: Set<string>;
   serverNames?: Set<string>;
-  /** Review 282 C1: the channel has listed its tree completely once, so an incomplete listing is a failure, not a driver that can't list. */
-  listed?: boolean;
   /** PO-8: the turn is held for its background tasks; `settle` wakes the hold. */
   holding?: boolean;
   settle?: () => void;
@@ -1457,9 +1457,10 @@ export class PostOffice {
 
   /**
    * PO-11: the tree's processes as the channel lists them go into its record; an incomplete listing is logged and its last
-   * verified ones kept. Returns the processes recorded, or `undefined` with no listing; `complete` is false for an incomplete one.
+   * verified ones kept. Returns the processes recorded, or `undefined` with no listing; `complete` is false for an incomplete one,
+   * and `unsupported` is set where the platform's driver cannot list at all (review 296 C1).
    */
-  private async listTree(session: Session): Promise<{ processes: Identity[]; complete: boolean } | undefined> {
+  private async listTree(session: Session): Promise<Listing | undefined> {
     const channel = session.channel, tree = session.tree;
     if (!channel?.list || !tree) return undefined;
     const listed = await channel.list().catch((error: unknown) => ({ status: "incomplete" as const, reason: `the channel's listing failed: ${message(error)}`, lastVerified: [] as Identity[] }));
@@ -1467,12 +1468,12 @@ export class PostOffice {
     if (listed.status === "incomplete") this.record({ soldier: session.spec.key, type: "tree_record", data: { listed: false, reason: listed.reason } }, session);
     const processes = listed.status === "listed" ? listed.processes : listed.lastVerified;
     await tree.listing(processes);
-    if (listed.status === "listed") session.listed = true;
+    if (listed.status === "incomplete" && listed.reason === CANNOT_LIST) return { processes, complete: false, unsupported: true };
     return { processes, complete: listed.status === "listed" };
   }
 
   /** PO-10 (review 282 C2): a listing waited for only until `budget` aborts; then none. */
-  private async listWithin(session: Session, budget?: AbortSignal): Promise<{ processes: Identity[]; complete: boolean } | undefined> {
+  private async listWithin(session: Session, budget?: AbortSignal): Promise<Listing | undefined> {
     const listing = this.listTree(session).catch(() => undefined);
     if (!budget) return listing;
     let cancel = (): void => {};
@@ -1482,18 +1483,19 @@ export class PostOffice {
 
   /**
    * Review 282 C1: a listing tried again while it is incomplete (a loaded host's supervisor can time out), at most `LIST_TRIES`
-   * times while the session is up. `undefined` with no listing (none at all, or the CLI's process has ended). A channel that
-   * has never listed completely (a containment driver that can't list) is not tried again: its turns have no process hold.
+   * times while the session is up, a session's first turn too. `undefined` with no listing (none at all, or the CLI's process
+   * has ended). Review 296 C1: only a driver that says it cannot list at all (`CANNOT_LIST`) is not tried again, whatever the
+   * session's history: its turns have no process hold.
    */
-  private async listComplete(session: Session): Promise<{ processes: Identity[]; complete: boolean } | undefined> {
-    let listed: { processes: Identity[]; complete: boolean } | undefined;
-    for (let tries = 0; tries < (session.listed ? LIST_TRIES : 1) && !session.down; tries++) {
+  private async listComplete(session: Session): Promise<Listing | undefined> {
+    let listed: Listing | undefined;
+    for (let tries = 0; tries < LIST_TRIES && !session.down; tries++) {
       if (tries) await new Promise((done) => setTimeout(done, this.options.backgroundPollMs ?? BACKGROUND_POLL_MS));
       listed = await this.listTree(session).catch((error: unknown) => {
         this.record({ soldier: session.spec.key, type: "tree_record", data: { listed: false, reason: message(error) } }, session);
         return { processes: [], complete: false };
       });
-      if (!listed || listed.complete) return listed;
+      if (!listed || listed.complete || listed.unsupported) return listed;
     }
     return listed;
   }
@@ -1510,8 +1512,8 @@ export class PostOffice {
     const services = session.services ??= new Set(), servers = (session.serverNames ??= new Set());
     const lines = await Promise.all(fresh.map((one) => ops.commandOf!(one.pid).catch(() => undefined)));
     // Each server first, so a helper it starts in the same listing is known as its own.
-    fresh.forEach((one, at) => { const server = declared.find((each) => servesAs(each, lines[at])); if (server) { services.add(identityKey(one)); servers.add(server.name); } });
-    fresh.forEach((one, at) => { if (declared.some((each) => servers.has(each.name) && servesAs(each, lines[at], true))) services.add(identityKey(one)); });
+    fresh.forEach((one, at) => { const server = declared.find((each) => servesAs(each, lines[at], false, ops.platform)); if (server) { services.add(identityKey(one)); servers.add(server.name); } });
+    fresh.forEach((one, at) => { if (declared.some((each) => servers.has(each.name) && servesAs(each, lines[at], true, ops.platform))) services.add(identityKey(one)); });
     return fresh.filter((one) => !services.has(identityKey(one)));
   }
 
@@ -1528,7 +1530,7 @@ export class PostOffice {
    * process within PO-10's 10 s; only the last returns a line, naming each task claude did not stop, and those stay open,
    * so the soldier's next turn waits for them. A process the stop could not end takes the session down (C3).
    */
-  private async holdForTasks(session: Session, atEnd: { processes: Identity[]; complete: boolean } | undefined, started?: readonly Identity[]): Promise<string | undefined> {
+  private async holdForTasks(session: Session, atEnd: Listing | undefined, started?: readonly Identity[]): Promise<string | undefined> {
     const tasks = session.tasks ??= new Set(), work = session.treeWork = new Map<string, Identity>();
     const before = new Set(started?.map(identityKey));
     // Without complete listings at the turn's start and end, nothing tells the turn's processes from its session services (C1 handles that before).
@@ -1605,7 +1607,8 @@ export class PostOffice {
       if (mine()) session.treeWork = undefined;
       await session.channel?.close().catch(() => undefined);
     }
-    const lost = this.lostLine(session);
+    // Review 296 C3: the close above can lose claude's open tasks too; the line still names the processes left running.
+    const lost = this.lostLine(session, unended.length ? `${plural(unended.length)} the turn started could not be ended (pid ${pids}), so the session was closed to end ${one ? "it" : "them"}` : undefined);
     if (lost) return lost;
     // The adapter's interrupt reaches no follow-up turn (it has no turn of its own then), so that turn runs on and the next
     // turn waits for its result, as for an open task.
@@ -1629,10 +1632,10 @@ export class PostOffice {
   }
 
   /** PO-8: the line for work the CLI's process took with it, once; `undefined` when none was lost. */
-  private lostLine(session: Session): string | undefined {
+  private lostLine(session: Session, also?: string): string | undefined {
     const lost = session.lostWork;
     session.lostWork = undefined;
-    return lost && `the CLI's process ended before ${lost}; nothing is applied`;
+    return lost && `the CLI's process ended before ${lost}${also ? `, and ${also}` : ""}; nothing is applied`;
   }
 
   /** PO-8: the CLI's process ended or the session closed, so no reported task is left running; a waiting hold ends, its turn interrupted. */
@@ -1936,7 +1939,7 @@ export class PostOffice {
     const startList = session.stopRequested ? undefined : await this.listComplete(session);
     const started = startList?.complete ? startList.processes : undefined;
     // Review 282 C1: without a complete start listing nothing tells the turn's processes from the session's services, so nothing is sent.
-    const unlisted = startList && !startList.complete && session.listed
+    const unlisted = startList && !startList.complete && !startList.unsupported
       ? "the CLI's process tree could not be listed before the turn, so what the turn starts could not be told from its session services; nothing was sent" : undefined;
     let result: TurnResult;
     try {
