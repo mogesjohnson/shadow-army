@@ -18,8 +18,8 @@ export type TrustRow =
   | { kind: "soldier"; name: string; cli: string; model: string; autonomy: string }
   | { kind: "server"; file: string; name: string; target: string };
 
-/** The five policy files, as `src/v2/trust.ts` names them; trustRows.test.ts checks the two lists agree. */
-export const TRUST_FILE_NAMES: readonly string[] = ["shadow.config.json", "orchestratorDelegate.md", "rules.md", "agent.md", ".mcp.json"];
+/** The seven policy files, as `src/v2/trust.ts` names them (with `/`); trustRows.test.ts checks the two lists agree. */
+export const TRUST_FILE_NAMES: readonly string[] = ["shadow.config.json", "orchestratorDelegate.md", "rules.md", "agent.md", ".mcp.json", ".claude/settings.json", ".claude/settings.local.json"];
 
 /** The name the trust store keeps the soldier policy's accepted hashes under, whatever its source (ARM-9). */
 export const SOLDIER_POLICY = "soldier policy";
