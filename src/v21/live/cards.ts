@@ -27,7 +27,10 @@ export interface CardSoldier {
   retry?: string;
   cold: boolean;
   down?: string;
+  /** PO-8: the turn is held past its end for work it started: the office's running line, its open tasks, and whether the owner was told. */
+  hold?: Hold;
 }
+interface Hold { line?: string; tasks: number; noticed: boolean }
 export interface CardsState { soldiers: CardSoldier[]; approvals: (Approval & { soldier: string })[] }
 export const emptyCards = (): CardsState => ({ soldiers: [], approvals: [] });
 
@@ -81,6 +84,14 @@ export function dropApproval(s: CardsState, soldier: string, requestId: string):
 
 const endTurn = (s: CardsState, id: string): CardsState => dropApprovals(patch(s, id, { turnStart: undefined, tools: [], retry: undefined, cold: false }), id);
 
+/** PO-8's `background_work`: a hold begins or grows (its line is the whole running count), or ends with `ended`. */
+function holdOf(me: CardSoldier, data: unknown): Hold | undefined {
+  const d = obj(data);
+  if (!d || d.ended === true) return undefined;
+  const line = str(d.line);
+  return { ...(line ? { line: text(line, 40) } : {}), tasks: Array.isArray(d.tasks) ? d.tasks.length : 0, noticed: me.hold?.noticed ?? false };
+}
+
 /** Fold one post office event. Only `opened` creates a card; an event for an unknown or closed soldier is dropped. */
 export function foldCards(s: CardsState, ev: OfficeEvent, now: number, at = "--:--:--"): CardsState {
   const id = ev.soldier;
@@ -93,13 +104,13 @@ export function foldCards(s: CardsState, ev: OfficeEvent, now: number, at = "--:
   const me = find(s, id);
   if (!me) return s;
   switch (ev.type) {
-    case "restarted": return patch(s, id, { down: undefined, cold: true });
+    case "restarted": return patch(s, id, { down: undefined, cold: true, hold: undefined });
     case "session_closed": return dropApprovals({ ...s, soldiers: s.soldiers.filter((x) => x.id !== id) }, id);
     case "shutdown": return dropApprovals({ ...s, soldiers: s.soldiers.filter((x) => x.id !== id) }, id);
     case "closed": case "down": case "containment_failed": {
       // The office reports `down` before the turn's delivery or turn_end: the note stays until the soldier is restarted.
       const d = obj(data); const r = d?.reason ?? d?.message; const o = obj(r);
-      return dropApprovals(patch(s, id, { down: text(o ? (str(o.message) ?? str(o.kind)) : r), turnStart: undefined, tools: [], retry: undefined }), id);
+      return dropApprovals(patch(s, id, { down: text(o ? (str(o.message) ?? str(o.kind)) : r), turnStart: undefined, tools: [], retry: undefined, hold: undefined }), id);
     }
     default: break;
   }
@@ -123,7 +134,9 @@ export function foldCards(s: CardsState, ev: OfficeEvent, now: number, at = "--:
     case "notice": {
       const d = obj(data);
       // A retry is the CLI backing off, not a failure: a note, and the turn keeps running.
-      return d?.kind === "retry" ? patch(noteTurn(s, id, now), id, { retry: text(d.message, 60) }) : s;
+      if (d?.kind === "retry") return patch(noteTurn(s, id, now), id, { retry: text(d.message, 60) });
+      // The office's one-time notice that the held work outlived its limit: the hold's note asks for the owner.
+      return d?.kind === "background_processes" && me.hold ? patch(s, id, { hold: { ...me.hold, noticed: true } }) : s;
     }
     case "approval": {
       const req = obj(obj(data)?.request); const input = obj(req?.input);
@@ -141,7 +154,8 @@ export function foldCards(s: CardsState, ev: OfficeEvent, now: number, at = "--:
       const t = num(obj(data)?.contextTokens);
       return endTurn(t !== undefined ? patch(s, id, { tokens: t }) : s, id);
     }
-    case "delivery": return endTurn(s, id);
+    case "delivery": return endTurn(patch(s, id, { hold: undefined }), id);
+    case "background_work": return patch(s, id, { hold: holdOf(me, data) });
     default: return s; // raw, guard, audit...: no change to a card
   }
 }
@@ -153,9 +167,17 @@ export function elapsed(fromMs: number, now: number): string {
   return `${Math.floor(sec / 60)}:${two(sec % 60)}`;
 }
 
+/** The held turn's words, the stop key first so a narrow card or tree line cuts the count rather than the key. */
+function heldText(h: Hold): string {
+  const tasks = h.tasks ? `${h.tasks} background task${h.tasks === 1 ? "" : "s"} open` : "";
+  return `held · s stops: ${[h.line, tasks].filter(Boolean).join(", ") || "its work"}`;
+}
+
 function cardOf(x: CardSoldier, role: string, now: number): TableCard {
+  const held = x.hold && !x.down ? heldText(x.hold) : undefined;
   const note: Seg | undefined = x.down ? { text: `down: ${x.down}`, tone: "dn" }
     : x.retry ? { text: `retrying: ${x.retry}`, tone: "wn" }
+    : held ? { text: held, tone: x.hold!.noticed ? "wn" : "in" }
     : x.cold ? { text: "cold start", tone: "in" } : undefined;
   const tool = x.tools.length ? `${toolLabel(x.tools[x.tools.length - 1]!)}${x.tools.length > 1 ? ` +${x.tools.length - 1}` : ""}` : undefined;
   return {
@@ -163,6 +185,7 @@ function cardOf(x: CardSoldier, role: string, now: number): TableCard {
     ...(x.turnStart !== undefined ? { elapsed: elapsed(x.turnStart, now) } : {}),
     ...(tool ? { tool } : {}),
     ...(note ? { note } : {}),
+    ...(held ? { short: held } : {}),
     ...(x.tokens !== undefined ? { windowPct: Math.min(100, Math.round((x.tokens / (x.window ?? WINDOW_TOKENS)) * 100)) } : {}),
   };
 }

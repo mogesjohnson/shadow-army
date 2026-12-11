@@ -3,6 +3,8 @@ import type { OfficeEvent } from "../../v2/postOffice.js";
 import { ARMY_CLOSED, TURN, approval, armyWith, delivery, opened } from "./events.fixture.js";
 import { dropApproval, elapsed, emptyCards, foldCards, noteTurn, toScene, WINDOW_TOKENS, type CardsState } from "./cards.js";
 import { emptyFold, fold, toView, withArmy } from "./fold.js";
+import { cardRows } from "../ui/cardRows.js";
+import { GROK_UNTESTED } from "../ui/grokUntested.js";
 
 const T0 = 1_000_000;
 const run = (events: OfficeEvent[], from: CardsState = emptyCards(), now = T0) => events.reduce((s, e) => foldCards(s, e, now), from);
@@ -187,5 +189,57 @@ describe("review 202 C1-C3", () => {
     expect(scene(run([opened("iron"), use()])).cards.iron!.windowPct).toBe(100);
     expect(scene(run([opened("iron"), use(1_000_000)])).cards.iron!.windowPct).toBe(20);
     expect(scene(run([opened("iron"), use(1_000_000), use()])).cards.iron!.windowPct).toBe(20);
+  });
+});
+
+describe("PO-8 hold (review 282 C7)", () => {
+  const work = (data: unknown): OfficeEvent => ({ soldier: "iron", type: "background_work", data });
+  const ended = work({ ended: true, joined: [] });
+  const notice: OfficeEvent = { soldier: "iron", type: "notice", data: { kind: "background_processes", message: "iron: 2 processes the turn started are still running after 5 min; s stops them" } };
+  const heldTurn = () => run([...TURN.slice(0, 6), work({ tasks: [], processes: [{ pid: 7, startTime: 1 }], line: "◐ 1 process still running" })]);
+  it("a held turn shows its running line and the stop key on the card and the tree line; the office's latest line sets the count", () => {
+    let s = heldTurn();
+    expect(scene(s).cards.iron).toMatchObject({ note: { text: "held · s stops: ◐ 1 process still running", tone: "in" }, short: "held · s stops: ◐ 1 process still running" });
+    s = run([work({ tasks: ["t1"], processes: [{ pid: 8, startTime: 2 }], line: "◐ 2 processes still running" })], s);
+    expect(scene(s).cards.iron!.note!.text).toBe("held · s stops: ◐ 2 processes still running, 1 background task open");
+    s = run([work({ tasks: [], processes: [], line: "◐ 1 process still running" })], s);
+    expect(scene(s).cards.iron!.note!.text).toBe("held · s stops: ◐ 1 process still running");
+  });
+  it("the office's notice turns the note to a warning; a notice with no hold changes nothing", () => {
+    expect(scene(run([notice], heldTurn())).cards.iron!.note!.tone).toBe("wn");
+    const idle = run(TURN.slice(0, 6));
+    expect(run([notice], idle)).toEqual(idle);
+  });
+  it("a hold on tasks alone names them; text and turn_end from claude's follow-up turn keep the hold", () => {
+    let s = run([...TURN.slice(0, 6), work({ tasks: ["t1", "t2"], processes: [] })]);
+    expect(scene(s).cards.iron!.note!.text).toBe("held · s stops: 2 background tasks open");
+    s = run([{ soldier: "iron", type: "text", data: "the task finished" }, { soldier: "iron", type: "turn_end", data: {} }], s);
+    expect(scene(s).cards.iron!.note!.text).toBe("held · s stops: 2 background tasks open");
+  });
+  it.each([
+    ["ended", [ended]],
+    ["delivery (a stopped turn)", [delivery("iron", undefined, "interrupted")]],
+    ["restart", [{ soldier: "iron", type: "restarted", data: {} } as OfficeEvent]],
+    ["reopen", [opened("iron")]],
+  ])("the hold clears on %s", (_n, evs) => {
+    const c = scene(run(evs as OfficeEvent[], run([notice], heldTurn()))).cards.iron!;
+    expect(c.short).toBeUndefined();
+    expect(c.note?.text ?? "").not.toContain("held");
+  });
+  it("down outranks the hold and clears it; a late hold event does not revive it", () => {
+    const down: OfficeEvent = { soldier: "iron", type: "down", data: { reason: "1 process the stopped turn started could not be ended (pid 7)" } };
+    const s = run([down, work({ tasks: [], processes: [], line: "◐ 1 process still running" })], heldTurn());
+    expect(scene(s).cards.iron!.note!.tone).toBe("dn");
+    expect(s.soldiers[0]!.hold).toBeUndefined();
+  });
+  it("draws in plain ASCII and at a narrow width with the stop key kept; a grok card keeps its untested label", () => {
+    const sol = toView(withArmy(emptyFold(), armyWith("working")), 100).view.soldiers[0]!;
+    const info = scene(heldTurn()).cards.iron!;
+    const flat = (rows: { text: string }[][]) => rows.map((r) => r.map((x) => x.text).join("")).join("\n");
+    const ascii = flat(cardRows(sol, info, { width: 60, ascii: true }));
+    expect(ascii).toContain("held . s stops: * 1 process still running");
+    expect(ascii).toMatch(/^[\x20-\x7e\n]*$/);
+    expect(flat(cardRows(sol, info, { width: 24 }))).toContain("held · s stops");
+    expect(flat(cardRows({ ...sol, host: "grok" }, info, { width: 60 }))).toContain(GROK_UNTESTED);
   });
 });
