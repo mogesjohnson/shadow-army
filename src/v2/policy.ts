@@ -83,10 +83,29 @@ export function parsePolicy(text: string, source: PolicySource, adapters: Readon
   try {
     value = JSON.parse(text);
   } catch (e) {
-    return fail(source, `not valid JSON (${(e as Error).message})`);
+    return fail(source, `not valid JSON (${syntaxReason(e)})`);
   }
   const checked = validate(value, adapters);
   return "error" in checked ? fail(source, checked.error) : { ok: true, source, hash: sha256(text), policy: checked.policy };
+}
+
+/**
+ * Review 272 C2: V8's message for some syntax errors quotes a fragment of the text it read (`Unexpected token 'c', "...model":cla"... is not valid
+ * JSON`), and policy text is the owner's, so it must not reach a terminal, a transcript or the log. This keeps the reason (from a fixed list)
+ * and the place V8 gives (`at position 7 (line 1 column 8)`), and nothing it quoted.
+ */
+const SYNTAX_REASONS: ReadonlyArray<readonly [RegExp, string]> = [
+  [/^Unexpected end/, "unexpected end of input"], [/^Unterminated string/, "unterminated string"], [/^Bad control character/, "bad control character in a string"],
+  [/^Bad escaped character/, "bad escape in a string"], [/^Expected double-quoted property name/, "expected a double-quoted property name"],
+  [/^Expected property name/, "expected a property name"], [/^Expected ':'/, "expected a colon"], [/^Expected ',' or '}'/, "expected a comma or closing brace"],
+  [/^Expected ',' or ']'/, "expected a comma or closing bracket"], [/^Unexpected non-whitespace character after JSON/, "unexpected text after the JSON"],
+  [/^Unexpected token|^Unexpected (?:number|string)/, "unexpected character"], [/^(?:No number|Unterminated fractional|Exponent part)/, "bad number"],
+];
+function syntaxReason(error: unknown): string {
+  const message = error instanceof Error ? error.message : "";
+  const at = /\bat position (\d+)(?: \(line (\d+) column (\d+)\))?/.exec(message);
+  const where = at ? ` at position ${at[1]}${at[2] ? ` (line ${at[2]} column ${at[3]})` : ""}` : "";
+  return `${SYNTAX_REASONS.find(([pattern]) => pattern.test(message))?.[1] ?? "syntax error"}${where}`;
 }
 
 const fail = (source: PolicySource, error: string): PolicyLoad => ({ ok: false, source, error: `soldier policy (${source}): ${error}` });
@@ -120,7 +139,8 @@ export function loadPolicy(env: Readonly<Record<string, string | undefined>>, op
   if (trimmed === "") return fail("environment", "SHADOW_POLICY is empty");
   if (trimmed.startsWith("{")) return parsePolicy(value, "environment", adapters);
   if (!isFullyQualified(trimmed, options.platform)) {
-    return fail(trimmed, `SHADOW_POLICY is not a fully qualified path (a relative path, or on Windows one with no drive, reads whatever the current folder or drive holds); give the whole path or inline JSON`);
+    // Review 272 C2: JSON the owner quoted or wrapped (cmd keeps quotes) is policy text, not a path: it is never the source label.
+    return fail(/^["'[]|[{"]/.test(trimmed) ? "environment" : trimmed, `SHADOW_POLICY is not a fully qualified path (a relative path, or on Windows one with no drive, reads whatever the current folder or drive holds); give the whole path or inline JSON`);
   }
   let text: string;
   try {

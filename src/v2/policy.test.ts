@@ -243,3 +243,41 @@ describe("narrowing by the delegate entry (ARM-9 One source per fact)", () => {
     expect(resolve(def, who("agy", "gemini-3.1-pro-high"), { roles: ["research", "test"], write: false })).toMatchObject({ kinds: ["research", "test"], readOnly: true });
   });
 });
+
+describe("review 272 C2: a JSON error names its reason and place, never the policy's own text", () => {
+  const SECRET = "claude-secret-model";
+  const bad: Array<[string, string]> = [
+    ["a model with no quotes", `{"version":1,"models":[{"cli":"claude","model":${SECRET},"kinds":["review"]}]}`],
+    ["a trailing comma", `{"version":1,"models":[{"cli":"claude","model":"${SECRET}",}]}`],
+    ["a string that never ends", `{"version":1,"models":[{"cli":"claude","model":"${SECRET}`],
+    ["a missing colon", `{"version":1,"models":[{"cli" "${SECRET}"}]}`],
+    ["an empty file after the brace", "{"],
+  ];
+  it.each(bad)("%s", (_name, text) => {
+    const load = parsePolicy(text, "environment");
+    expect(load.ok).toBe(false);
+    if (load.ok) return;
+    expect(load.error).toMatch(/^soldier policy \(environment\): not valid JSON \([a-z -]+( at position \d+( \(line \d+ column \d+\))?)?\)$/);
+    expect(load.error).not.toContain(SECRET);
+    expect(load.error).not.toContain("claude");
+  });
+});
+
+describe("review 272 C2: a value that is not a path never becomes the source label", () => {
+  it.each([
+    ["inline JSON in quotes (cmd keeps them)", `"{"version":1,"models":[{"cli":"claude","model":"secret-model"}]}"`],
+    ["inline JSON in single quotes", `'{"version":1,"models":[{"cli":"claude","model":"secret-model"}]}'`],
+    ["an inline array", `[{"cli":"claude","model":"secret-model"}]`],
+  ])("%s is labelled environment", (_name, value) => {
+    const load = loadPolicy({ SHADOW_POLICY: value }, POSIX);
+    expect(load.ok).toBe(false);
+    if (load.ok) return;
+    expect(load.source).toBe("environment");
+    expect(load.error).toContain("fully qualified");
+    expect(load.error).not.toContain("secret-model");
+  });
+  it("still names a relative path as the source", () => {
+    const load = loadPolicy({ SHADOW_POLICY: "policy.json" }, POSIX);
+    expect(!load.ok && load.source).toBe("policy.json");
+  });
+});

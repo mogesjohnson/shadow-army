@@ -1,18 +1,26 @@
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { Command } from "commander";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { registerLiveCommand, TRUST_ANSWER, TRUST_QUESTION } from "./cli.js";
+import { loadPolicy, parsePolicy } from "./policy.js";
+import { policyStartLine } from "./roster.js";
+import { TRUST_FILE_NAMES } from "./trustRows.js";
 
 // Limits of this file (V9): `sa live` runs against a fake stdin and a fake OfficeClient. No real post office
 // (T5 gives it the trust card), no real TTY, no macOS. Ctrl+C is `process.emit("SIGINT")`.
-const fake = vi.hoisted(() => ({ request: vi.fn<(command: Record<string, unknown>) => Promise<unknown>>(), close: vi.fn(async () => {}) }));
-vi.mock("./client.js", () => ({ OfficeClient: class { request = fake.request; close = fake.close; } }));
+const fake = vi.hoisted(() => ({ request: vi.fn<(command: Record<string, unknown>) => Promise<unknown>>(), close: vi.fn(async () => {}), onEvent: undefined as ((event: { soldier?: string; type: string; data: unknown }) => void) | undefined }));
+vi.mock("./client.js", () => ({ OfficeClient: class {
+  request = fake.request; close = fake.close;
+  constructor(options: { onEvent?: typeof fake.onEvent }) { fake.onEvent = options.onEvent; }
+} }));
 
 const H = (digit: string) => digit.repeat(64);
 /** A trust card as the post office gives it: its own identity (#143 C4), named by its first hash here, and a soldier row from the roster. */
 const cardId = (hashes: string[]) => `card-${hashes[0]![0]}`;
 const card = (...hashes: string[]) => ({ trust: { card: cardId(hashes), rows: [
-  ...hashes.map((hash, i) => ({ kind: "file", name: `file${i}.md`, state: "new", hash })),
+  ...hashes.map((hash, i) => ({ kind: "file", name: TRUST_FILE_NAMES[i]!, state: "new", hash })),
   { kind: "soldier", name: "claude-opus", cli: "claude", model: "opus", autonomy: "full" },
 ] } });
 const DONE = { status: "completed", text: "all done", refusal: false };
@@ -217,5 +225,66 @@ describe("sa live when Ctrl+C comes", () => {
     await running;
     expect(commands().at(-1)).toEqual({ action: "interrupt", soldier: "claude-opus" });
     expect(process.exitCode).toBe(1);
+  });
+});
+
+describe("sa live shows the policy start lines (ARM-9)", () => {
+  const SECRET = "claude-secret-model";
+  const LONG = "C:\\Users\\owner\\policies\\team\\shadow\\";
+  /** The office's start lines in the order it writes them (`policy`, then the soldier's line and note), sent while the `open` command runs. */
+  const lines = (policy: { type: string; data: unknown }) => [
+    policy,
+    { soldier: "scout", type: "soldier_policy", data: { entry: "claude *", message: "scout · claude synthetic · entry claude * · review · read-only (orchestratorDelegate.md)" } },
+    { soldier: "scout", type: "policy_note", data: { message: `scout: orchestratorDelegate.md allows build, but the soldier policy entry claude * (${LONG.repeat(6)}policy.json) doesn't, so the policy holds and it takes no build` } },
+    { soldier: "scout", type: "text", data: "not a policy line" },
+    { type: "policy", data: { source: "environment", error: "no message" } },
+  ];
+  async function started(policy: { type: string; data: unknown }) {
+    fake.request.mockImplementation(async (command) => {
+      if (command.action === "open") for (const line of lines(policy)) fake.onEvent!(line);
+      return command.action === "send" ? DONE : {};
+    });
+    await run("claude-opus", "do", "it", "--json");
+  }
+
+  it("prints each line on stderr while the command runs, bounded, and leaves stdout and the JSON result alone", async () => {
+    await started({ type: "policy", data: { source: "default", hash: "abcdef123456", message: "soldier policy · default · abcdef123456" } });
+    expect(errors).toHaveLength(3);
+    expect(errors[0]).toBe("policy: soldier policy · default · abcdef123456");
+    expect(errors[1]).toBe("policy: scout · claude synthetic · entry claude * · review · read-only (orchestratorDelegate.md)");
+    expect(errors[2]).toMatch(/^policy: scout: orchestratorDelegate\.md allows build, but the soldier policy entry claude \* \(…\/policy\.json\) doesn't, so the policy holds and it takes no build$/);
+    for (const line of errors) expect(line.length).toBeLessThanOrEqual(210);
+    expect(JSON.parse(logs.join("\n"))).toMatchObject({ status: "completed", text: "all done" });
+    expect(stdout).toBe("");
+  });
+
+  it("shows a policy that failed to parse by its source label and reason, with none of the policy's own text", async () => {
+    const load = parsePolicy(`{"version":1,"models":[{"cli":"claude","model":${SECRET}}]}`, "environment");
+    expect(load.ok).toBe(false);
+    await started({ type: "policy", data: { source: "environment", error: load.ok ? "" : load.error, message: policyStartLine(load) } });
+    expect(errors[0]).toMatch(/^policy: soldier policy \(environment\): not valid JSON \([a-z -]+\); no soldier starts until it is fixed/);
+    expect(errors.join("\n")).not.toContain(SECRET);
+    expect(JSON.parse(logs.join("\n"))).toMatchObject({ status: "completed" });
+  });
+
+  it("shows a missing policy file by its label and reason, and still says no soldier starts", async () => {
+    // A real read of a file that is not there, under a long nested path with parentheses and spaces (review 276 C5).
+    const path = join(tmpdir(), "OneDrive - Contoso (work)", "Documents (shared)", "shadow army", "policies", "team-a (new)", "policy.json");
+    const load = loadPolicy({ SHADOW_POLICY: path }, { platform: process.platform });
+    expect(load.ok).toBe(false);
+    expect(load.ok ? "" : load.error).toContain("ENOENT");
+    await started({ type: "policy", data: { source: path, error: load.ok ? "" : load.error, message: policyStartLine(load) } });
+    expect(errors[0]!.length).toBeLessThanOrEqual(210);
+    expect(errors[0]).toMatch(/^policy: soldier policy \(…\/policy\.json\): cannot be read \(ENOENT: no such file or directory, open '…\/policy\.json'\)/);
+    expect(errors[0]).toMatch(/no soldier starts until it is fixed and the post office starts again$/);
+    expect(JSON.parse(logs.join("\n"))).toMatchObject({ status: "completed" });
+  });
+
+  it("cuts a very long line and shows each control character as a placeholder", async () => {
+    await started({ type: "policy", data: { source: "x", message: `soldier policy (${"x".repeat(500)}\u001b[2J)` } });
+    expect(errors[0]!.length).toBeLessThanOrEqual(210);
+    expect(errors[0]).toMatch(/…[^…]*\[2J\)$/);
+    await started({ type: "policy", data: { source: "x", message: "a\u001b[2Jb\nc" } });
+    expect(errors.at(-3)).toBe("policy: a\\u{1b}[2Jb c");
   });
 });

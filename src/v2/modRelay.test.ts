@@ -76,6 +76,40 @@ it("reports a post office exit after readiness even without a closed event (C11)
   }
 }, 20_000);
 
+it("forwards the policy start lines in the office's order: policy before ready, the soldier's line and note after it (review 272 C1)", async () => {
+  const repo = makeRepo();
+  const office = join(repo.dir, "office.mjs"), driver = join(repo.dir, "driver.mjs");
+  const lines = [
+    { type: "policy", data: { source: "default", hash: "abcdef123456", message: "soldier policy · default · abcdef123456" } },
+    { type: "ready", data: { url: "http://127.0.0.1:1" } },
+    { type: "soldier_policy", soldier: "scout", data: { entry: "claude *", message: "scout · claude synthetic · entry claude * · review · read-only (orchestratorDelegate.md)" } },
+    { type: "policy_note", soldier: "scout", data: { message: "scout: the policy holds and it takes no build" } },
+  ];
+  // A post office that writes `policy` and `ready` at start, and the soldier's lines a little later, when a soldier opens.
+  await writeFile(office, `const lines = ${JSON.stringify(lines)};
+process.stdin.once("data", () => {
+  for (const line of lines.slice(0, 2)) process.stdout.write(JSON.stringify(line) + "\\n");
+  setTimeout(() => { for (const line of lines.slice(2)) process.stdout.write(JSON.stringify(line) + "\\n"); setTimeout(() => process.exit(0), 100); }, 400);
+});\n`);
+  const relayUrl = pathToFileURL(fileURLToPath(new URL("../../dist/v2/modRelay.js", import.meta.url))).href;
+  await writeFile(driver, `import { runModRelay } from ${JSON.stringify(relayUrl)};\nawait runModRelay({ command: { file: process.execPath, args: [${JSON.stringify(office)}] } });\n`);
+  const relay = spawn(process.execPath, [driver, "--cwd", repo.dir], { cwd: repo.dir, windowsHide: true, stdio: "pipe" });
+  const closed = new Promise<number | null>((done) => relay.once("close", done));
+  let output = "";
+  relay.stdout.on("data", (chunk) => { output += chunk; });
+  try {
+    relay.stdin.write(`${JSON.stringify({ credential: "d3".repeat(32), session: "native-mod-session" })}\n`);
+    await closed;
+    const events = output.split("\n").filter(Boolean).map((line) => JSON.parse(line));
+    expect(events.map((event) => event.type)).toEqual(["policy", "ready", "soldier_policy", "policy_note", "post_office_exit"]);
+    expect(events[0].data.message).toBe(lines[0]!.data.message);
+    expect(events[3].data.message).toBe(lines[3]!.data.message);
+  } finally {
+    if (relay.exitCode === null && relay.signalCode === null) { relay.kill("SIGTERM"); await closed; }
+    repo.cleanup();
+  }
+}, 20_000);
+
 /** Starts the real relay with this bootstrap, reads the lock it makes, and shuts it down. */
 async function lockedStarter(bootstrap: Record<string, unknown>): Promise<number> {
   const repo = makeRepo();

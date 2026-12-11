@@ -2,6 +2,7 @@ import type {
   EngineInterface, HookStream, ProcessSpawnChunk, ProcessSpawnResult, Register, Timer,
 } from "claude-code";
 import type { TurnResult } from "../../../src/v2/channel.js";
+import { boundPolicyLine } from "../../../src/v2/policyLine.js";
 import { sanitize } from "../../../src/v2/sanitize.js";
 import { isTrustRow, policyRowLines, SOLDIER_POLICY, trustHashes, type TrustRow } from "../../../src/v2/trustRows.js";
 
@@ -276,6 +277,11 @@ function event($: EngineInterface, runtime: Runtime, line: string): void {
   // A CLI backing off before an API retry shows as a retry, not as an error: its own plain line.
   if (!runtime.closing && value.type === "notice" && typeof value.data?.message === "string") {
     $.ui.log(safeText(`Shadow Army: ${value.data.message}`, runtime.credential));
+    return;
+  }
+  // ARM-9 start lines: `policy` comes before `ready`, the soldier's line and note after it. Each carries its own readable message.
+  if (!runtime.closing && POLICY_LINES.has(value.type)) {
+    if (typeof value.data?.message === "string" && value.data.message) $.ui.log(safeText(`Shadow Army: ${boundPolicyLine(value.data.message)}`, runtime.credential));
     return;
   }
   if (!runtime.closing && ["error", "channel_down", "containment_uncertain"].includes(value.type)) {
@@ -838,6 +844,8 @@ async function ensure($: EngineInterface): Promise<Runtime> {
 interface Soldier { key: string; name: string; roles: string[]; supported: boolean }
 /** The turn result the post office returns. The claim audit and the apply (B3, B4) put their outcome in `write`. */
 type Delivery = Pick<TurnResult, "status" | "summary" | "error" | "write" | "refusal" | "logFailure">;
+
+const POLICY_LINES = new Set(["policy", "soldier_policy", "policy_note"]);
 
 /** SEC-6: every drawn text goes through M1b-9's placeholder function. */
 const prefixed = (message: string): string => message.startsWith("Shadow Army") ? message : `Shadow Army: ${message}`;
