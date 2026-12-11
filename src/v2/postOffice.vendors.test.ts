@@ -250,6 +250,23 @@ describe("vendor output split across notifications (review 280 C2)", () => {
     expect(text).toMatch(/"type":"output","item":"cmd-1","text":"rotating\\n[^"]*migrated/);
   }, 60_000);
 
+  it.each([["whole", false], ["cut short", true]] as const)("leaves a command's output to its completed frame when that frame carries it %s, else logs it joined too", async (_shape, cut) => {
+    const whole = PIECES.join("");
+    fakeVendors((_cwd, turn) => {
+      printKey(turn);
+      const aggregatedOutput = cut ? whole.slice(30) : whole;
+      turn.emit({ method: "item/completed", params: { threadId: THREAD, turnId: turn.id, item: { type: "commandExecution", id: "cmd-1", command: "cat id_rsa", status: "completed", exitCode: 0, aggregatedOutput } } });
+    });
+    const t = await office(SOLDIERS);
+    await t.office.open("cody");
+    await t.office.send("cody", "rotate the key");
+    const text = await logged(t.repo.dir, "codex done");
+    expect(text.includes('"type":"output"')).toBe(cut);
+    // A frame codex cut past the key's header keeps none of its output: the joined record, redacted whole, stands for it.
+    expectNoKey(text);
+    if (cut) expect(text).toMatch(/"aggregatedOutput":"\[redacted\]"/);
+  }, 60_000);
+
   it.each(["interrupted", "crashed"] as const)("logs the output of a turn %s mid-command joined, redacted and marked unfinished", async (end) => {
     const spawned = fakeVendors((_cwd, turn) => { printKey(turn); return "hold"; });
     const t = await office(SOLDIERS);
