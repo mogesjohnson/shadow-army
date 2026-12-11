@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { ChannelEvent } from "./channel.js";
-import { agyContextTokens, agyUsageEvent, DEFAULT_HANDOFF_LINE, meterAfter, meterOf, readMeter } from "./meter.js";
+import { agyContextTokens, agyUsageEvent, DEFAULT_HANDOFF_LINE, handoffLineFor, meterAfter, meterOf, readMeter, trackAfter, type MeterTrack } from "./meter.js";
 
 const usage = (data: Record<string, unknown>): ChannelEvent => ({ type: "usage", data });
 const main = (contextTokens: number, extra: Record<string, unknown> = {}) => usage({ scope: "main", contextTokens, raw: {}, ...extra });
@@ -106,5 +106,47 @@ describe("the context meter (SES-2, SES-3, M4-AC1)", () => {
 
   it("uses the default for a line that is not a positive number", () => {
     for (const line of [0, -5, Number.NaN, Infinity]) expect(at(162_000, line)).toMatchObject({ handoffLine: 180_000, nearHandoff: true });
+  });
+});
+
+describe("the handoff line per soldier (SES-8)", () => {
+  it("takes the soldier's handoffAt, or the default when it has none that is positive", () => {
+    expect(handoffLineFor(150_000)).toBe(150_000);
+    for (const handoffAt of [undefined, 0, -1, Number.NaN, Infinity]) expect(handoffLineFor(handoffAt)).toBe(DEFAULT_HANDOFF_LINE);
+  });
+
+  it("stays below a reported window, and leaves a line already below it alone", () => {
+    expect(handoffLineFor(250_000, 200_000)).toBe(199_999);
+    expect(handoffLineFor(undefined, 128_000)).toBe(127_999);
+    expect(handoffLineFor(150_000, 200_000)).toBe(150_000);
+  });
+});
+
+describe("stale readings (review 278 C2)", () => {
+  const fold = (steps: [ChannelEvent, string?][], start: MeterTrack = { meter: {}, ids: [] }) =>
+    steps.reduce((track, [event, id]) => trackAfter(track, event, id), start);
+  const raw: ChannelEvent = { type: "raw", data: {} };
+
+  it("keeps a newer request's 165,000 when an older request's 142,000 arrives after it", () => {
+    const track = fold([[raw, "msg_A"], [main(120_000), "msg_A"], [raw, "msg_B"], [main(165_000), "msg_B"], [main(142_000), "msg_A"]]);
+    expect(track.meter.contextTokens).toBe(165_000);
+    expect(readMeter(track.meter)!.nearHandoff).toBe(true);
+  });
+
+  it("takes a newer request's lower reading after a compaction", () => {
+    const track = fold([[main(165_000), "msg_B"], [raw, "msg_C"], [main(40_000), "msg_C"]]);
+    expect(track.meter.contextTokens).toBe(40_000);
+    expect(readMeter(track.meter)!.nearHandoff).toBe(false);
+  });
+
+  it("takes readings without an identity in arrival order, and a repeat from the latest request", () => {
+    expect(fold([[main(165_000)], [main(142_000)]]).meter.contextTokens).toBe(142_000);
+    expect(fold([[main(100_000), "msg_A"], [main(101_000), "msg_A"]]).meter.contextTokens).toBe(101_000);
+  });
+
+  it("returns the same track when nothing changed", () => {
+    const track = fold([[main(165_000), "msg_B"]]);
+    expect(trackAfter(track, raw, "msg_B")).toBe(track);
+    expect(trackAfter(track, { type: "text", data: "hi" })).toBe(track);
   });
 });

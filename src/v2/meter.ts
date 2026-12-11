@@ -53,6 +53,43 @@ export function meterOf(events: Iterable<ChannelEvent>, start: Meter = {}): Mete
   return meter;
 }
 
+/** SES-4: "keep going" asks for the handoff again once the context has grown this much more. */
+export const HANDOFF_AGAIN_AFTER = 20_000;
+
+/**
+ * SES-8: a soldier's handoff line: its `handoffAt`, or the default when it has none that is positive, kept below the
+ * window where the CLI reports one. How far below is still open (appendix M15, H44); here it is one token short.
+ */
+export function handoffLineFor(handoffAt: number | undefined, contextWindow?: number): number {
+  const line = handoffAt !== undefined && Number.isFinite(handoffAt) && handoffAt > 0 ? handoffAt : DEFAULT_HANDOFF_LINE;
+  return contextWindow !== undefined && contextWindow > 1 && line >= contextWindow ? contextWindow - 1 : line;
+}
+
+/** A soldier's meter, with the identities its channel named, in the order it first named them (review 278 C2). */
+export interface MeterTrack {
+  meter: Meter;
+  ids: readonly string[];
+}
+/** Enough identities to place a late reading among the last few turns' requests; one older than the last 64 is taken as new. */
+const TRACKED_IDS = 64;
+const isMainReading = (event: ChannelEvent): boolean =>
+  event.type === "usage" && typeof event.data === "object" && event.data !== null && (event.data as { scope?: unknown }).scope === "main";
+
+/**
+ * Review 278 C2: folds one event into a track, with the identity of the request it came from where the channel names
+ * one (claude's API message id). The channel contract: a soldier's channel delivers its events oldest first. So a
+ * reading with no identity is taken in arrival order, and a lower one (after a compaction) replaces a higher. A reading
+ * whose identity was first named before the latest one is an older request's late report, and is dropped: 165,000 from
+ * message B, then message A's 142,000, leaves 165,000. An identity named for the first time is the newest request's.
+ */
+export function trackAfter(track: MeterTrack, event: ChannelEvent, id?: string): MeterTrack {
+  const at = id === undefined ? -1 : track.ids.indexOf(id);
+  if (at >= 0 && at < track.ids.length - 1 && isMainReading(event)) return track;
+  const ids = id !== undefined && at < 0 ? [...track.ids, id].slice(-TRACKED_IDS) : track.ids;
+  const meter = meterAfter(track.meter, event);
+  return meter === track.meter && ids === track.ids ? track : { meter, ids };
+}
+
 /** The step and "near handoff" for a context size; integer arithmetic so a boundary is exact. A line that is not positive uses the default. */
 export function readMeter(meter: Meter, handoffLine: number = DEFAULT_HANDOFF_LINE): MeterReading | undefined {
   if (meter.contextTokens === undefined) return undefined;

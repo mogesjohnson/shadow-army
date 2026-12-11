@@ -149,7 +149,8 @@ export async function startOfficeServer(options: ServerOptions): Promise<OfficeS
   if (!!options.lease === !!options.live) throw new Error("post office refuses to start: it needs the mod's session lease or `sa live`, exactly one");
   if (options.lease) assertSessionId(options.lease.session);
   // PO-1: the office before its recovery, so a caller that loses the folder lock below touches nothing an earlier post office left.
-  const office = await PostOffice.prepare(options);
+  // SES-4 (review 307 C1): no command here can answer a handoff card yet, so the server never opens its hold.
+  const office = await PostOffice.prepare({ ...options, handoffHold: false });
   // The office's own writer by default, so there is one writer on post-office.jsonl; `options.log` replaces it.
   const log = (record: Record<string, unknown>) => { void Promise.resolve(options.log ? options.log(record) : office.logRecord(record)).catch(() => {}); };
   const refusals = new RefusalReporter((count, first) => {
