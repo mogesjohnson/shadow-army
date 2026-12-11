@@ -80,13 +80,15 @@ export interface AgyStep {
 
 /**
  * SES-2, agy: the context size is the latest `agent_response` step to reach `DONE`: its input tokens plus its cache
- * reads. Any other step, a `checkpoint` included, is auxiliary and gives nothing. Wrap the result as a `main` usage
+ * reads (both must be valid counts). Any other step, a `checkpoint` included, is auxiliary and gives nothing. Wrap the result as a `main` usage
  * event to feed `meterAfter`.
  */
 export function agyContextTokens(step: AgyStep): number | undefined {
   if (step.type !== "agent_response" || step.status !== "DONE") return undefined;
   const input = number(step.inputTokens);
-  return input === undefined ? undefined : input + (number(step.cacheReadTokens) ?? 0);
+  const cached = number(step.cacheReadTokens);
+  // A missing or malformed count is no reading: the meter keeps its last value rather than drop to the input alone.
+  return input === undefined || cached === undefined ? undefined : input + cached;
 }
 
 /** An agy step as a channel `usage` event: `main` for the step SES-2 reads, `auxiliary` for every other (a `checkpoint`'s included). */
