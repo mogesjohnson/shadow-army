@@ -21,6 +21,7 @@ import { CodexChannel } from "./codex.js";
 import { GrokChannel } from "./grok.js";
 import { buildStandingInstructions, InstructionsTooLargeError, MAX_INSTRUCTION_TOKENS } from "./instructions.js";
 import { redact, REDACTED, SessionLogs } from "./logs.js";
+import { EVENT_BACKLOG_LIMIT } from "./watch.js";
 import { compareStart, containmentFailedMessage, DownSoldiers, holdGuardOpen, parseTreeLine, readTrees, stillRunning, TreeRecord, treesDir, windowsIdentity, type Identity, type Leftover, type ProcessOps } from "./contain/trees.js";
 import { launcherChanged } from "./contain/windows.js";
 import { readVerifiedTrees, sweepTrees, systemOps, type SweepOps, type VerifiedTree } from "./contain/sweep.js";
@@ -99,6 +100,8 @@ const FRAGMENT_KINDS = ["thinking", "text"] as const;
 /** ARM-7: the policy files Claude Code reads from a soldier's own checkout, gated there as the folder's are (review 294 C1). */
 const CHECKOUT_FILES = [".mcp.json", ".claude/settings.json"] as const satisfies readonly PolicyFile[];
 type CheckoutFile = (typeof CHECKOUT_FILES)[number];
+/** Review 280 C2: a codex item's streamed output, held until it ends; `dropped` counts the bytes past the bound (review 293 C1). */
+type HeldOutput = { parts: string[]; bytes: number; dropped: number };
 const frameOf = (event: ChannelEvent): { type?: unknown; event?: { type?: unknown; delta?: unknown } } | undefined =>
   event.type === "raw" && event.data && typeof event.data === "object" ? event.data as { type?: unknown; event?: { type?: unknown; delta?: unknown } } : undefined;
 /** A raw stream delta: its text reaches the log only inside the assembled block. */
@@ -174,6 +177,8 @@ export interface OfficeOptions {
   processOps?: SweepOps | null;
   /** How often a turn held for background work lists its tree again (PO-8: 1 s); tests pass less. */
   backgroundPollMs?: number;
+  /** Review 293 C1: the most codex output a session holds unwritten, in bytes (PO-7's 16 MiB); tests pass less. */
+  heldOutputBytes?: number;
   /** PO-8: how long a turn waits on processes it started before the owner is told once that s stops them (10 min); tests pass less. */
   treeNoticeMs?: number;
   /** ARM-7: the home whose `.shadow-army/trust/` holds the accepted hashes. Tests pass their own. */
@@ -474,7 +479,7 @@ export class PostOffice {
   /** Session id to its held tool input, by block (C10). */
   private readonly toolInputs = new Map<string, Map<string, ToolInput>>();
   /** Session id to its codex output still streaming, by item (review 280 C2). */
-  private readonly outputs = new Map<string, Map<string, string[]>>();
+  private readonly outputs = new Map<string, Map<string, HeldOutput>>();
   /** `session|item` of a codex command whose cut-short output held a secret: its tool result is logged without that output. */
   private readonly cutSecrets = new Set<string>();
   /** Sessions whose opening record is being written: a failure there is reported by the refused send alone (C13). */
@@ -693,18 +698,26 @@ export class PostOffice {
 
   /** Review 280 C2: one piece of a codex item's streamed output, held until the item, the turn or the process ends. */
   private holdOutput(session: Session, item: string, text: string): void {
-    const held = this.outputs.get(session.id) ?? new Map<string, string[]>();
+    const held = this.outputs.get(session.id) ?? new Map<string, HeldOutput>();
     this.outputs.set(session.id, held);
-    const parts = held.get(item) ?? [];
-    parts.push(text);
-    held.set(item, parts);
+    const output = held.get(item) ?? { parts: [], bytes: 0, dropped: 0 };
+    held.set(item, output);
+    // Review 293 C1: past the bound for the session, an item keeps what it holds and only counts the rest, so a soldier that
+    // streams on can't grow the office's memory without end. Once an item drops text, it drops all its later text too.
+    const size = Buffer.byteLength(text, "utf8");
+    const total = [...held.values()].reduce((sum, one) => sum + one.bytes, 0);
+    if (output.dropped > 0 || total + size > (this.options.heldOutputBytes ?? EVENT_BACKLOG_LIMIT)) { output.dropped += size; return; }
+    output.parts.push(text);
+    output.bytes += size;
   }
 
   /**
    * Writes held output joined, so it is redacted as one text: one item at its end, or every item at the turn's or the process's
    * end (an interrupt, a crash), marked unfinished. An item whose end carries the same output is logged by that frame instead;
    * one that codex cut short keeps the joined text, whose key header the cut may have left out. True when that joined text held a
-   * secret, so the frame's own cut output must not be logged.
+   * secret, so the frame's own cut output must not be logged. Output that dropped text past the bound is cut back to its last
+   * whole line, so no secret is kept in part, and records the bytes dropped; its frame's output, unchecked against the text
+   * dropped, is not logged either.
    */
   private flushOutputs(session: Session, item?: string, whole?: string): boolean {
     const held = this.outputs.get(session.id);
@@ -712,12 +725,15 @@ export class PostOffice {
     const ended = [...held].filter(([key]) => item === undefined || key === item);
     for (const [key] of ended) held.delete(key);
     if (held.size === 0) this.outputs.delete(session.id);
-    const written = ended.map(([key, parts]) => [key, parts.join("")] as const).filter(([, text]) => text !== whole);
+    const written = ended.map(([key, { parts, dropped }]) => {
+      const joined = parts.join(""), kept = dropped > 0 ? joined.slice(0, joined.lastIndexOf("\n") + 1) : joined;
+      return [key, kept, dropped > 0 ? dropped + Buffer.byteLength(joined, "utf8") - Buffer.byteLength(kept, "utf8") : 0] as const;
+    }).filter(([, text, dropped]) => dropped > 0 || text !== whole);
     if (written.length === 0) return false;
-    const secret = whole !== undefined && written.some(([, text]) => redact(text, this.secrets) !== text);
+    const secret = whole !== undefined && written.some(([, text, dropped]) => dropped > 0 || redact(text, this.secrets) !== text);
     this.logPending = this.logPending.then(async () => {
-      for (const [key, text] of written) {
-        await this.logs.write(session.id, { soldier: session.spec.key, type: "output", item: key, ...(item === undefined ? { unfinished: true } : {}), text, time: new Date().toISOString() });
+      for (const [key, text, dropped] of written) {
+        await this.logs.write(session.id, { soldier: session.spec.key, type: "output", item: key, ...(item === undefined ? { unfinished: true } : {}), text, ...(dropped > 0 ? { droppedBytes: dropped } : {}), time: new Date().toISOString() });
       }
     }).catch(() => {});
     return secret;
