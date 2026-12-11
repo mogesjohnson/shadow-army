@@ -3,7 +3,7 @@
 // Both CLIs are fakes on in-memory streams, shaped like the frames codex.test.ts and grok.test.ts use; nothing here runs a real
 // codex or grok. grok: untested (no subscription), so its fake is the only evidence for it.
 import { existsSync, writeFileSync } from "node:fs";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readdir, readFile, rm } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
@@ -30,8 +30,11 @@ const THREAD = "01a24852-b536-7a52-8109-8f4b03de8412";
 const SESSION = "01a183c7-5b2e-7c30-ac1e-13815a77a3eb";
 const real = managedProcesses.spawnManagedProcess;
 
-/** One fake app-server or ACP agent per spawn; `onTurn` runs inside each turn with the folder the CLI was started in. */
-function fakeVendors(onTurn: (cwd: string) => void = () => {}) {
+/**
+ * One fake app-server or ACP agent per spawn; `onTurn` runs inside each turn with the folder the CLI was started in and the
+ * turn's own emitter. A codex turn it answers "hold" for stays open until codex's `turn/interrupt` or the process's end.
+ */
+function fakeVendors(onTurn: (cwd: string, turn: { id: string; emit: (frame: Frame) => void }) => void | "hold" = () => {}) {
   const spawned: Array<{ args: string[]; cwd: string; env: NodeJS.ProcessEnv | undefined; exit: () => void; sent: Frame[] }> = [];
   vi.spyOn(managedProcesses, "spawnManagedProcess").mockImplementation(async (options) => {
     const args = options.args ?? [];
@@ -53,16 +56,20 @@ function fakeVendors(onTurn: (cwd: string) => void = () => {}) {
           if (frame.method === "turn/start") {
             const turn = `turn-${++turns}`;
             emit({ id: frame.id, result: { turn: { id: turn, items: [], status: "inProgress", error: null } } });
-            onTurn(options.cwd!);
+            if (onTurn(options.cwd!, { id: turn, emit }) === "hold") continue;
             emit({ method: "item/completed", params: { threadId: THREAD, turnId: turn, item: { type: "agentMessage", id: `msg-${turns}`, text: "codex done" } } });
             emit({ method: "turn/completed", params: { threadId: THREAD, turn: { id: turn, items: [], status: "completed", error: null } } });
+          }
+          if (frame.method === "turn/interrupt") {
+            emit({ id: frame.id, result: {} });
+            emit({ method: "turn/completed", params: { threadId: THREAD, turn: { id: frame.params.turnId, items: [], status: "interrupted", error: null } } });
           }
         } else {
           if (frame.method === "initialize") emit({ id: frame.id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true }, authMethods: [], _meta: { agentVersion: "1.0.70" } } });
           if (frame.method === "session/new") emit({ id: frame.id, result: { sessionId: SESSION, models: null, configOptions: [{ id: "model", currentValue: "grok-test" }] } });
           if (frame.method === "session/set_config_option") emit({ id: frame.id, result: {} });
           if (frame.method === "session/prompt") {
-            onTurn(options.cwd!);
+            onTurn(options.cwd!, { id: String(frame.id), emit });
             emit({ method: "session/update", params: { sessionId: SESSION, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "grok done" } } } });
             emit({ id: frame.id, result: { stopReason: "end_turn" } });
           }
@@ -200,5 +207,71 @@ describe("the default policy with codex and grok soldiers (M2-AC12)", () => {
     await tick();
     expect(existsSync(join(opened.cwd, "stray.txt"))).toBe(false);
     expect(spawned[0]!.cwd).toBe(opened.cwd);
+  }, 60_000);
+});
+
+// Review 280 C2 (WSP-8): a key a command prints reaches codex's stream in pieces; the session log on disk never holds a line of it.
+describe("vendor output split across notifications (review 280 C2)", () => {
+  /** A PEM key as `ssh-keygen -m PEM` prints it, built in parts so this file holds no key header; cut inside its header and body. */
+  const BODY = "MIIEowIBAAKCAQEAu1SU1LfVLPHCozMxH2Mo4lgOEePzNm0tRgeLezV6ffAt0gun";
+  const KEY = `-----BEGIN RSA ${"PRIVATE"} KEY-----\n${BODY}\n-----END RSA ${"PRIVATE"} KEY-----\n`;
+  const PIECES = [`rotating\n${KEY.slice(0, 20)}`, KEY.slice(20, 60), `${KEY.slice(60)}migrated\n`];
+  const printKey = (turn: { id: string; emit: (frame: Frame) => void }) => {
+    turn.emit({ method: "item/started", params: { threadId: THREAD, turnId: turn.id, item: { type: "commandExecution", id: "cmd-1", command: "cat id_rsa", status: "inProgress" } } });
+    for (const delta of PIECES) turn.emit({ method: "item/commandExecution/outputDelta", params: { threadId: THREAD, turnId: turn.id, itemId: "cmd-1", delta } });
+  };
+  /** Every session log on disk, once one holds `marker`. */
+  async function logged(dir: string, marker: string): Promise<string> {
+    const logs = join(dir, ".shadow", "v2", "logs");
+    for (let tries = 0; tries < 500; tries++) {
+      const text = (await Promise.all((await readdir(logs)).map((name) => readFile(join(logs, name), "utf8")))).join("\n");
+      if (text.includes(marker)) return text;
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    throw new Error(`no log holds ${marker}`);
+  }
+  const expectNoKey = (text: string) => {
+    expect(text).not.toContain("BEGIN RSA");
+    for (const line of [BODY.slice(0, 24), BODY.slice(24, 48), BODY.slice(-16)]) expect(text).not.toContain(line);
+  };
+  const deltas = (t: { events: OfficeEvent[] }) => t.events.filter((event) => (event.data as Frame | undefined)?.method === "item/commandExecution/outputDelta").length;
+
+  it("logs a completed command's output joined and redacted as one text, never its pieces", async () => {
+    fakeVendors((_cwd, turn) => {
+      printKey(turn);
+      turn.emit({ method: "item/completed", params: { threadId: THREAD, turnId: turn.id, item: { type: "commandExecution", id: "cmd-1", command: "cat id_rsa", status: "completed", exitCode: 0 } } });
+    });
+    const t = await office(SOLDIERS);
+    await t.office.open("cody");
+    expect(await t.office.send("cody", "rotate the key")).toMatchObject({ status: "completed" });
+    expect(deltas(t)).toBe(3);
+    const text = await logged(t.repo.dir, "migrated");
+    expectNoKey(text);
+    expect(text).toMatch(/"type":"output","item":"cmd-1","text":"rotating\\n[^"]*migrated/);
+  }, 60_000);
+
+  it.each(["interrupted", "crashed"] as const)("logs the output of a turn %s mid-command joined, redacted and marked unfinished", async (end) => {
+    const spawned = fakeVendors((_cwd, turn) => { printKey(turn); return "hold"; });
+    const t = await office(SOLDIERS);
+    await t.office.open("cody");
+    const sending = t.office.send("cody", "rotate the key");
+    await until(() => deltas(t) === 3);
+    if (end === "interrupted") await t.office.interrupt("cody"); else spawned[0]!.exit();
+    expect((await sending).status).not.toBe("completed");
+    const text = await logged(t.repo.dir, "migrated");
+    expectNoKey(text);
+    expect(text).toMatch(/"type":"output","item":"cmd-1","unfinished":true,"text":"rotating/);
+  }, 60_000);
+
+  it("logs a grok message streamed in chunks whole, never a chunk's own frame", async () => {
+    fakeVendors((_cwd, turn) => {
+      for (const text of PIECES) turn.emit({ method: "session/update", params: { sessionId: SESSION, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text } } } });
+    });
+    const t = await office(SOLDIERS);
+    await t.office.open("gro");
+    expect(await t.office.send("gro", "show the key")).toMatchObject({ status: "completed" });
+    const text = await logged(t.repo.dir, "grok done");
+    expectNoKey(text);
+    expect(text).not.toContain("agent_message_chunk");
   }, 60_000);
 });
