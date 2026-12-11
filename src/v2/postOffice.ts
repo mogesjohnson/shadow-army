@@ -304,6 +304,8 @@ interface Session {
   /** PO-8 (review 282 C4): the session services, and their helpers, recognized by the command their configuration declares. */
   services?: Set<string>;
   serverNames?: Set<string>;
+  /** Review 282 C1: the channel has listed its tree completely once, so an incomplete listing is a failure, not a driver that can't list. */
+  listed?: boolean;
   /** PO-8: the turn is held for its background tasks; `settle` wakes the hold. */
   holding?: boolean;
   settle?: () => void;
@@ -1465,6 +1467,7 @@ export class PostOffice {
     if (listed.status === "incomplete") this.record({ soldier: session.spec.key, type: "tree_record", data: { listed: false, reason: listed.reason } }, session);
     const processes = listed.status === "listed" ? listed.processes : listed.lastVerified;
     await tree.listing(processes);
+    if (listed.status === "listed") session.listed = true;
     return { processes, complete: listed.status === "listed" };
   }
 
@@ -1479,11 +1482,12 @@ export class PostOffice {
 
   /**
    * Review 282 C1: a listing tried again while it is incomplete (a loaded host's supervisor can time out), at most `LIST_TRIES`
-   * times while the session is up. `undefined` with no listing (none at all, or the CLI's process has ended).
+   * times while the session is up. `undefined` with no listing (none at all, or the CLI's process has ended). A channel that
+   * has never listed completely (a containment driver that can't list) is not tried again: its turns have no process hold.
    */
   private async listComplete(session: Session): Promise<{ processes: Identity[]; complete: boolean } | undefined> {
     let listed: { processes: Identity[]; complete: boolean } | undefined;
-    for (let tries = 0; tries < LIST_TRIES && !session.down; tries++) {
+    for (let tries = 0; tries < (session.listed ? LIST_TRIES : 1) && !session.down; tries++) {
       if (tries) await new Promise((done) => setTimeout(done, this.options.backgroundPollMs ?? BACKGROUND_POLL_MS));
       listed = await this.listTree(session).catch((error: unknown) => {
         this.record({ soldier: session.spec.key, type: "tree_record", data: { listed: false, reason: message(error) } }, session);
@@ -1593,10 +1597,13 @@ export class PostOffice {
     this.record({ soldier: key, type: "background_work", data: { ended: true, joined } }, session);
     const one = unended.length === 1, pids = unended.map((each) => each.pid).join(", ");
     if (unended.length) {
-      // Review 282 C3: the process stays this turn's. The session takes no other turn, so its writes never land in a later
-      // turn's baseline; a reconnect or close ends the CLI's whole tree (PO-1) before anything starts again.
-      session.down = true;
-      this.record({ soldier: key, type: "down", data: { reason: `${plural(unended.length)} the stopped turn started could not be ended (pid ${pids}); reconnect or close the session to end ${one ? "it" : "them"}`, processes: unended } }, session);
+      // Review 282 C3: the process stays this turn's. The CLI's whole tree is closed (PO-1), and containment's recovery keeps
+      // this turn's guard open while a process the tree record names still runs, so its writes land in no later guard.
+      session.containmentFailed = session.down = true;
+      this.record({ soldier: key, type: "down", data: { reason: `${plural(unended.length)} the stopped turn started could not be ended (pid ${pids}), so the session was closed to end ${one ? "it" : "them"}`, processes: unended } }, session);
+      // The close's `closed` event must not report them again as work the CLI's process took with it.
+      if (mine()) session.treeWork = undefined;
+      await session.channel?.close().catch(() => undefined);
     }
     const lost = this.lostLine(session);
     if (lost) return lost;
@@ -1614,7 +1621,7 @@ export class PostOffice {
       + "so it may still change files, and the soldier's next turn waits for it; nothing is applied";
     const parts = [
       ...(asked.length && session.stopRequested ? [`claude stopped background task${asked.length === 1 ? "" : "s"} ${asked.join(", ")} (stop_task)`] : []),
-      ...(unended.length ? [`${plural(unended.length)} it started could not be ended (pid ${pids}), so ${one ? "it" : "they"} may still change files until the session is reconnected or closed`]
+      ...(unended.length ? [`${plural(unended.length)} it started could not be ended (pid ${pids}), so the session was closed to end ${one ? "it" : "them"}`]
         : ended && session.stopRequested ? [`${plural(ended)} it started ${ended === 1 ? "was" : "were"} ended`]
           : held && session.stopRequested ? ["the processes it started had already exited"] : []),
     ];
@@ -1929,7 +1936,7 @@ export class PostOffice {
     const startList = session.stopRequested ? undefined : await this.listComplete(session);
     const started = startList?.complete ? startList.processes : undefined;
     // Review 282 C1: without a complete start listing nothing tells the turn's processes from the session's services, so nothing is sent.
-    const unlisted = startList && !startList.complete
+    const unlisted = startList && !startList.complete && session.listed
       ? "the CLI's process tree could not be listed before the turn, so what the turn starts could not be told from its session services; nothing was sent" : undefined;
     let result: TurnResult;
     try {

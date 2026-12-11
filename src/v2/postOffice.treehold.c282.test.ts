@@ -114,7 +114,8 @@ describe("review 282: PO-8's process-tree hold", () => {
     await made.interrupt("scout");
     const result = await run;
     expect(performance.now() - asked).toBeLessThan(14_000);
-    expect(result.error?.message).toMatch(/2 processes it started could not be ended \(pid 900, 901\), so they may still change files/);
+    expect(result.error?.message).toMatch(/2 processes it started could not be ended \(pid 900, 901\), so the session was closed to end them/);
+    expect(of("containment_turn")).toHaveLength(1);
     expect(signals.length).toBeGreaterThan(0);
     expect(signals.every((signal) => signal?.aborted)).toBe(true);
     expect(of("down").at(-1)).toMatchObject({ processes: [CHILD, OTHER] });
