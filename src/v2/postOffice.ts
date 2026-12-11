@@ -100,6 +100,11 @@ const FRAGMENT_KINDS = ["thinking", "text"] as const;
 /** ARM-7: the policy files Claude Code reads from a soldier's own checkout, gated there as the folder's are (review 294 C1). */
 const CHECKOUT_FILES = [".mcp.json", ".claude/settings.json"] as const satisfies readonly PolicyFile[];
 type CheckoutFile = (typeof CHECKOUT_FILES)[number];
+/** Review 302 C3: only Claude Code loads `.claude/settings.json`, so a codex, grok or agy soldier is not gated on it; an unknown CLI is. */
+const checkoutFiles = (policy: Trusted, key: string): readonly CheckoutFile[] => {
+  const cli = policy.roster.soldiers.get(key)?.cli;
+  return CHECKOUT_FILES.filter((name) => name !== ".claude/settings.json" || cli === undefined || cli === "claude");
+};
 /** Review 280 C2: a codex item's streamed output, held until it ends; `dropped` counts the bytes past the bound (review 293 C1). */
 type HeldOutput = { parts: string[]; bytes: number; dropped: number };
 const frameOf = (event: ChannelEvent): { type?: unknown; event?: { type?: unknown; delta?: unknown } } | undefined =>
@@ -177,7 +182,7 @@ export interface OfficeOptions {
   processOps?: SweepOps | null;
   /** How often a turn held for background work lists its tree again (PO-8: 1 s); tests pass less. */
   backgroundPollMs?: number;
-  /** Review 293 C1: the most codex output a session holds unwritten, in bytes (PO-7's 16 MiB); tests pass less. */
+  /** Review 293 C1: the most output one codex item holds unwritten, in bytes (the office's event-backlog bound, 16 MiB); tests pass less. */
   heldOutputBytes?: number;
   /** PO-8: how long a turn waits on processes it started before the owner is told once that s stops them (10 min); tests pass less. */
   treeNoticeMs?: number;
@@ -702,11 +707,12 @@ export class PostOffice {
     this.outputs.set(session.id, held);
     const output = held.get(item) ?? { parts: [], bytes: 0, dropped: 0 };
     held.set(item, output);
-    // Review 293 C1: past the bound for the session, an item keeps what it holds and only counts the rest, so a soldier that
-    // streams on can't grow the office's memory without end. Once an item drops text, it drops all its later text too.
+    // Review 293 C1: past the bound, an item keeps what it holds and only counts the rest, so a soldier that streams on can't
+    // grow the office's memory without end. Once an item drops text, it drops all its later text too. Review 302 C2: the bound
+    // is each item's own, so one command's long stream never drops another's output; a session holds at most one bound for
+    // each command it runs at once, and every item it holds is written at the turn's end.
     const size = Buffer.byteLength(text, "utf8");
-    const total = [...held.values()].reduce((sum, one) => sum + one.bytes, 0);
-    if (output.dropped > 0 || total + size > (this.options.heldOutputBytes ?? EVENT_BACKLOG_LIMIT)) { output.dropped += size; return; }
+    if (output.dropped > 0 || output.bytes + size > (this.options.heldOutputBytes ?? EVENT_BACKLOG_LIMIT)) { output.dropped += size; return; }
     output.parts.push(text);
     output.bytes += size;
   }
@@ -1165,7 +1171,7 @@ export class PostOffice {
    */
   private async checkoutFiles(key: string, policy: Trusted, commit: string): Promise<void> {
     const found: { name: CheckoutFile; bytes: Buffer }[] = [];
-    for (const name of CHECKOUT_FILES) {
+    for (const name of checkoutFiles(policy, key)) {
       const listed = await this.officeGit.run(["ls-tree", commit, "--", name], "other");
       if (listed.code !== 0) throw new Error(`the checkout's ${name} can't be read, so nothing was started: ${listed.stderr.trim()}`);
       if (!listed.stdout.split("\n").some((line) => /^\d+ blob [0-9a-f]+\t/.test(line) && line.slice(line.indexOf("\t") + 1) === name)) continue;
@@ -1182,7 +1188,7 @@ export class PostOffice {
   /** C2: the made checkout's own files, read once just before its CLI starts there: only accepted bytes, or none, go on. */
   private async checkedFiles(key: string, policy: Trusted, cwd: string): Promise<void> {
     const found: { name: CheckoutFile; bytes: Buffer }[] = [];
-    for (const name of CHECKOUT_FILES) {
+    for (const name of checkoutFiles(policy, key)) {
       try { found.push({ name, bytes: await readFile(join(cwd, name)) }); } catch (error) {
         // Claude Code reads nothing at a missing path, under a `.claude` that is a file, or at a folder.
         const code = (error as NodeJS.ErrnoException).code;
