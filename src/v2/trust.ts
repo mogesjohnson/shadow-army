@@ -13,7 +13,9 @@ import { aclFacts } from "./winAcl.js";
 
 // Claude Code's project settings are policy too: `claude -p` runs their hooks (and `statusLine`, `apiKeyHelper`) with no
 // trust dialog. Named with `/` on every platform, so the record's keys are the same; `join` makes the Windows path.
-export const POLICY_FILES = ["shadow.config.json", "orchestratorDelegate.md", "rules.md", "agent.md", ".mcp.json", ".claude/settings.json", ".claude/settings.local.json"] as const;
+// `.claude/settings.local.json` is left out (review 294 C2): git ignores it, so it never reaches a soldier's worktree or
+// snapshot, and the Monarch's own Claude Code rewrites it on every "don't ask again", which would only bring the card back.
+export const POLICY_FILES = ["shadow.config.json", "orchestratorDelegate.md", "rules.md", "agent.md", ".mcp.json", ".claude/settings.json"] as const;
 export type PolicyFile = (typeof POLICY_FILES)[number];
 /** What the store accepts hashes for: the folder's policy files, and from M2 the soldier policy (ARM-9), which is never `gone`. */
 export type TrustName = PolicyFile | typeof SOLDIER_POLICY;
