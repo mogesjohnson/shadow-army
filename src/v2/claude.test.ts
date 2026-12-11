@@ -81,6 +81,20 @@ afterEach(async () => {
 });
 
 describe("native persistent Claude channel (synthetic protocol; no provider calls)", () => {
+  it("keeps the other messages' cache-write sum when one message lacks the field (review 305 C2)", async () => {
+    const { channel, emit, send } = await s6Protocol();
+    const { pending, id } = await send();
+    emit({ type: "assistant", parent_tool_use_id: null, message: { id: "with-write", usage: { input_tokens: 20, cache_creation_input_tokens: 3, cache_read_input_tokens: 7, output_tokens: 1 } } });
+    emit({ type: "assistant", parent_tool_use_id: null, message: { id: "no-write", usage: { input_tokens: 30, cache_read_input_tokens: 9, output_tokens: 1 } } });
+    emit({ type: "assistant", parent_tool_use_id: null, message: { id: "also-write", usage: { input_tokens: 5, cache_creation_input_tokens: 4, cache_read_input_tokens: 1, output_tokens: 1 } } });
+    await channel.interrupt();
+    emit(interruptedResult(id));
+    const usage = (await pending).usage;
+    expect(usage).toMatchObject({ inputTokens: 55, cachedInputTokens: 17, cacheCreationInputTokens: 7 });
+    const steps = usage?.raw.mainMessages as { messageId: string; assistant?: Record<string, unknown> }[];
+    expect(steps.find((step) => step.messageId === "no-write")?.assistant?.cache_creation_input_tokens).toBeUndefined();
+  });
+
   it("recovers only this stopped turn's main provider usage, deduplicates response ids and retains zero terminal evidence", async () => {
     const { channel, events, emit, send } = await s6Protocol();
     const first = await send("earlier completed turn");
