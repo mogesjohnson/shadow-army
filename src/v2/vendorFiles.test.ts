@@ -1,7 +1,8 @@
+import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync as exists, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { join, relative } from "node:path";
+import { delimiter, join, relative } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { makeRoster } from "../core/roster.testutil.js";
@@ -40,6 +41,22 @@ const scratch = (prefix: string, parent = tmpdir()) => { const dir = mkdtempSync
 // The stand-in home sits in the real home: the trust store (C5) refuses a folder another user can write, as a temp folder may be.
 const realHome = homedir();
 
+/** The PATH without any folder that holds a vendor CLI, so a fake's lookups never reach a real vendor path (C3). */
+const VENDOR_COMMANDS = ["claude", "codex", "grok", "agy"];
+const cleanPath = () => (process.env.PATH ?? "").split(delimiter).filter((dir) => dir && !VENDOR_COMMANDS.some((name) => ["", ".exe", ".cmd", ".bat", ".ps1"].some((ext) => exists(join(dir, name + ext))))).join(delimiter);
+
+/** Kills each recorded fake with its process tree and waits until it is gone, so Windows can delete the folders it held open (C2). */
+function stopRecorded(): void {
+  const pids = new Set(logs.splice(0).flatMap((log) => (exists(log) ? observed(log).map((run) => run.pid) : [])));
+  for (const pid of pids) {
+    spawnSync("taskkill", ["/PID", String(pid), "/T", "/F"], { stdio: "ignore" });
+    const end = Date.now() + 5000;
+    while (Date.now() < end) { try { process.kill(pid, 0); } catch { break; } spawnSync(process.execPath, ["-e", "setTimeout(()=>{},50)"]); }
+    let alive = true; try { process.kill(pid, 0); } catch { alive = false; }
+    if (alive) throw new Error(`fake process ${pid} is still running`);
+  }
+}
+
 /** The files each CLI keeps in the home: its settings, its rule file, its state, and one nested folder, one empty folder. */
 const VENDOR_FILES: Record<string, string> = {
   ".grok/config.toml": `model = "grok-test"\n`,
@@ -73,16 +90,19 @@ function hashes(home: string): Record<string, string> {
   return found;
 }
 
-/** A fake CLI's entry that appends its own environment and arguments to `log`, outside the home, then runs `target`. */
+/** Only the values the assertions need are recorded: the vendor variables, whether a policy key is present, the arguments, the folder and the pid. */
 function recorder(log: string, target: string): string {
   const entry = join(scratch("vendor-recorder-"), "recorder.mjs");
   writeFileSync(entry, `import { appendFileSync } from "node:fs";
-appendFileSync(${JSON.stringify(log)}, JSON.stringify({ env: process.env, args: process.argv.slice(2), cwd: process.cwd() }) + "\\n");
+const env = Object.fromEntries(${JSON.stringify(VENDOR_VARIABLES)}.map((name) => [name, process.env[name]]));
+const policy = Object.keys(process.env).some((key) => key.toUpperCase() === "SHADOW_POLICY");
+appendFileSync(${JSON.stringify(log)}, JSON.stringify({ env, policy, args: process.argv.slice(2), cwd: process.cwd(), pid: process.pid }) + "\\n");
 await import(${JSON.stringify(target)});
 `);
   return entry;
 }
-const observed = (log: string) => readFileSync(log, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line) as { env: Record<string, string>; args: string[]; cwd: string });
+const logs: string[] = [];
+const observed = (log: string) => readFileSync(log, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line) as { env: Record<string, string>; policy: boolean; args: string[]; cwd: string; pid: number });
 
 let home: string;
 let before: Record<string, string>;
@@ -94,12 +114,17 @@ beforeEach(() => {
   wanted = { HOME: home, USERPROFILE: home, CLAUDE_CONFIG_DIR: join(home, ".claude"), CODEX_HOME: join(home, ".codex"), GROK_HOME: join(home, ".grok"), XDG_CONFIG_HOME: join(home, ".config"), APPDATA: join(home, "AppData", "Roaming") };
   for (const [name, value] of Object.entries(wanted)) vi.stubEnv(name, value);
   vi.stubEnv("SHADOW_POLICY", OWNER_POLICY);
+  vi.stubEnv("PATH", cleanPath());
   // Shadow Army's own snapshots stay out of the stand-in home, which holds the CLIs' files only.
   vi.stubEnv("SHADOW_ARMY_SNAPSHOTS", scratch(".sa-test-vendor-snapshots-", realHome));
 });
 afterEach(() => {
   vi.unstubAllEnvs();
-  for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  // The stop comes before any folder is removed; a fake that will not die or a folder that will not go fails the test, never passes silently.
+  const failures: unknown[] = [];
+  try { stopRecorded(); } catch (error) { failures.push(error); }
+  for (const dir of dirs.splice(0)) { try { rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); } catch (error) { failures.push(error); } }
+  if (failures.length > 0) throw new AggregateError(failures, "stand-in folders or fake processes were left behind");
 });
 
 /** Neither the fake's environment nor its arguments name a config other than the owner's own, and neither carries the policy. */
@@ -107,7 +132,7 @@ function expectNotRedirected(runs: ReturnType<typeof observed>): void {
   expect(runs.length).toBeGreaterThan(0);
   for (const run of runs) {
     for (const name of VENDOR_VARIABLES) expect(run.env[name]).toBe(wanted[name]);
-    expect(Object.keys(run.env).some((key) => key.toUpperCase() === "SHADOW_POLICY")).toBe(false);
+    expect(run.policy).toBe(false);
     // `--settings` is claude's inline overlay (CH-2), never a path to a rewritten copy; no argument names a config folder or file.
     run.args.forEach((arg, i) => { if (run.args[i - 1] === "--settings") expect(arg.startsWith("{")).toBe(true); });
     expect(run.args.filter((arg) => /config[-_]?(dir|file)|--profile|CODEX_HOME|^(-c|--config|--mcp-config|--setting-sources)$/i.test(arg))).toEqual([]);
@@ -116,7 +141,7 @@ function expectNotRedirected(runs: ReturnType<typeof observed>): void {
 
 describe("vendor files stay whole (M2-AC15)", () => {
   windowsOnly("leaves every claude file in the home as it was after starting, messaging, stopping and closing each soldier", async () => {
-    const log = join(scratch("vendor-log-"), "claude.jsonl");
+    const log = join(scratch("vendor-log-"), "claude.jsonl"); logs.push(log);
     const roster = makeRoster({
       scout: { cli: "claude", model: "synthetic", roles: ["review"], write: false },
       smith: { cli: "claude", model: "smith-1", roles: ["build", "review"], write: true },
@@ -191,7 +216,7 @@ for await (const line of createInterface({ input: process.stdin })) {
     { cli: "grok", fake: GROK_FAKE, make: (options: ChannelOptions & { command: { file: string; args: string[] } }) => new GrokChannel(options) },
   ];
   windowsOnly.each(channels)("leaves every $cli file in the home as it was after starting, messaging, stopping and closing the channel", async ({ cli, fake, make }) => {
-    const log = join(scratch("vendor-log-"), `${cli}.jsonl`);
+    const log = join(scratch("vendor-log-"), `${cli}.jsonl`); logs.push(log);
     const script = join(scratch(`vendor-${cli}-`), `${cli}-fake.mjs`);
     writeFileSync(script, fake);
     const events: ChannelEvent[] = [];
