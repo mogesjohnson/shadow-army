@@ -12,7 +12,7 @@ import { ClaudeChannel } from "./claude.js";
 import { CodexChannel } from "./codex.js";
 import { GrokChannel } from "./grok.js";
 import { credential, until } from "./fixture-main.testutil.js";
-import { PostOffice } from "./postOffice.js";
+import { PostOffice, TrustNeeded } from "./postOffice.js";
 import { offices, repos, useOfficeHooks } from "./postOffice.testutil.js";
 import { windowsOnly } from "./windowsOnly.testutil.js";
 
@@ -175,11 +175,15 @@ describe("vendor files stay whole (M2-AC15)", () => {
     const repo = makeRepo(); repos.push(repo);
     const launched: ChannelOptions[] = [];
     const tools: ChannelEvent[] = [];
-    const office = await PostOffice.create({ cwd: repo.dir, credential, roster, channelFactory: (options) => {
+    const office = await PostOffice.create({ cwd: repo.dir, credential, roster, trustHome: scratch(".sa-test-vendor-trust-", realHome), channelFactory: (options) => {
       launched.push(options);
       return new ClaudeChannel({ ...options, onEvent: (event) => { if (event.type === "tool_call") tools.push(event); options.onEvent(event); }, interruptTimeoutMs: 500, command: { file: process.execPath, args: [recorder(log, fakeClaude)] } });
     } });
     offices.push(office);
+    // #225: the first start raises the trust card; the owner's acceptance is given as the trust tests give it, then the soldiers open.
+    const shown = await office.open("scout").then(() => undefined, (error: unknown) => { expect(error).toBeInstanceOf(TrustNeeded); return (error as TrustNeeded).answer.trust; });
+    expect(shown).toBeDefined();
+    await office.trust(shown!.card, shown!.rows.flatMap((row) => row.kind === "file" ? [row.hash!] : []));
     await office.open("scout");
     await office.open("smith", { claims: ["src/a.ts"] });
     for (const key of ["scout", "smith"]) expect((await office.send(key, "hello")).status).toBe("completed");
