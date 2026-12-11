@@ -594,9 +594,13 @@ export class ClaudeChannel implements NativeChannel {
       const values = steps.map(([, step]) => number(step.assistant?.[field]) ?? number(step.stream?.[field]));
       return values.every((value) => value !== undefined) ? values.reduce<number>((total, value) => total + value!, 0) : undefined;
     };
+    // Review 305 C2: a message without cache_creation_input_tokens has an unknown cache write; it is left out of the sum
+    // (its raw step shows the gap) instead of making every other message's cache write unknown.
+    const known = steps.flatMap(([, step]) => { const value = number(step.assistant?.cache_creation_input_tokens) ?? number(step.stream?.cache_creation_input_tokens); return value === undefined ? [] : [value]; });
     const outputs = steps.map(([, step]) => step.outputTokens);
     return {
-      inputTokens: sum("input_tokens"), cachedInputTokens: sum("cache_read_input_tokens"), cacheCreationInputTokens: sum("cache_creation_input_tokens"),
+      inputTokens: sum("input_tokens"), cachedInputTokens: sum("cache_read_input_tokens"),
+      cacheCreationInputTokens: known.length ? known.reduce((total, value) => total + value, 0) : undefined,
       // Assistant output_tokens is a placeholder. If any response lacks a message_delta,
       // the output total stays unknown rather than substituting that placeholder.
       outputTokens: outputs.every((value) => value !== undefined) ? outputs.reduce<number>((total, value) => total + value!, 0) : undefined,
