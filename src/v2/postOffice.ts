@@ -96,6 +96,9 @@ const EMPTY_ROSTER: Roster = { monarch: { default: "" }, soldiers: new Map(), gu
 
 /** Streamed fragments the log holds until their block ends (C1): thinking first, as the CLI streams it. */
 const FRAGMENT_KINDS = ["thinking", "text"] as const;
+/** ARM-7: the policy files Claude Code reads from a soldier's own checkout, gated there as the folder's are (review 294 C1). */
+const CHECKOUT_FILES = [".mcp.json", ".claude/settings.json"] as const satisfies readonly PolicyFile[];
+type CheckoutFile = (typeof CHECKOUT_FILES)[number];
 const frameOf = (event: ChannelEvent): { type?: unknown; event?: { type?: unknown; delta?: unknown } } | undefined =>
   event.type === "raw" && event.data && typeof event.data === "object" ? event.data as { type?: unknown; event?: { type?: unknown; delta?: unknown } } : undefined;
 /** A raw stream delta: its text reaches the log only inside the assembled block. */
@@ -1121,7 +1124,7 @@ export class PostOffice {
     return { ok: true };
   }
 
-  /** The commit a new checkout is made from, fixed once so its `.mcp.json` is checked at that commit (C2). */
+  /** The commit a new checkout is made from, fixed once so its own policy files are checked at that commit (C2). */
   private async headCommit(): Promise<string> {
     const out = await this.officeGit.run(["rev-parse", "--verify", "HEAD^{commit}"], "other");
     const commit = out.stdout.trim();
@@ -1129,37 +1132,49 @@ export class PostOffice {
     return commit;
   }
 
-  /** ARM-7: a session's own `.mcp.json` that no working tree accepted raises the card, named for the soldier. */
-  private mcpCard(key: string, policy: Trusted, bytes: Buffer): TrustNeeded {
-    const status = policy.record?.accepted[".mcp.json"]?.length ? "changed" : "new";
-    return this.raiseCard(policy.record, [{ name: ".mcp.json", status, hash: sha256(bytes) }], policy.files, this.names.get(key) ?? shadowName(key), bytes, policy.policy);
+  /** ARM-7: a session's own `.mcp.json` or `.claude/settings.json` that no working tree accepted raises one card, named for the soldier. */
+  private checkoutCard(key: string, policy: Trusted, found: { name: CheckoutFile; bytes: Buffer }[]): void {
+    const untrusted = found.filter(({ name, bytes }) => !isAccepted(policy.record, name, sha256(bytes)));
+    if (untrusted.length === 0) return;
+    const rows = untrusted.map(({ name, bytes }): Untrusted => ({ name, status: policy.record?.accepted[name]?.length ? "changed" : "new", hash: sha256(bytes) }));
+    const mcp = untrusted.find(({ name }) => name === ".mcp.json")?.bytes;
+    throw this.raiseCard(policy.record, rows, policy.files, this.names.get(key) ?? shadowName(key), mcp, policy.policy);
   }
 
   /**
-   * C2 (ARM-7, WSP-11): the `.mcp.json` a checkout of `commit` will hold, read by harness git with checkout's own
-   * conversions before the checkout is made. One no working tree accepted raises the card, and nothing is made.
+   * C2 (ARM-7, WSP-11): the `.mcp.json` and `.claude/settings.json` a checkout of `commit` will hold, read by harness git
+   * with checkout's own conversions before the checkout is made. One no working tree accepted raises the card, and
+   * nothing is made. Review 294 C1: `claude -p` runs a committed settings file's hooks with no prompt, as it starts
+   * a committed `.mcp.json`'s servers. Only a file entry counts: a folder or submodule at the path is read as nothing.
    */
-  private async checkoutMcp(key: string, policy: Trusted, commit: string): Promise<void> {
-    const listed = await this.officeGit.run(["ls-tree", "--name-only", commit, ".mcp.json"], "other");
-    if (listed.code !== 0) throw new Error(`the checkout's .mcp.json can't be read, so nothing was started: ${listed.stderr.trim()}`);
-    if (!listed.stdout.trim()) return;
-    // F4: the commit's own attributes decide the conversions, never the folder's uncommitted `.gitattributes`; `commit` is a full ID (headCommit).
-    // Review 241 C3: git before 2.41 has no `--attr-source` and fails closed, saying which git is needed instead of its usage text.
-    const out = await this.officeGit.run([`--attr-source=${commit}`, "cat-file", "--filters", `${commit}:.mcp.json`], "other");
-    if (out.code === 129 && /unknown option:?\s+--attr-source/.test(out.stderr)) throw new Error(`the checkout's .mcp.json can't be read, so nothing was started: this git is older than ${MIN_GIT_ATTR_SOURCE}, the first to read a file by the commit's own attributes (--attr-source); update git`);
-    if (out.code !== 0) throw new Error(`the checkout's .mcp.json can't be read, so nothing was started: ${out.stderr.trim()}`);
-    const bytes = out.bytes ?? Buffer.from(out.stdout, "utf8");
-    if (!isAccepted(policy.record, ".mcp.json", sha256(bytes))) throw this.mcpCard(key, policy, bytes);
+  private async checkoutFiles(key: string, policy: Trusted, commit: string): Promise<void> {
+    const found: { name: CheckoutFile; bytes: Buffer }[] = [];
+    for (const name of CHECKOUT_FILES) {
+      const listed = await this.officeGit.run(["ls-tree", commit, "--", name], "other");
+      if (listed.code !== 0) throw new Error(`the checkout's ${name} can't be read, so nothing was started: ${listed.stderr.trim()}`);
+      if (!listed.stdout.split("\n").some((line) => /^\d+ blob [0-9a-f]+\t/.test(line) && line.slice(line.indexOf("\t") + 1) === name)) continue;
+      // F4: the commit's own attributes decide the conversions, never the folder's uncommitted `.gitattributes`; `commit` is a full ID (headCommit).
+      // Review 241 C3: git before 2.41 has no `--attr-source` and fails closed, saying which git is needed instead of its usage text.
+      const out = await this.officeGit.run([`--attr-source=${commit}`, "cat-file", "--filters", `${commit}:${name}`], "other");
+      if (out.code === 129 && /unknown option:?\s+--attr-source/.test(out.stderr)) throw new Error(`the checkout's ${name} can't be read, so nothing was started: this git is older than ${MIN_GIT_ATTR_SOURCE}, the first to read a file by the commit's own attributes (--attr-source); update git`);
+      if (out.code !== 0) throw new Error(`the checkout's ${name} can't be read, so nothing was started: ${out.stderr.trim()}`);
+      found.push({ name, bytes: out.bytes ?? Buffer.from(out.stdout, "utf8") });
+    }
+    this.checkoutCard(key, policy, found);
   }
 
-  /** C2: the made checkout's `.mcp.json`, read once just before its CLI starts there: only accepted bytes, or none, go on. */
-  private async checkedMcp(key: string, policy: Trusted, cwd: string): Promise<void> {
-    let bytes: Buffer;
-    try { bytes = await readFile(join(cwd, ".mcp.json")); } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
-      throw error;
+  /** C2: the made checkout's own files, read once just before its CLI starts there: only accepted bytes, or none, go on. */
+  private async checkedFiles(key: string, policy: Trusted, cwd: string): Promise<void> {
+    const found: { name: CheckoutFile; bytes: Buffer }[] = [];
+    for (const name of CHECKOUT_FILES) {
+      try { found.push({ name, bytes: await readFile(join(cwd, name)) }); } catch (error) {
+        // Claude Code reads nothing at a missing path, under a `.claude` that is a file, or at a folder.
+        const code = (error as NodeJS.ErrnoException).code;
+        if (code === "ENOENT" || code === "ENOTDIR" || code === "EISDIR") continue;
+        throw error;
+      }
     }
-    if (!isAccepted(policy.record, ".mcp.json", sha256(bytes))) throw this.mcpCard(key, policy, bytes);
+    this.checkoutCard(key, policy, found);
   }
 
   /** `army` for the owner's own use (ARM-7): it passes the gate first, so an untrusted folder answers with the card. */
@@ -1261,9 +1276,9 @@ export class PostOffice {
     }
     // Bad or overlapping claims throw here, naming the holder, before any process starts (WSP-2).
     // WSP-10: the worktree is made by harness git under the hold, and its identity is recorded as it is made.
-    // C2: the checkout's `.mcp.json` is checked before it is made, at the commit it will be made from.
+    // C2: the checkout's `.mcp.json` and `.claude/settings.json` are checked before it is made, at the commit it will be made from.
     const base = await this.headCommit();
-    await this.checkoutMcp(key, policy, base);
+    await this.checkoutFiles(key, policy, base);
     const ws = claims?.length ? await openWriteSession({ cwd: this.root, soldier: key, claims, ttlMs: WRITE_LEASE_MS, git: this.sessionGit(), baseRef: base }) : undefined;
     const id = `session-${randomUUID()}`;
     let snapshot: Snapshot | undefined, tree: TreeRecord | undefined;
@@ -1280,7 +1295,7 @@ export class PostOffice {
       // WSP-11: a soldier whose snapshot can't be made does not start, and never runs in the folder itself.
       if (!ws && !this.snapshots.ok) throw new Error(`${key} can't start: ${this.snapshots.reason}`);
       if (!ws && this.snapshots.ok) { await this.unheld(); snapshot = await this.openRecorded(this.snapshots.root, id, base); }
-      await this.checkedMcp(key, policy, ws ? ws.cwd : snapshot!.path);
+      await this.checkedFiles(key, policy, ws ? ws.cwd : snapshot!.path);
     } catch (error) {
       if (snapshot) await this.dropSnapshot(snapshot);
       if (!this.keepsTree(id)) await tree?.remove().catch(() => {}); await ws?.release(); throw error;
@@ -1828,15 +1843,15 @@ export class PostOffice {
     if (session.write && !(await this.renewLease(session))) throw new Error("the claims lease was lost, so the files may have changed hands; reconnect to start fresh");
     session.spec = spec!;
     session.instructions = buildStandingInstructions(policy.roster, spec!, { readOnly: !session.write, names: policy.names });
-    if (session.write) await this.checkedMcp(key, policy, session.cwd);
+    if (session.write) await this.checkedFiles(key, policy, session.cwd);
     else {
       if (!this.snapshots.ok) throw new Error(`${key} can't start: ${this.snapshots.reason}`);
       const base = await this.headCommit();
-      await this.checkoutMcp(key, policy, base);
+      await this.checkoutFiles(key, policy, base);
       await this.unheld();
       session.snapshot = await this.openRecorded(this.snapshots.root, `${session.id}-r${session.restarts}`, base);
       session.cwd = session.snapshot.path;
-      try { await this.checkedMcp(key, policy, session.cwd); } catch (error) {
+      try { await this.checkedFiles(key, policy, session.cwd); } catch (error) {
         if (await this.dropSnapshot(session.snapshot, session)) session.snapshot = undefined;
         throw error;
       }
