@@ -29,6 +29,23 @@ describe("the context meter (SES-2, SES-3, M4-AC1)", () => {
     expect(meterOf([agyUsageEvent(response), agyUsageEvent(checkpoint)]).contextTokens).toBe(18_415);
   });
 
+  it("keeps agy's last reading when cacheReadTokens is missing or malformed", () => {
+    const full = { type: "agent_response", status: "DONE", inputTokens: 18_415, cacheReadTokens: 0 };
+    const partial = { type: "agent_response", status: "DONE", inputTokens: 10_302 };
+    const bad = { type: "agent_response", status: "DONE", inputTokens: 10_302, cacheReadTokens: "8113" as unknown as number };
+    expect(agyContextTokens(partial)).toBeUndefined();
+    expect(agyContextTokens(bad)).toBeUndefined();
+    expect(meterOf([agyUsageEvent(full), agyUsageEvent(partial), agyUsageEvent(bad)]).contextTokens).toBe(18_415);
+  });
+
+  it("keeps agy ACP's usage_update.used (17,454 of 1,048,576) after a prompt-result turn usage", () => {
+    const acp = usage({ scope: "main", contextTokens: 17_454, contextWindow: 1_048_576, raw: { used: 17_454, size: 1_048_576 } });
+    const turn = usage({ scope: "turn", raw: { inputTokens: 900, outputTokens: 40 } });
+    const meter = meterOf([acp, turn]);
+    expect(meter.contextTokens).toBe(17_454);
+    expect(meter.contextWindow).toBe(1_048_576);
+  });
+
   it("ignores an agy agent_response step that has not reached DONE", () => {
     expect(agyContextTokens({ type: "agent_response", status: "RUNNING", inputTokens: 5 })).toBeUndefined();
   });
