@@ -9,6 +9,13 @@ describe("the trust card's rows, as `sa live` and the mod share them (F9)", () =
     expect([...TRUST_FILE_NAMES].sort()).toEqual([...POLICY_FILES].sort());
   });
 
+  it("takes Claude Code's project settings rows by their exact `/` names, and no look-alike (#240)", () => {
+    const row = (name: string) => ({ kind: "file", name, state: "new", hash: A });
+    for (const name of [".claude/settings.json", ".claude/settings.local.json"]) expect(isTrustRow(row(name)), name).toBe(true);
+    for (const name of [".claude\\settings.json", ".claude/settings.json.bak", "claude/settings.json", ".claude/settings", "settings.json"]) expect(isTrustRow(row(name)), name).toBe(false);
+    expect(isTrustRow({ kind: "file", name: ".claude/settings.local.json", state: "gone", hash: "" })).toBe(true);
+  });
+
   it("gives a gone row the last trusted hash or none, and every other file row a full hash", () => {
     const file = (state: string, hash: unknown) => ({ kind: "file", name: "rules.md", state, hash });
     for (const [state, hash, ok] of [

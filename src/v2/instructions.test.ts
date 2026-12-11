@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { makeRoster, shippedRoster } from "../core/roster.testutil.js";
 import { buildStandingInstructions, estimateInstructionTokens, InstructionsTooLargeError, MAX_INSTRUCTION_TOKENS, shadowName } from "./instructions.js";
+import { DEFAULT_HANDOFF_LINE } from "./meter.js";
 
 describe("standing instructions", () => {
   it("includes the actual team, hard rules, full shared and soldier rules, report and handoff", () => {
@@ -19,7 +20,8 @@ describe("standing instructions", () => {
       expect(text).not.toContain("Tank (");
       expect(text).toContain("at most five lines of at most 120 characters each");
       expect(text).toContain("When asked for a handoff, reply under these headings: working on, done, decided, files, open");
-      expect(text).toContain("200,000 context tokens");
+      expect(text).toContain("At 180,000 context tokens, write one unasked.");
+      expect(DEFAULT_HANDOFF_LINE).toBe(180_000);
       expect(text).toContain("working on, done, decided, files, open");
       expect(estimateInstructionTokens(text)).toBeLessThan(MAX_INSTRUCTION_TOKENS);
     }

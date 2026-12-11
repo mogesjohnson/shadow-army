@@ -24,7 +24,7 @@ A personal CLI that commands other AI coding CLIs as a disciplined army.
 
 </div>
 
-> **v1 is legacy.** This README describes v1, the `sa` CLI that starts a new process for every message. Shadow Army is moving to a Claude-first design: your Claude Code session is the Monarch, and every soldier is a live session of its own CLI. See [docs/claude-first.md](docs/claude-first.md) and #63. v1 is frozen at the `v1.0.0` tag.
+> **v1 is legacy.** Much of this README describes v1's design, the `sa` CLI that started a new process for every message. v1's commands are removed from `main`; see [Using it now](#using-it-now). Shadow Army is moving to a Claude-first design: your Claude Code session is the Monarch, and every soldier is a live session of its own CLI. See [docs/claude-first.md](docs/claude-first.md) and #63. v1 is frozen at the `v1.0.0` tag.
 
 For an optional native TypeScript 7 language server in a Claude Code session, see [the plugin setup](plugins/typescript7-lsp/README.md). This is a standalone plugin; v2 soldier attachment remains planned.
 
@@ -53,7 +53,7 @@ It is modeled on how Grok Bots work: a *chief of staff* bot delegates to special
 | Codex (gpt6.1-sol) | `codex` | Work-horse: builds features |
 | Claude (Opus 5.5) | `claude` | Second orchestrator, reviewer, high-effort work-horse |
 | Claude (Sonnet 5.5) | `claude` | Work-horse |
-| Grok Build | `grok` | Work-horse: builds features. **Never reviews.** |
+| Grok Build | `grok` | Work-horse: builds features. **Never reviews.** grok: untested (no subscription, 2026-12-10): built and tested against fakes only; live runs and recordings are not possible. |
 | Antigravity | `agy` | Research and testing only. **No coding** for now. |
 
 Routing is driven by [`orchestratorDelegate.md`](./orchestratorDelegate.md), which tells the monarch where each soldier excels and where it falls short. The hard rules (Grok never reviews, `agy` never writes) are enforced in code, not just suggested.
@@ -88,61 +88,23 @@ The shipped config runs codex-sol, grok and agy at `full`, and claude-opus and c
 
 Rules in a brief are instructions; the guard and the claim audit are what is enforced. Actions outside the repository (other folders, the network) are only contained by running Shadow Army in a container or VM, which is what the vendors recommend for their unrestricted modes.
 
-## The chat
+## Using it now
 
-In a terminal, `sa` (or `shadow`) on its own clears the screen and its scrollback, like `cls`, and opens a chat session in the style of Claude Code:
-
-- **The screen:** the banner, a welcome box with the folder and the Monarch, a prompt box at the bottom, and a status line with the mode, branch, ready soldiers and each soldier's tokens this session.
-- **A goal:** type it and press Enter. First you choose the Monarch's effort: the box names the Monarch and its model and highlights a suggestion, low for a short question and high for anything else. ←/→ or 1-4 change it, Enter starts, and Esc cancels. The Monarch then plans at that effort, and the plan appears in the chat with each task's effort. In auto mode the suggestion is used without asking, and a dim line says so.
-- **Running it:** what happens next depends on the mode. In ask mode, the plan box lists each task with its soldier, model and suggested effort, high for reviews and hard builds and medium otherwise. ↑/↓ move to a task, and ←/→ change its effort. Approve with `y`/Enter, and the live dashboard plays in the session. When the run ends, the dashboard's last frame and the report stay in the transcript, and the changes are in your folder as uncommitted edits (see "Where the work ends up" below). The report lists each soldier's effort and tokens in and out.
-- **A question:** a goal that is only a question the Monarch can answer by reading the repository gets no soldiers. The Monarch plans zero tasks and its answer appears in the chat, followed by a dim "answered by ... at <effort> effort; no soldiers were needed" line and the tokens it used. The answer counts as an earlier turn, so a follow-up can build on it.
-- **Your changes:** `/diff` shows your folder's uncommitted changes, `git status --short` and then `git diff`, so the files a run applied show up too, new ones included. It runs git itself, so it is instant and free: no Monarch, no soldiers. Long output is cut at about 400 lines, with a line saying how many more there are and to run `git diff` for them all.
-- **Follow-ups:** a later goal can build on earlier ones ("now add tests for it"). The Monarch is told this session's earlier goals and how each ended, including which files were applied to your folder: only those reports, never a soldier's transcript.
-- **Slash commands:** `/help`, `/plan <goal>`, `/mode`, `/army`, `/summon <soldier> <task>`, `/route <role>`, `/vault`, `/locks`, `/worktrees`, `/diff`, `/clear`, `/exit`. Typing `/` opens a menu; Tab completes.
-- **Keys:**
-  - Shift+Tab cycles the mode: ask before running, run without asking, plan only.
-  - Up/Down recall earlier inputs.
-  - Esc clears the input.
-  - Ctrl+C clears the input; pressed twice on an empty prompt, it exits. During a run, the soldiers stop with it.
-
-`sa --plain`, or a `sa` whose input or output is not a terminal, prints the banner instead.
-
-## Planned commands
+`main` carries one public command, `sa live`:
 
 ```bash
-sa                          # the chat (in a terminal); the banner otherwise
-sa army                     # detect soldiers, show health and models
-sa summon <soldier> "<task>"  # one-off dispatch (read-only)
-sa summon <soldier> --write --claim "src/**" "<task>"
-                            # writes, in its own worktree and branch, only inside its claims;
-                            # the result is then applied to your folder, uncommitted
-sa route --role <role>      # preview who may take a task, ranked, with reasons
-sa run "<goal>"             # the Monarch plans, soldiers build in parallel, and the work is
-                            # applied to your folder, uncommitted, for you to review and commit;
-                            # asks first
-sa run --plan-only "<goal>" # just show the plan and who would do what
-sa vault                    # inspect shared notes and runs
-sa locks                    # which soldier holds which files
-sa worktrees                # soldier worktrees and their branches
-sa formation <name>         # run a saved formation
-sa adapter new <name>       # scaffold a new soldier adapter
+sa live <soldier>                  # open a persistent Claude soldier in a private read-only worktree
+sa live <soldier> "<task>"         # send one task and print its result
+sa live <soldier> "<task>" --json  # the same, machine-readable on stdout
+sa live --help                     # its options (--cwd <dir> picks the repository)
+sa --help                          # the commands
 ```
 
-### Where the work ends up
+`sa` on its own prints the help. `sa live` starts the repository's local post office when it is needed; the `post-office` command it runs is internal and hidden from the help. `--plain` is still accepted so older scripts keep working, but it changes nothing: all output is plain text.
 
-Soldiers never edit your folder while they work. Each works in its own worktree and branch, and `sa run` merges their branches into one branch, `shadow/run/<id>`. When the run is over, that branch's changes are applied to your folder as ordinary **uncommitted** edits. New files are marked intent-to-add, so `git status` and `git diff` show everything. Nothing is committed for you. The report lists the files and the commands to:
+From a Claude Code session, the mod in [`plugins/shadow-army`](plugins/shadow-army/README.md) adds `/send <soldier> --claim <path-or-glob> <brief>`: it sends one brief to a claude soldier and shows the result as a card in the transcript.
 
-- review them (`git diff`)
-- keep them (`git add -- <files> && git commit`)
-- undo them (`git restore --source=HEAD --staged --worktree -- <files>`)
-
-The branch stays as a backup.
-
-Your own work is never overwritten. If you have uncommitted changes to a file the run also changed, or your folder has moved on so the changes no longer apply, nothing is applied. The report then says why and shows how to take the branch with `git merge` instead. `--no-apply` leaves the work only on the branch, as before. `sa summon --write` works the same way for its soldier's branch.
-
-### Live screens
-
-In a terminal, `sa run` shows a live dashboard once you approve the plan. It shows every task with its soldier, a status word (waiting, running, done, failed, refused, conflict, skipped), time taken, progress, reported cost, and the latest activity. The final report prints when the run is over. While a soldier works, `sa summon` shows one live line. `sa --plain <command>` (or `<command> --plain`) prints plain lines instead. Plain output is also used automatically when stdout is not a terminal, and with `--json`.
+**v1 (legacy).** v1's chat (`sa` in a terminal), `sa run` with its live dashboard and apply step, `summon`, `army`, `route`, `vault`, `locks` and `worktrees` are removed from `main`. They live on branch `legacy/v1` and tag `v1.0.0`, whose README documents them.
 
 ## Tech
 
@@ -150,9 +112,9 @@ TypeScript on Node, with [Ink](https://github.com/vadimdemedes/ink) (Yoga flexbo
 
 **Requirements:** Node, and git 2.41 or newer (Shadow Army 2.0 checks it when the post office starts and stops with one line if git is older).
 
-## Roadmap
+## Roadmap (v1, legacy)
 
-Built one feature at a time, each as its own issue and pull request:
+v1's roadmap, kept for history: its commands are removed from `main` (see branch `legacy/v1`), and v2's work is tracked in #63. v1 was built one feature at a time, each as its own issue and pull request:
 
 - [ ] **F1** Scaffold and banner
 - [ ] **F2** Adapter interface and the four adapters (`sa army`)

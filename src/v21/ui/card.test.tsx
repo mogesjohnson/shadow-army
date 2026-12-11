@@ -31,7 +31,7 @@ const WORK_144: Record<string, string[]> = {
   ],
   beru: [
     "┏━ Beru · build ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓",
-    "┃ ! waiting on you                      grok ┃",
+    "┃ ! waiting on you            grok: untested ┃",
     "┃ asks: Run this command?                    ┃",
     "┃ 1-3 answer in the card                     ┃",
     "┃ ▓▓▓░░░░░░░ 64k/200k handoff                ┃",
@@ -87,7 +87,7 @@ const NEEDS_110: Record<string, string[]> = {
   ],
   beru: [
     "┏━  ▶ Beru  ━━━━━━━━━━━━━━━━━━━━━━┓",
-    "┃ ! waiting on you           grok ┃",
+    "┃ ! waiting on you grok: untested ┃",
     "┃ build · asks: Run this command? ┃",
     "┃ 1-3 answer in the card          ┃",
     "┃ ▓▓▓░░░░░░░ 64k/200k handoff     ┃",
@@ -161,8 +161,8 @@ describe("v2.1 War Table cards", () => {
   it("narrows to three across 80 columns (the 80x24 frame draws no cards): every row stays 25 cells", () => {
     for (const s of ROSTER) {
       const rows = ink(s, WORK[s.id], { width: 25, notch: "bottom" });
-      // A waiting card grows to keep its question and keys whole; the others stay seven rows.
-      expect(rows).toHaveLength(s.id === "beru" ? 9 : 7);
+      // A waiting card grows to keep its question and keys whole (a grok one also carries its whole label on a row of its own, as the state line is too short); the others stay seven rows.
+      expect(rows).toHaveLength(s.id === "beru" ? 10 : 7);
       for (const row of rows) expect(cells(row), row).toBe(25);
     }
     expect(text(who("beru"), WORK.beru, { width: 25 }).slice(1, 5))

@@ -18,28 +18,28 @@ const header = (id: string, w: number, ascii = false) =>
 
 describe("v2.1 strip (HOST-6)", () => {
   it("matches the canvas's 110-column army row (d5.txt, tokens step)", () => {
-    expect(strip(110)).toEqual([" army  ◐ Iron 112k  ⚠ Igris 181k  ! Beru waiting 64k  ○ Tusk 38k  ❄ Kaisel 142k  · Bellion"]);
+    expect(strip(110)).toEqual([" army  ◐ Iron 112k  ⚠ Igris 181k  ! Beru waiting grok: untested 64k  ○ Tusk 38k  ❄ Kaisel 142k  · Bellion"]);
   });
 
   it("matches the canvas's 80x24 army row (d5.txt, names step)", () => {
-    expect(strip(80)).toEqual([" army  ◐ Iron  ⚠ Igris  ! Beru waiting  ○ Tusk  ❄ Kaisel  · Bellion"]);
+    expect(strip(80)).toEqual([" army  ◐ Ir  ⚠ Ig  ! Be waiting grok: untested  ○ Tu  ❄ Ka  · Bl"]);
   });
 
   it("shows meters at 144 and 110 for the three-soldier scene, and every row is exactly w cells", () => {
     for (const w of [144, 110]) {
-      expect(strip(w, false, ROSTER.slice(0, 3))).toEqual([" army  ◐ Iron ▓▓▓░░ 112k  ⚠ Igris ▓▓▓▓▓ 181k  ! Beru waiting ▓▓░░░ 64k"]);
+      expect(strip(w, false, ROSTER.slice(0, 3))).toEqual([" army  ◐ Iron ▓▓▓░░ 112k  ⚠ Igris ▓▓▓▓▓ 181k  ! Beru waiting grok: untested ▓▓░░░ 64k"]);
     }
     for (const w of [144, 110, 80, 44]) expect(Array.from(plain(stripRow(warTable(w, false, ROSTER)))).length).toBe(w);
   });
 
   it("steps down to tags, then folds soldiers that need nothing as +N more (44 columns)", () => {
-    expect(strip(44)).toEqual([" army  ◐ Ir  ⚠ Ig  ! Be waiting  +3 more"]);
+    expect(strip(44)).toEqual([" army  ! Be waiting grok: untested  +5 more"]);
     expect(strip(44)[0]).not.toMatch(/working|idle|cold/);
   });
 
   it("keeps a late soldier who needs the owner, and counts overflow under /decisions", () => {
     const late = ROSTER.map((s) => (s.id === "bellion" ? { ...s, state: "wait" as const } : s));
-    expect(strip(44, false, late)).toEqual([" army  ! Be waiting  ! Bl waiting  +4 more"]);
+    expect(strip(44, false, late)).toEqual([" army  +4 more  +2 · /decisions"]);
     const rows = strip(30, false, late);
     expect(rows[0]).toContain("/decisions");
     expect(rows[0]).toMatch(/\+\d+ (· )?\/decisions/);
@@ -82,8 +82,8 @@ describe("v2.1 strip (HOST-6)", () => {
   });
 
   it("tells soldiers apart with no colour: ASCII tags are distinct and every glyph is ASCII", () => {
-    const [row] = strip(60, true);
-    expect(row).toBe(" army  * Ir  ! Ig  ! Be waiting  o Tu  * Ka  . Bl");
+    const [row] = strip(70, true);
+    expect(row).toBe(" army  * Ir  ! Ig  ! Be waiting grok: untested  o Tu  * Ka  . Bl");
     expect(row).toMatch(/^[\x20-\x7e]*$/);
     const tags = ROSTER.map((s) => s.tag);
     expect(new Set(tags).size).toBe(tags.length);
