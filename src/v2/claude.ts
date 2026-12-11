@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 import type { Readable } from "node:stream";
 import { StringDecoder } from "node:string_decoder";
+import { CANNOT_LIST } from "./channel.js";
 import type { ChannelEvent, ChannelOptions, ModelUsage, NativeChannel, NativeError, RetryNotice, SessionService, TurnResult, TurnUsage } from "./channel.js";
 import type { Identity } from "./contain/trees.js";
 import { redact } from "./logs.js";
@@ -411,7 +412,7 @@ export class ClaudeChannel implements NativeChannel {
   async list(): Promise<TreeListing> {
     const managed = await this.process.catch(() => undefined);
     if (!managed) return { status: "incomplete", reason: "the Claude process did not start", lastVerified: [] };
-    if (!managed.list) return { status: "incomplete", reason: "this platform's containment driver cannot list its tree", lastVerified: [] };
+    if (!managed.list) return { status: "incomplete", reason: CANNOT_LIST, lastVerified: [] };
     const listing = await managed.list();
     return Array.isArray(listing) ? { status: "listed", processes: listing.map(({ pid, startTime }) => ({ pid, startTime })) } : listing;
   }

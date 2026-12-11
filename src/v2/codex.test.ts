@@ -2,7 +2,7 @@ import { tmpdir } from "node:os";
 import { PassThrough } from "node:stream";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import * as managedProcesses from "./processTree.js";
-import type { ChannelEvent, NativeError, TurnUsage } from "./channel.js";
+import { CANNOT_LIST, type ChannelEvent, type NativeError, type TurnUsage } from "./channel.js";
 import { CodexChannel, codexNativeError, codexThreadAccess, codexTurnShare, MAX_BAD_LINES_IN_A_ROW, type CodexChannelOptions } from "./codex.js";
 
 /**
@@ -117,6 +117,11 @@ describe("codex app-server channel (CH-3)", () => {
     expect(ofType(fake.events, "text")).toEqual(["Hel", "lo", "Done."]);
     expect(ofType(fake.events, "tool_call")).toEqual([expect.objectContaining({ id: "exec-1" })]);
     expect(ofType(fake.events, "tool_result")).toEqual([expect.objectContaining({ exitCode: 0 })]);
+  });
+
+  it("reports an incomplete listing with the shared reason where the driver can't list", async () => {
+    const fake = fakeServer();
+    expect(await fake.channel.list()).toEqual({ status: "incomplete", reason: CANNOT_LIST, lastVerified: [] });
   });
 });
 

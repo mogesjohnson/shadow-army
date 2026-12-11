@@ -6,7 +6,7 @@ import { PassThrough } from "node:stream";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { windowsOnly } from "./windowsOnly.testutil.js";
 import * as managedProcesses from "./processTree.js";
-import type { ChannelEvent, NativeError, TurnUsage } from "./channel.js";
+import { CANNOT_LIST, type ChannelEvent, type NativeError, type TurnUsage } from "./channel.js";
 import { ClaudeChannel, claudeChannelArgs, claudeVersionProblem, OLDEST_CLAUDE, resolveClaudeLaunch, VERSION_TIMEOUT_MS } from "./claude.js";
 
 // A pass-through wrapper, so one test can fail the instruction file's write after its folder was made (#111 C18).
@@ -1315,7 +1315,7 @@ describe("the Claude channel's tree (PO-9, PO-11)", () => {
     });
     const channel = new ClaudeChannel({ cwd: tmpdir(), model: "synthetic", instructions: "", onEvent: () => {}, command: { file: process.execPath } });
     channels.push(channel);
-    expect(await channel.list()).toEqual({ status: "incomplete", reason: expect.stringContaining("cannot list"), lastVerified: [] });
+    expect(await channel.list()).toEqual({ status: "incomplete", reason: CANNOT_LIST, lastVerified: [] });
     injected.mockRestore(); // After list(): the version probe and the session spawn have both used their mocks.
     expect(channel.guardian).toBeUndefined();
   });
