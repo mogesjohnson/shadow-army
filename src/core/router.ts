@@ -49,7 +49,7 @@ export function route(
   roster: Roster,
   getAdapter: (cli: string) => Adapter | undefined,
   profile: TaskProfile,
-  /** Whether a CLI is installed. Defaults to "yes"; `sa run` passes what detection found. */
+  /** Whether a CLI is installed. Defaults to "yes"; a caller may pass what CLI detection found. */
   isInstalled: (cli: string) => boolean = () => true,
 ): RouteResult {
   const difficulty = profile.difficulty ?? "routine";

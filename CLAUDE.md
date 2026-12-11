@@ -9,7 +9,7 @@ npm install
 npm run build          # tsc -> dist/
 npx tsc --noEmit
 npm test               # vitest
-node dist/cli.js army  # run the built CLI (or `sa` after `npm link`)
+node dist/cli.js --help # run the built CLI (or `sa` after `npm link`)
 ```
 
 ## Commits

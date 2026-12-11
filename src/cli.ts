@@ -14,7 +14,7 @@ program
   .description("Shadow Army: command other AI CLIs as an army with isolated context")
   .version(pkg.version)
   .configureHelp({ showGlobalOptions: true })
-  .option("--plain", "plain text output, no banner art or live screens (automatic when not a TTY)");
+  .option("--plain", "accepted for compatibility; has no effect, output is always plain text");
 
 registerLiveCommand(program);
 
