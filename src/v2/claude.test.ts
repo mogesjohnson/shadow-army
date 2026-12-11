@@ -81,6 +81,20 @@ afterEach(async () => {
 });
 
 describe("native persistent Claude channel (synthetic protocol; no provider calls)", () => {
+  it("keeps the other messages' cache-write sum when one message lacks the field (review 305 C2)", async () => {
+    const { channel, emit, send } = await s6Protocol();
+    const { pending, id } = await send();
+    emit({ type: "assistant", parent_tool_use_id: null, message: { id: "with-write", usage: { input_tokens: 20, cache_creation_input_tokens: 3, cache_read_input_tokens: 7, output_tokens: 1 } } });
+    emit({ type: "assistant", parent_tool_use_id: null, message: { id: "no-write", usage: { input_tokens: 30, cache_read_input_tokens: 9, output_tokens: 1 } } });
+    emit({ type: "assistant", parent_tool_use_id: null, message: { id: "also-write", usage: { input_tokens: 5, cache_creation_input_tokens: 4, cache_read_input_tokens: 1, output_tokens: 1 } } });
+    await channel.interrupt();
+    emit(interruptedResult(id));
+    const usage = (await pending).usage;
+    expect(usage).toMatchObject({ inputTokens: 55, cachedInputTokens: 17, cacheCreationInputTokens: 7, cacheCreationPartial: true });
+    const steps = usage?.raw.mainMessages as { messageId: string; assistant?: Record<string, unknown> }[];
+    expect(steps.find((step) => step.messageId === "no-write")?.assistant?.cache_creation_input_tokens).toBeUndefined();
+  });
+
   it("recovers only this stopped turn's main provider usage, deduplicates response ids and retains zero terminal evidence", async () => {
     const { channel, events, emit, send } = await s6Protocol();
     const first = await send("earlier completed turn");
@@ -202,6 +216,18 @@ describe("native persistent Claude channel (synthetic protocol; no provider call
     expect(await turn("then", 0.012)).toBeCloseTo(0.01);
   });
 
+  it("flags a known-subtotal cache write after a zero total (review 306 C2)", async () => {
+    const { emit, send } = await s6Protocol();
+    const free = await send("zero cost");
+    emit({ type: "result", subtype: "success", user_message_uuid: free.id, result: "ok", usage: { input_tokens: 5, output_tokens: 2 }, total_cost_usd: 0 });
+    await free.pending;
+    const after = await send("after zero");
+    emit({ type: "assistant", parent_tool_use_id: null, message: { id: "after-a", usage: { input_tokens: 4, cache_creation_input_tokens: 20, output_tokens: 1 } } });
+    emit({ type: "assistant", parent_tool_use_id: null, message: { id: "after-b", usage: { input_tokens: 3, output_tokens: 1 } } });
+    emit({ type: "result", subtype: "success", user_message_uuid: after.id, result: "ok", usage: { input_tokens: 6, output_tokens: 2 }, total_cost_usd: 0.4 });
+    expect((await after.pending).usage).toMatchObject({ inputTokens: 7, cacheCreationInputTokens: 20, cacheCreationPartial: true, outputTokens: 2 });
+  });
+
   it("never takes a zero total as a baseline: the next result reports no cost and becomes the baseline", async () => {
     const { emit, send } = await s6Protocol();
     const first = await send("first");
@@ -220,6 +246,7 @@ describe("native persistent Claude channel (synthetic protocol; no provider call
     const next = (await after.pending).usage;
     expect(next?.costUsd).toBeUndefined();
     expect(next).toMatchObject({ inputTokens: 7, cachedInputTokens: 3, cacheCreationInputTokens: 25, outputTokens: 2 });
+    expect(next?.cacheCreationPartial).toBeUndefined();
     expect(next?.raw.models).toBeUndefined();
     const later = await send("later");
     emit({ type: "result", subtype: "success", user_message_uuid: later.id, result: "ok", usage: { input_tokens: 6, output_tokens: 2 }, total_cost_usd: 0.45 });

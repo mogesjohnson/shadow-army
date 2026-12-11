@@ -23,6 +23,8 @@ export interface TurnUsage {
   cachedInputTokens?: number;
   /** Input written to the cache, where the CLI counts it apart from `inputTokens` (claude's `cache_creation_input_tokens`). */
   cacheCreationInputTokens?: number;
+  /** True when some messages lacked a cache write: `cacheCreationInputTokens` is then only the known subtotal (CH-2). */
+  cacheCreationPartial?: true;
   outputTokens?: number;
   costUsd?: number;
   costSource?: "native_cli_estimate";
