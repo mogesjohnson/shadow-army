@@ -17,6 +17,8 @@ import { beginTurn, discardWrites, findWrites, FOLDER_FILE, openSnapshot, realis
 import { platformInspect } from "./winAcl.js";
 import type { ChannelEvent, ChannelFactory, NativeChannel, RetryNotice, TurnResult, WriteOutcome } from "./channel.js";
 import { ClaudeChannel } from "./claude.js";
+import { CodexChannel } from "./codex.js";
+import { GrokChannel } from "./grok.js";
 import { buildStandingInstructions, InstructionsTooLargeError, MAX_INSTRUCTION_TOKENS } from "./instructions.js";
 import { redact, REDACTED, SessionLogs } from "./logs.js";
 import { compareStart, containmentFailedMessage, DownSoldiers, holdGuardOpen, parseTreeLine, readTrees, stillRunning, TreeRecord, treesDir, windowsIdentity, type Identity, type Leftover, type ProcessOps } from "./contain/trees.js";
@@ -63,13 +65,18 @@ export function rosterFromFiles(files: readonly PolicyFileRead[]): { roster: Ros
   }
   const delegate = parseDelegateV2(text("orchestratorDelegate.md"));
   const roster = buildRoster(parseConfig(configText), { guide: delegate.guide, policy: { soldiers: delegate.policy.soldiers, monarch: { default: "" } } }, rules);
+  return { roster, names: resolveShadowNames([...roster.soldiers.keys()], configuredNames(configText)) };
+}
+
+/** The `shadowName` each soldier in a `shadow.config.json` text sets, by key. */
+function configuredNames(configText: string): Record<string, string> {
   const configured: Record<string, string> = {};
   for (const [key, entry] of Object.entries((JSON.parse(configText) as { soldiers?: Record<string, { shadowName?: unknown }> }).soldiers ?? {})) {
     if (entry?.shadowName === undefined) continue;
     if (typeof entry.shadowName !== "string") throw new RosterError(`"${key}" has a shadowName that is not a string`);
     configured[key] = entry.shadowName;
   }
-  return { roster, names: resolveShadowNames([...roster.soldiers.keys()], configured) };
+  return configured;
 }
 
 /** The soldiers a folder's `shadow.config.json` sets above supervised, as the card names them. Unparseable bytes name none. */
@@ -93,6 +100,25 @@ const frameOf = (event: ChannelEvent): { type?: unknown; event?: { type?: unknow
   event.type === "raw" && event.data && typeof event.data === "object" ? event.data as { type?: unknown; event?: { type?: unknown; delta?: unknown } } : undefined;
 /** A raw stream delta: its text reaches the log only inside the assembled block. */
 const isDelta = (event: ChannelEvent): boolean => frameOf(event)?.type === "stream_event" && frameOf(event)?.event?.delta !== undefined;
+/**
+ * Review 280 C2 (WSP-8): codex streams a message, its reasoning and a command's output, and grok a message and its thought, across
+ * many notifications, so a key can be split between two. Their raw frames are forwarded but never logged one by one: a message and
+ * its reasoning reach the log whole through their `text` and `thinking` events, and other codex output is joined by item here.
+ */
+interface VendorFrame { method?: unknown; params?: { itemId?: unknown; delta?: unknown; item?: { id?: unknown; aggregatedOutput?: unknown }; update?: { sessionUpdate?: unknown } } }
+const vendorFrame = (event: ChannelEvent): VendorFrame | undefined =>
+  event.type === "raw" && event.data && typeof event.data === "object" && typeof (event.data as VendorFrame).method === "string" ? event.data as VendorFrame : undefined;
+const VENDOR_TEXT = new Set(["item/agentMessage/delta", "item/reasoning/summaryTextDelta", "item/reasoning/textDelta"]);
+const GROK_CHUNKS = new Set(["agent_message_chunk", "agent_thought_chunk"]);
+/** A vendor's streamed piece: `output` is codex output the office joins by item, absent for text logged through its events. */
+function vendorDelta(event: ChannelEvent): { output?: { item: string; text: string } } | undefined {
+  const frame = vendorFrame(event);
+  if (!frame) return undefined;
+  const method = frame.method as string;
+  if (method === "session/update") return GROK_CHUNKS.has(String(frame.params?.update?.sessionUpdate)) ? {} : undefined;
+  if (!/delta$/i.test(method) || typeof frame.params?.delta !== "string") return undefined;
+  return VENDOR_TEXT.has(method) ? {} : { output: { item: String(frame.params.itemId), text: frame.params.delta } };
+}
 /** The parts of a raw Claude frame that carry a tool call's streamed input or its whole call. */
 interface RawFrame {
   type?: unknown;
@@ -130,6 +156,10 @@ export interface OfficeOptions {
   /** Soldier key to shadow name, for a supplied `roster`, checked like configured names. Default: each soldier's default name. A loaded roster brings its own. */
   names?: ReadonlyMap<string, string>;
   channelFactory?: ChannelFactory;
+  /** CH-3: how a codex soldier's channel is made; tests pass one over a fake app-server. Default: `CodexChannel`. */
+  codexFactory?: ChannelFactory;
+  /** CH-4: how a grok soldier's channel is made; tests pass one over a fake agent. Default: `GrokChannel`. */
+  grokFactory?: ChannelFactory;
   onEvent?: (event: OfficeEvent) => void;
   /** Waits before the first, second and third automatic restart (PO-1: 1, 5 and 30 seconds). */
   restartDelaysMs?: readonly number[];
@@ -145,6 +175,12 @@ export interface OfficeOptions {
   trustHome?: string;
   /** ARM-9: the soldier policy as loaded; tests pass their own. Default: read once from `SHADOW_POLICY` at construction. */
   policy?: PolicyLoad;
+}
+
+/** Why a CLI has no live channel yet, or undefined for one that has: claude, codex (CH-3) and grok (CH-4). agy waits on S-13. */
+function unopened(cli: string): string | undefined {
+  if (cli === "claude" || cli === "codex" || cli === "grok") return undefined;
+  return cli === "agy" ? "agy has no live channel yet (its adapter is on hold behind S-13), so it can't start" : `${cli} has no live channel, so it can't start`;
 }
 
 /** The channel's options with `env`, which the default `ClaudeChannel` launches from. */
@@ -414,6 +450,7 @@ export class PostOffice {
   readonly downSoldiers = new DownSoldiers();
   private readonly opening = new Map<string, Promise<Session>>();
   private readonly factory: ChannelFactory;
+  private readonly vendorFactories: Readonly<Record<"codex" | "grok", ChannelFactory>>;
   private closed = false;
   private closePromise?: Promise<void>;
   /** PO-7: the event writer's backlog is full, so soldiers' output stays unread; a channel started meanwhile starts paused. */
@@ -422,6 +459,10 @@ export class PostOffice {
   private logFailure?: Error;
   /** Session id to its held tool input, by block (C10). */
   private readonly toolInputs = new Map<string, Map<string, ToolInput>>();
+  /** Session id to its codex output still streaming, by item (review 280 C2). */
+  private readonly outputs = new Map<string, Map<string, string[]>>();
+  /** `session|item` of a codex command whose cut-short output held a secret: its tool result is logged without that output. */
+  private readonly cutSecrets = new Set<string>();
   /** Sessions whose opening record is being written: a failure there is reported by the refused send alone (C13). */
   private readonly openingWrites = new Set<string>();
   /** Sessions whose `opened` record is being written. */
@@ -491,6 +532,7 @@ export class PostOffice {
     this.roster = options.roster ?? EMPTY_ROSTER;
     this.names = options.roster ? resolveShadowNames([...options.roster.soldiers.keys()], options.names ? Object.fromEntries(options.names) : {}) : new Map();
     this.factory = options.channelFactory ?? ((settings) => new ClaudeChannel(settings));
+    this.vendorFactories = { codex: options.codexFactory ?? ((settings) => new CodexChannel(settings)), grok: options.grokFactory ?? ((settings) => new GrokChannel(settings)) };
     this.secrets = [options.credential];
     this.logs = new SessionLogs(join(root, ".shadow", "v2", "logs"), this.secrets, {
       onFailure: ({ name, error, type }) => this.logFailed(name, error, type),
@@ -540,6 +582,21 @@ export class PostOffice {
     const soldier = session.spec.key;
     this.trackToolInput(session, event);
     this.trackBlock(session, event);
+    const piece = vendorDelta(event);
+    if (piece) {
+      this.options.onEvent?.(redact({ soldier, ...event }, this.secrets) as OfficeEvent);
+      if (piece.output) this.holdOutput(session, piece.output.item, piece.output.text);
+      return;
+    }
+    const done = vendorFrame(event);
+    const item = done?.method === "item/completed" ? done.params?.item : undefined;
+    if (item?.id !== undefined && this.flushOutputs(session, String(item.id), typeof item.aggregatedOutput === "string" ? item.aggregatedOutput : undefined)) {
+      // Codex cut a secret's output short, maybe past the key's header: neither this frame nor the tool result made from it keeps it.
+      this.cutSecrets.add(`${session.id}|${String(item.id)}`);
+      event = { ...event, data: { ...done, params: { ...done!.params, item: { ...item, aggregatedOutput: REDACTED } } } } as ChannelEvent;
+    }
+    const result = event.type === "tool_result" && event.data && typeof event.data === "object" ? event.data as { id?: unknown } : undefined;
+    if (result && this.cutSecrets.delete(`${session.id}|${String(result.id)}`)) event = { ...event, data: { ...result, aggregatedOutput: REDACTED } } as ChannelEvent;
     const kind = FRAGMENT_KINDS.find((name) => name === event.type);
     if ((kind && typeof event.data === "string") || isDelta(event)) {
       this.options.onEvent?.(redact({ soldier, ...event }, this.secrets) as OfficeEvent);
@@ -617,6 +674,39 @@ export class PostOffice {
     if (!turnOver) return;
     this.writeToolInputs(session, [...(this.toolInputs.get(session.id)?.values() ?? [])]);
     this.toolInputs.delete(session.id);
+    this.flushOutputs(session);
+  }
+
+  /** Review 280 C2: one piece of a codex item's streamed output, held until the item, the turn or the process ends. */
+  private holdOutput(session: Session, item: string, text: string): void {
+    const held = this.outputs.get(session.id) ?? new Map<string, string[]>();
+    this.outputs.set(session.id, held);
+    const parts = held.get(item) ?? [];
+    parts.push(text);
+    held.set(item, parts);
+  }
+
+  /**
+   * Writes held output joined, so it is redacted as one text: one item at its end, or every item at the turn's or the process's
+   * end (an interrupt, a crash), marked unfinished. An item whose end carries the same output is logged by that frame instead;
+   * one that codex cut short keeps the joined text, whose key header the cut may have left out. True when that joined text held a
+   * secret, so the frame's own cut output must not be logged.
+   */
+  private flushOutputs(session: Session, item?: string, whole?: string): boolean {
+    const held = this.outputs.get(session.id);
+    if (!held) return false;
+    const ended = [...held].filter(([key]) => item === undefined || key === item);
+    for (const [key] of ended) held.delete(key);
+    if (held.size === 0) this.outputs.delete(session.id);
+    const written = ended.map(([key, parts]) => [key, parts.join("")] as const).filter(([, text]) => text !== whole);
+    if (written.length === 0) return false;
+    const secret = whole !== undefined && written.some(([, text]) => redact(text, this.secrets) !== text);
+    this.logPending = this.logPending.then(async () => {
+      for (const [key, text] of written) {
+        await this.logs.write(session.id, { soldier: session.spec.key, type: "output", item: key, ...(item === undefined ? { unfinished: true } : {}), text, time: new Date().toISOString() });
+      }
+    }).catch(() => {});
+    return secret;
   }
 
   /** The office with PO-1's recovery tried, for callers that hold the folder themselves. A held recovery resumes at the next open. */
@@ -949,9 +1039,16 @@ export class PostOffice {
    * gate already hashed: a config that doesn't parse names none here, and its own error comes after the card is accepted.
    */
   private policySoldiers(files: readonly PolicyFileRead[]): PolicySoldier[] {
-    if (this.options.roster) return [...this.roster.soldiers.values()].map(({ key, cli, model }) => ({ key, cli, model }));
+    // Review 274 C1: the card names a soldier by its shown name, not its config key; `key` here is only what the row displays.
+    if (this.options.roster) return [...this.roster.soldiers.values()].map(({ key, cli, model }) => ({ key: this.names.get(key) ?? key, cli, model }));
     const config = files.find((file) => file.name === "shadow.config.json");
-    try { return Object.entries(parseConfig(config ? config.bytes.toString("utf8") : shipped("shadow.config.json")).soldiers).map(([key, one]) => ({ key, cli: one.cli, model: one.model })); } catch { return []; }
+    try {
+      const text = config ? config.bytes.toString("utf8") : shipped("shadow.config.json");
+      const soldiers = Object.entries(parseConfig(text).soldiers);
+      let names: ReadonlyMap<string, string> = new Map();
+      try { names = resolveShadowNames(soldiers.map(([key]) => key), configuredNames(text)); } catch { /* a bad name is the config's own error after the card */ }
+      return soldiers.map(([key, one]) => ({ key: names.get(key) ?? key, cli: one.cli, model: one.model }));
+    } catch { return []; }
   }
 
   /**
@@ -1065,7 +1162,7 @@ export class PostOffice {
     this.check();
     return [...this.roster.soldiers.values()].map((spec) => {
       const session = this.sessions.get(spec.key);
-      return { ...spec, name: this.names.get(spec.key) ?? spec.key, supported: spec.cli === "claude", state: session?.down ? "down" : session?.active ? "working" : session ? "idle" : "closed", restarts: session?.restarts ?? 0 };
+      return { ...spec, name: this.names.get(spec.key) ?? spec.key, supported: unopened(spec.cli) === undefined, state: session?.down ? "down" : session?.active ? "working" : session ? "idle" : "closed", restarts: session?.restarts ?? 0 };
     });
   }
 
@@ -1142,7 +1239,8 @@ export class PostOffice {
     // Hard rule: writes need the build role and a soldier the roster lets write. Nothing starts otherwise.
     if (claims?.length && (!spec.write || !spec.roles.includes("build"))) throw new Error(`${key} cannot write: claims need the build role and write access in the roster`);
     const startLines = this.admit(spec, policy.names.get(key) ?? key, !!claims?.length);
-    if (spec.cli !== "claude") throw new Error(`${key}: ${spec.cli} live channels are not implemented in M1`);
+    const unopen = unopened(spec.cli);
+    if (unopen) throw new Error(`${key}: ${unopen}`);
     // SI-3: the size refusal comes first, so nothing is allocated for a soldier that cannot open, and the log keeps the count and section.
     let instructions: string;
     try { instructions = buildStandingInstructions(policy.roster, spec, { readOnly: !claims?.length, names: policy.names }); }
@@ -1468,7 +1566,8 @@ export class PostOffice {
     session.restartPending = false;
     session.identified = false;
     // ARM-9: the CLI's environment carries no `SHADOW_POLICY`; a test's factory passes it on with the rest of the options.
-    session.channel = this.factory(withSoldierEnvironment({ cwd: session.cwd, model: session.spec.model, autonomy: session.spec.autonomy, instructions: session.instructions,
+    const make = session.spec.cli === "codex" || session.spec.cli === "grok" ? this.vendorFactories[session.spec.cli] : this.factory;
+    session.channel = make(withSoldierEnvironment({ cwd: session.cwd, model: session.spec.model, autonomy: session.spec.autonomy, instructions: session.instructions,
       onEvent: (event: ChannelEvent) => {
         if (generation !== session.generation) return;
         this.recordNative(session, event);
@@ -1600,7 +1699,7 @@ export class PostOffice {
     // F2: the roster this gate accepted, not the shared one, which another open's gate may replace during the awaits below.
     const spec = policy.roster.soldiers.get(key);
     const refused = !spec ? `${key} is no longer in the roster`
-      : spec.cli !== "claude" ? `${key}: ${spec.cli} live channels are not implemented in M1`
+      : unopened(spec.cli) ? `${key}: ${unopened(spec.cli)}`
       : session.write && (!spec.write || !spec.roles.includes("build")) ? `${key} cannot write any more: claims need the build role and write access in the roster` : undefined;
     if (refused) throw new Error(`${refused}; reconnect`);
     for (const line of this.admit(spec!, policy.names.get(key) ?? key, !!session.write)) this.record(line, session);

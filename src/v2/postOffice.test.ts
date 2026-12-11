@@ -386,10 +386,10 @@ describe("M1 office integration with synthetic native processes", () => {
     expect(second.usage?.raw.cache_read_input_tokens).toBe(40);
   }, 30_000);
 
-  it("rejects non-Claude soldiers before routing or cross-model tool/error translation can occur", async () => {
+  it("rejects a soldier whose CLI has no live channel (agy, S-13) before routing or cross-model tool/error translation can occur", async () => {
     const repo = makeRepo(); repos.push(repo);
     let starts = 0;
-    const office = await PostOffice.create({ cwd: repo.dir, credential, roster: makeRoster({ other: { cli: "codex", model: "fake", roles: ["review"] } }), channelFactory: (options) => { starts++; return factory(options); } }); offices.push(office);
-    await expect(office.open("other")).rejects.toThrow("not implemented in M1"); expect(starts).toBe(0);
+    const office = await PostOffice.create({ cwd: repo.dir, credential, roster: makeRoster({ other: { cli: "agy", model: "fake", roles: ["review"] } }), channelFactory: (options) => { starts++; return factory(options); } }); offices.push(office);
+    await expect(office.open("other")).rejects.toThrow("agy has no live channel yet (its adapter is on hold behind S-13)"); expect(starts).toBe(0);
   });
 });
