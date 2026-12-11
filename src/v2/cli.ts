@@ -1,9 +1,12 @@
+import { join } from "node:path";
 import { createInterface } from "node:readline";
 import type { Readable } from "node:stream";
 import type { Command } from "commander";
 import { OfficeClient } from "./client.js";
 import type { TurnResult } from "./channel.js";
 import { runPostOffice } from "./main.js";
+import { findRepo } from "./postOffice.js";
+import { readUsage, renderUsage } from "./usage.js";
 import { boundPolicyLine } from "./policyLine.js";
 import { isTrustRow, policyRowLines, SOLDIER_POLICY, trustHashes, type TrustRow } from "./trustRows.js";
 
@@ -220,7 +223,7 @@ export function registerLiveCommand(program: Command): void {
           closeInput = () => input.close();
           input.on("SIGINT", onStop);
           try {
-            if (process.stdin.isTTY) { console.log("/stop interrupts the turn; /exit closes the session."); input.setPrompt(`${soldier}> `); input.prompt(); }
+            if (process.stdin.isTTY) { console.log("/stop interrupts the turn; /sessions shows today's usage; /exit closes the session."); input.setPrompt(`${soldier}> `); input.prompt(); }
             let active: Promise<void> | undefined;
             // While the trust question waits, the next typed line is its answer, not a task.
             // A card that arrives once the input has ended (or Ctrl+C came) gets no answer, instead of waiting for a line that cannot come.
@@ -229,6 +232,11 @@ export function registerLiveCommand(program: Command): void {
               if (lineTaker) { const take = lineTaker; lineTaker = undefined; take(text); continue; }
               if (text.trim() === "/exit") break;
               if (text.trim() === "/stop") { await client.request({ action: "interrupt", soldier }); continue; }
+              // SES-7: today's usage from the post office's session logs; reading files only, so it answers while a turn runs.
+              if (text.trim() === "/sessions") {
+                try { console.log(renderUsage(await readUsage(join(findRepo(options.cwd).workTree, ".shadow", "v2", "logs")))); } catch (error) { console.error(String(error)); }
+                continue;
+              }
               if (text.startsWith("/answer ")) {
                 const match = /^\/answer\s+(\S+)\s+([\s\S]+)$/.exec(text);
                 try {

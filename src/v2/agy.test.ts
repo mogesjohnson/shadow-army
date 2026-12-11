@@ -111,6 +111,8 @@ describe("agy ACP channel (CH-5, M2-AC1)", () => {
     // perm-edit's recorded answer: totalTokens 50523 = input + cached reads + output.
     const usage = agyTurnUsage({ stopReason: "end_turn", usage: { inputTokens: 21055, outputTokens: 402, cachedReadTokens: 29066, cachedWriteTokens: 0, thoughtTokens: 243, totalTokens: 50523 } })!;
     expect(usage.inputTokens! + usage.cachedInputTokens! + usage.outputTokens!).toBe(50523);
+    // C1 (review 304): cache writes are input apart from inputTokens, carried for the /sessions input.
+    expect(agyTurnUsage({ usage: { inputTokens: 6, cachedReadTokens: 14210, cachedWriteTokens: 21844, outputTokens: 412 } })).toMatchObject({ inputTokens: 6, cachedInputTokens: 14210, cacheCreationInputTokens: 21844 });
     expect(agyTurnUsage({ stopReason: "end_turn" })).toBeUndefined();
   });
 });

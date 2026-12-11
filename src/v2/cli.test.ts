@@ -1,3 +1,7 @@
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Readable } from "node:stream";
 import { Command } from "commander";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { registerLiveCommand } from "./cli.js";
@@ -39,4 +43,23 @@ it("cancels during session opening without delivering the single task after open
   expect(fake.request.mock.calls.map(([command]) => command.action)).toEqual(["open"]);
   expect(process.exitCode).toBe(130);
   expect(process.listenerCount("SIGINT")).toBe(initialListeners);
+});
+
+it("/sessions prints today's usage table from the folder's session logs without asking the post office (SES-7)", async () => {
+  const repo = await mkdtemp(join(tmpdir(), "sa-cli-sessions-"));
+  try {
+    await mkdir(join(repo, ".git"));
+    await mkdir(join(repo, ".shadow", "v2", "logs"), { recursive: true });
+    const time = new Date().toISOString();
+    await writeFile(join(repo, ".shadow", "v2", "logs", "s1.jsonl"), [{ soldier: "scout", type: "opened", time },
+      { soldier: "scout", type: "delivery", time, data: { result: { usage: { inputTokens: 10, outputTokens: 2, raw: {} } } } }].map((row) => JSON.stringify(row)).join("\n"));
+    vi.spyOn(process, "stdin", "get").mockReturnValue(Readable.from(["/sessions\n/exit\n"]) as unknown as typeof process.stdin);
+    const output = vi.spyOn(console, "log").mockImplementation(() => {});
+    const program = new Command(); registerLiveCommand(program);
+    await program.parseAsync(["node", "sa", "live", "scout", "--cwd", repo]);
+    const rendered = output.mock.calls.flat().join("\n");
+    expect(rendered).toMatch(/^scout\s+1\s+1\s+10\s+0%\s+2\s+—$/m);
+    expect(rendered).toMatch(/^Total\s+1\s+1\s+10\s+0%\s+2\s+—$/m);
+    expect(fake.request.mock.calls.map(([command]) => command.action)).toEqual(["open"]);
+  } finally { await rm(repo, { recursive: true, force: true }); }
 });
