@@ -3,6 +3,7 @@ import stringWidth from "string-width";
 import { RANK, STATES, needs, safeText, safeText as plainText, toAscii, type ArmyView, type Briefs, type Message, type Soldier, type Tone } from "./model.js";
 import { cardRows, type CardInfo } from "./cardRows.js";
 import { messageRows, monarchRows } from "./boardRows.js";
+import { GROK_UNTESTED, untested } from "./grokUntested.js";
 import { lr, stripRow, type Row, type Seg } from "./layout.js";
 
 /** A card's words. `tokensK` is for a card that differs from the strip; `short` is the folded tree's note. */
@@ -89,12 +90,16 @@ function focusRow(view: ArmyView, scene: TableScene, folded: boolean): Row {
   if (!list.length) return [...row, seg(" nothing needs you", "dm")];
   row.push(seg(` ! ${list.length} ${list.length === 1 ? "NEEDS" : "NEED"} YOU `, "wn", true), seg("  "));
   if (folded && scene.pinned) return [...row, seg("Tab next", "dm")];
-  list.forEach((s, i) => {
+  for (const [i, s] of list.entries()) {
     const what = s.state === "wait" ? scene.cards[s.id]?.task ?? s.task : STATES[s.state].word;
-    if (i) row.push(seg(" · ", "dm"));
-    row.push(seg(safeText(s.name), s.colour), seg(` ${safeText(what)}`));
-  });
-  return [...row, seg(`   ${safeText(scene.hint)}`, "dm")];
+    const one: Row = [...(i ? [seg(" · ", "dm")] : []), seg(safeText(s.name), s.colour), ...(untested(s.host) ? [seg(` ${GROK_UNTESTED}`, "wn")] : []), seg(` ${safeText(what)}`)];
+    // A soldier whose name and label do not both fit is counted instead of cut: the label is never the part clipped.
+    if (i && rw([...row, ...one.slice(0, -1)]) > view.width) { row.push(seg(` +${list.length - i}`, "wn", true)); break; }
+    row.push(...one);
+  }
+  // A grok soldier's whole label outranks the "focus: pane" lead-in on a screen too narrow for both.
+  const lean = list.some((s) => untested(s.host)) && rw(row) > view.width;
+  return [...(lean ? row.slice(2) : row), seg(`   ${safeText(scene.hint)}`, "dm")];
 }
 
 /** The Monarch panel; while a decision is pinned, its army line names who is waiting. */
@@ -103,8 +108,16 @@ function panel(view: ArmyView, scene: TableScene): Row[] {
   const list = asking(view);
   if (!scene.pinned || !list.length || rows.length < 4) return rows;
   const cost = scene.briefs.costUsd;
-  const left = [seg("! waiting on you", "wn", true), seg(`  ${list.map((s) => safeText(s.name)).join(", ")}`, "dm")];
   const right = Number.isFinite(cost) ? [seg(`$${cost!.toFixed(2)} where the CLIs report a cost`, "dm")] : [];
+  // Names that do not fit beside the cost are counted, so a grok label is never the part clipped.
+  const room = view.width - 4 - rw(right) - 1 - "! waiting on you  ".length;
+  const names: string[] = [];
+  for (const [i, s] of list.entries()) {
+    const n = `${safeText(s.name)}${untested(s.host) ? ` ${GROK_UNTESTED}` : ""}`;
+    if (i && [...names, n].join(", ").length > room) { names.push(`+${list.length - i}`); break; }
+    names.push(n);
+  }
+  const left = [seg("! waiting on you", "wn", true), seg(`  ${names.join(", ")}`, "dm")];
   const edge = own([[seg("║", "ac")]], view.ascii)[0];
   const line = own([lr(left, right, view.width - 4)], view.ascii)[0];
   return rows.map((r, i) => (i === 2 ? [...edge, seg(" "), ...line, seg(" "), ...edge] : r));
@@ -139,7 +152,7 @@ function decisionRows(view: ArmyView, scene: TableScene, p: PinnedCard, height: 
   const name = safeText(s?.name ?? p.soldier);
   const next = list.find((x) => x.id !== p.soldier);
   const nextName = next ? safeText(next.name) : "";
-  const title: Row = [seg(" "), seg("!", "wn", true), seg(" "), seg(name, s?.colour, true), seg(` ${safeText(p.asks).replace(/:$/, "")}`, "dm")];
+  const title: Row = [seg(" "), seg("!", "wn", true), seg(" "), seg(name, s?.colour, true), ...(untested(s?.host) ? [seg(` ${GROK_UNTESTED}`, "wn")] : []), seg(` ${safeText(p.asks).replace(/:$/, "")}`, "dm")];
   if (folded) title.push(seg(`  1/${list.length}`, "wn", true));
   else {
     title.push(seg(`   ${list.length} ${list.length === 1 ? "needs" : "need"} you`, "wn", true));
@@ -243,7 +256,9 @@ function tree(view: ArmyView, scene: TableScene): Row[] {
     const filled = Math.round(Math.min(1, k / 200) * 10);
     return [
       seg(i === view.soldiers.length - 1 ? " └─ " : " ├─ ", "fa"), seg(safeText(s.tag), s.colour, true), seg(" "),
-      seg(`${look.glyph} ${look.word.padEnd(15)}`, look.tone, look.bold), seg(" "),
+      // The whole label follows the state, so it is never the part that is cut; that row gives up its column padding for it.
+      seg(`${look.glyph} ${untested(s.host) ? look.word : look.word.padEnd(15)}`, look.tone, look.bold),
+      ...(untested(s.host) ? [seg(` ${GROK_UNTESTED}`, "wn")] : []), seg(" "),
       ...(scene.unknown !== undefined
         // A missing measurement is no gauge: a started soldier says so, an unstarted one says nothing.
         ? [seg(s.state === "off" ? "" : scene.unknown, "dm")]
