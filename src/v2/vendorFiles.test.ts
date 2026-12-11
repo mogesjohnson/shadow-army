@@ -12,7 +12,7 @@ import { ClaudeChannel } from "./claude.js";
 import { CodexChannel } from "./codex.js";
 import { GrokChannel } from "./grok.js";
 import { credential, until } from "./fixture-main.testutil.js";
-import { PostOffice, soldierEnvironment } from "./postOffice.js";
+import { PostOffice, TrustNeeded } from "./postOffice.js";
 import { offices, repos, useOfficeHooks } from "./postOffice.testutil.js";
 import { windowsOnly } from "./windowsOnly.testutil.js";
 
@@ -57,6 +57,30 @@ function stopRecorded(): void {
   }
 }
 
+/** The channels a test opened and each guardian's pid, noted while it runs, so the teardown can wait for both (C1). */
+const opened: { channel: { close(): Promise<void> }; guardian: number | undefined }[] = [];
+const track = <T extends { close(): Promise<void>; guardian?: { pid: number } }>(channel: T): T => { opened.push({ channel, guardian: undefined }); const entry = opened[opened.length - 1]!; const note = () => { entry.guardian ??= channel.guardian?.pid; }; note(); noters.push(note); return channel; };
+const noters: (() => void)[] = [];
+const isAlive = (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } };
+/** After the fakes are stopped: closes each channel (bounded), then waits until its guardian is gone. A guardian still alive is a failure. */
+async function stopChannels(): Promise<void> {
+  noters.splice(0).forEach((note) => note());
+  const failures: unknown[] = [];
+  for (const { channel, guardian } of opened.splice(0)) {
+    try { await Promise.race([channel.close(), new Promise((_, reject) => setTimeout(() => reject(new Error("channel did not close in 10 s")), 10_000).unref())]); } catch (error) { failures.push(error); }
+    if (guardian === undefined) continue;
+    const end = Date.now() + 10_000;
+    while (isAlive(guardian) && Date.now() < end) await new Promise((resolve) => setTimeout(resolve, 50));
+    if (isAlive(guardian)) failures.push(new Error(`guardian ${guardian} is still running`));
+  }
+  if (failures.length > 0) throw new AggregateError(failures, "channel or guardian was left behind");
+}
+
+/** The fake's whole launch environment (C2): the fixture's own variables and the OS and tool paths it needs, never the parent's other values. */
+const ALLOWED = ["SystemRoot", "windir", "TEMP", "TMP", "ComSpec", "PATHEXT", "SystemDrive", "ProgramData", "LOCALAPPDATA", ...VENDOR_VARIABLES, "SHADOW_ARMY_SNAPSHOTS", "PATH"];
+const fakeEnvironment = (): NodeJS.ProcessEnv => Object.fromEntries(Object.entries(process.env).filter(([key]) => ALLOWED.some((name) => name.toLowerCase() === key.toLowerCase())));
+const MARKER = "SA_TEST_PARENT_MARKER";
+
 /** The files each CLI keeps in the home: its settings, its rule file, its state, and one nested folder, one empty folder. */
 const VENDOR_FILES: Record<string, string> = {
   ".grok/config.toml": `model = "grok-test"\n`,
@@ -95,14 +119,15 @@ function recorder(log: string, target: string): string {
   const entry = join(scratch("vendor-recorder-"), "recorder.mjs");
   writeFileSync(entry, `import { appendFileSync } from "node:fs";
 const env = Object.fromEntries(${JSON.stringify(VENDOR_VARIABLES)}.map((name) => [name, process.env[name]]));
+const marker = Object.keys(process.env).some((key) => key.toUpperCase() === "SA_TEST_PARENT_MARKER");
 const policy = Object.keys(process.env).some((key) => key.toUpperCase() === "SHADOW_POLICY");
-appendFileSync(${JSON.stringify(log)}, JSON.stringify({ env, policy, args: process.argv.slice(2), cwd: process.cwd(), pid: process.pid }) + "\\n");
+appendFileSync(${JSON.stringify(log)}, JSON.stringify({ env, policy, marker, args: process.argv.slice(2), cwd: process.cwd(), pid: process.pid }) + "\\n");
 await import(${JSON.stringify(target)});
 `);
   return entry;
 }
 const logs: string[] = [];
-const observed = (log: string) => readFileSync(log, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line) as { env: Record<string, string>; policy: boolean; args: string[]; cwd: string; pid: number });
+const observed = (log: string) => readFileSync(log, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line) as { env: Record<string, string>; policy: boolean; marker: boolean; args: string[]; cwd: string; pid: number });
 
 let home: string;
 let before: Record<string, string>;
@@ -118,11 +143,12 @@ beforeEach(() => {
   // Shadow Army's own snapshots stay out of the stand-in home, which holds the CLIs' files only.
   vi.stubEnv("SHADOW_ARMY_SNAPSHOTS", scratch(".sa-test-vendor-snapshots-", realHome));
 });
-afterEach(() => {
+afterEach(async () => {
   vi.unstubAllEnvs();
   // The stop comes before any folder is removed; a fake that will not die or a folder that will not go fails the test, never passes silently.
   const failures: unknown[] = [];
   try { stopRecorded(); } catch (error) { failures.push(error); }
+  try { await stopChannels(); } catch (error) { failures.push(error); }
   for (const dir of dirs.splice(0)) { try { rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); } catch (error) { failures.push(error); } }
   if (failures.length > 0) throw new AggregateError(failures, "stand-in folders or fake processes were left behind");
 });
@@ -149,11 +175,15 @@ describe("vendor files stay whole (M2-AC15)", () => {
     const repo = makeRepo(); repos.push(repo);
     const launched: ChannelOptions[] = [];
     const tools: ChannelEvent[] = [];
-    const office = await PostOffice.create({ cwd: repo.dir, credential, roster, channelFactory: (options) => {
+    const office = await PostOffice.create({ cwd: repo.dir, credential, roster, trustHome: scratch(".sa-test-vendor-trust-", realHome), channelFactory: (options) => {
       launched.push(options);
       return new ClaudeChannel({ ...options, onEvent: (event) => { if (event.type === "tool_call") tools.push(event); options.onEvent(event); }, interruptTimeoutMs: 500, command: { file: process.execPath, args: [recorder(log, fakeClaude)] } });
     } });
     offices.push(office);
+    // #225: the first start raises the trust card; the owner's acceptance is given as the trust tests give it, then the soldiers open.
+    const shown = await office.open("scout").then(() => undefined, (error: unknown) => { expect(error).toBeInstanceOf(TrustNeeded); return (error as TrustNeeded).answer.trust; });
+    expect(shown).toBeDefined();
+    await office.trust(shown!.card, shown!.rows.flatMap((row) => row.kind === "file" ? [row.hash!] : []));
     await office.open("scout");
     await office.open("smith", { claims: ["src/a.ts"] });
     for (const key of ["scout", "smith"]) expect((await office.send(key, "hello")).status).toBe("completed");
@@ -216,13 +246,14 @@ for await (const line of createInterface({ input: process.stdin })) {
     { cli: "grok", fake: GROK_FAKE, make: (options: ChannelOptions & { command: { file: string; args: string[] } }) => new GrokChannel(options) },
   ];
   windowsOnly.each(channels)("leaves every $cli file in the home as it was after starting, messaging, stopping and closing the channel", async ({ cli, fake, make }) => {
+    vi.stubEnv(MARKER, "parent-only");
     const log = join(scratch("vendor-log-"), `${cli}.jsonl`); logs.push(log);
     const script = join(scratch(`vendor-${cli}-`), `${cli}-fake.mjs`);
     writeFileSync(script, fake);
     const events: ChannelEvent[] = [];
     const repo = makeRepo(); repos.push(repo);
-    const channel = make({ cwd: repo.dir, model: cli === "grok" ? "grok-test" : "gpt-test", instructions: "Standing instructions.", env: soldierEnvironment(), onEvent: (event) => events.push(event),
-      command: { file: process.execPath, args: [recorder(log, pathToFileURL(script).href)] } } as never);
+    const channel = track(make({ cwd: repo.dir, model: cli === "grok" ? "grok-test" : "gpt-test", instructions: "Standing instructions.", env: fakeEnvironment(), onEvent: (event) => events.push(event),
+      command: { file: process.execPath, args: [recorder(log, pathToFileURL(script).href)] } } as never));
     expect((await channel.send("hello")).status).toBe("completed");
     const stopped = channel.send("hold");
     await until(() => events.some((event) => event.type === "text" && event.data === "holding"));
@@ -232,6 +263,8 @@ for await (const line of createInterface({ input: process.stdin })) {
     expect(hashes(home)).toEqual(before);
     const runs = observed(log);
     expectNotRedirected(runs);
+    // C2: a value set only in the parent never reaches the fake.
+    expect(runs.every((run) => !run.marker)).toBe(true);
     expect(runs[0]!.args).toContain(cli === "codex" ? "app-server" : "stdio");
   }, 60_000);
 
