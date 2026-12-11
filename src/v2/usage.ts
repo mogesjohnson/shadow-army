@@ -58,8 +58,9 @@ export function foldUsage(logs: Iterable<[session: string, records: Iterable<Log
       const usage = object(object(object(record.data)?.result)?.usage);
       const input = count(usage?.inputTokens), cached = count(usage?.cachedInputTokens) ?? 0, written = count(usage?.cacheCreationInputTokens) ?? 0;
       const output = count(usage?.outputTokens), cost = count(usage?.costUsd);
-      if (input === undefined) row.partial.input = true;
-      else { row.input = add(row.input, input + cached + written); row.cached = add(row.cached, cached); }
+      // CH-2: a cache write some messages did not report is a known subtotal, so the input sum is at least this.
+      if (input === undefined || usage?.cacheCreationPartial === true) row.partial.input = true;
+      if (input !== undefined) { row.input = add(row.input, input + cached + written); row.cached = add(row.cached, cached); }
       if (output === undefined) row.partial.output = true; else row.output = add(row.output, output);
       if (cost === undefined) row.partial.cost = true;
       else { row.costUsd = add(row.costUsd, cost); if (usage?.costSource === "native_cli_estimate") row.costEstimated = true; }
