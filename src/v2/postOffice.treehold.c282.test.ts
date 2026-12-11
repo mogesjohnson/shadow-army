@@ -289,14 +289,44 @@ describe("review 282: PO-8's process-tree hold", () => {
     const run = made.send("scout", "build");
     await until(() => of("background_work").length > 0);
     await made.interrupt("scout");
-    expect((await run).error?.message).toMatch(/1 process it started could not be ended \(pid 900\)/);
+    // The guard's hold has begun (a close before it would not cut it short).
+    await until(() => (made as unknown as { sessions: Map<string, { guardHold?: AbortController }> }).sessions.get("scout")?.guardHold !== undefined, { timeoutMs: 30_000 });
     expect(recorded(repo.dir)).toContain(CHILD.pid);
-    // The reconnect removes the down session's record; the stopped turn's listing comes back only then.
+    // Review 309 C1: containment's guard waits for that listing; the close cuts it short (keeping the record, PO-15), the
+    // reconnect removes the down session's record, and the stopped turn's listing comes back only then.
+    await made.closeSession("scout").catch(() => {});
+    expect((await run).error?.message).toMatch(/1 process it started could not be ended \(pid 900\)[\s\S]*may still be running/);
     fake.end = "ended";
     await made.open("scout");
     open();
     await wait(200);
     expect(recorded(repo.dir)).not.toContain(LATE.pid);
     expect(recorded(repo.dir)).not.toContain(CHILD.pid);
+  }, 45_000);
+
+  it("C1 (review 309): a late listing naming a live child after the failed teardown keeps containment's guard open until it ends", async () => {
+    const LATE = { pid: 9903, startTime: 98 };
+    let open = (): void => {}, settled = false;
+    const fake: Fake = { tree: [], fail: 0, end: "declined", lateGate: new Promise((done) => { open = done; }) };
+    fake.onTurn = (turn) => { if (turn === 1) { fake.tree.push(CHILD); fake.late = LATE; } };
+    const { made, of, closed } = await office(fake);
+    await made.open("scout");
+    const run = made.send("scout", "build").finally(() => { settled = true; });
+    await until(() => of("background_work").length > 0);
+    await made.interrupt("scout");
+    // The stop could not end CHILD, so the CLI's tree was closed; a child it started late still runs, named only by the
+    // stopped turn's listing, which comes back after the record was first read.
+    await until(() => closed() > 0, { timeoutMs: 30_000 });
+    fake.tree.push(LATE);
+    fake.end = "ended";
+    await wait(200);
+    expect(settled).toBe(false);
+    open();
+    const result = await run;
+    expect(fake.tree).not.toContainEqual(LATE);
+    expect(result.error?.message).toMatch(/the processes it named have stopped/);
+    expect(of("containment_turn").at(-1)).toMatchObject({ ended: true });
+    await made.open("scout");
+    expect((await made.send("scout", "next")).status).toBe("completed");
   }, 45_000);
 });

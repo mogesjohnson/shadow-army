@@ -329,6 +329,8 @@ interface Session {
   serverNames?: Set<string>;
   /** Review 296 C2: the tree record is being removed, so no late listing writes it again. */
   treeRemoved?: boolean;
+  /** Review 309 C1: each tree listing in flight, settled once it has written the record, so containment's hold can wait for it. */
+  listings?: Set<Promise<void>>;
   /** PO-8: the turn is held for its background tasks; `settle` wakes the hold. */
   holding?: boolean;
   settle?: () => void;
@@ -1475,6 +1477,34 @@ export class PostOffice {
   }
 
   /**
+   * PO-15 (C5): a failed containment's guard stays open while a process the tree record names still runs. Review 309 C1: a
+   * listing still in flight (one a stop's budget let go of) can name a process after a read of the record, so each read waits
+   * for the listings in flight, and once the processes read have ended the record is read again, until a read names none
+   * still running: `"ended"`. With none named at all, or the wait cut short by the session's close, the tree's state is
+   * unknown: `"cut-short"`.
+   */
+  private async holdContained(session: Session, signal: AbortSignal): Promise<"ended" | "cut-short"> {
+    const ops = this.ops;
+    for (let held: "ended" | "cut-short" = "ended"; held === "ended" && ops;) {
+      if (!(await this.listingsSettled(session, signal))) return "cut-short";
+      const left = await this.leftovers(session);
+      if (left !== "unknown" && left.length === 0) return "ended";
+      held = await holdGuardOpen(left, this.processOps(ops, left === "unknown" ? [] : left), { wait: (ms) => ops.wait(ms), signal });
+    }
+    return "cut-short";
+  }
+
+  /** Review 309 C1: waits for each tree listing in flight, those it starts too; false once `signal` aborts first. */
+  private async listingsSettled(session: Session, signal: AbortSignal): Promise<boolean> {
+    while (session.listings?.size && !signal.aborted) {
+      let cancel = (): void => {};
+      const aborted = new Promise<void>((done) => { cancel = done; signal.addEventListener("abort", cancel, { once: true }); });
+      try { await Promise.race([Promise.all(session.listings), aborted]); } finally { signal.removeEventListener("abort", cancel); }
+    }
+    return !signal.aborted;
+  }
+
+  /**
    * Review 183 C1: the failure was the launcher refused before spawn, and no process the tree record names still runs,
    * so the owner's reconnect or close is not held on descendants. Still down, and never restarted by itself.
    */
@@ -1512,7 +1542,14 @@ export class PostOffice {
    * a listing that comes back after `budget` aborted is still recorded, for containment's recovery, but returns none (the hold
    * has let go); once the record is being removed, nothing writes it again.
    */
-  private async listTree(session: Session, budget?: AbortSignal): Promise<Listing | undefined> {
+  private listTree(session: Session, budget?: AbortSignal): Promise<Listing | undefined> {
+    const run = this.listTreeOnce(session, budget), listings = session.listings ??= new Set();
+    const settled: Promise<void> = run.then(() => undefined, () => undefined).finally(() => listings.delete(settled));
+    listings.add(settled);
+    return run;
+  }
+
+  private async listTreeOnce(session: Session, budget?: AbortSignal): Promise<Listing | undefined> {
     const channel = session.channel, tree = session.tree;
     if (!channel?.list || !tree) return undefined;
     const listed = await channel.list().catch((error: unknown) => ({ status: "incomplete" as const, reason: `the channel's listing failed: ${message(error)}`, lastVerified: [] as Identity[] }));
@@ -2045,10 +2082,9 @@ export class PostOffice {
     // Review 183 C1: a launcher refused before spawn started nothing, so nothing is held and the turn names the restart.
     let containment: string | undefined;
     if (session.containmentFailed) {
-      const ops = this.ops, unstarted = await this.nothingStarted(session), left = !unstarted && ops ? await this.leftovers(session) : "unknown";
+      const unstarted = await this.nothingStarted(session);
       session.guardHold = new AbortController();
-      const held = unstarted || (left !== "unknown" && left.length === 0) ? "ended"
-        : ops ? await holdGuardOpen(left, this.processOps(ops, left === "unknown" ? [] : left), { wait: (ms) => ops.wait(ms), signal: session.guardHold.signal }) : "cut-short";
+      const held = unstarted ? "ended" : await this.holdContained(session, session.guardHold.signal);
       session.guardHold = undefined;
       containment = unstarted ? `${session.launcherChanged}; nothing is applied` : held === "ended"
         ? "containment failed during the turn; the processes it named have stopped; nothing is applied"
