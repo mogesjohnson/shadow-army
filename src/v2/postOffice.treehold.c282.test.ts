@@ -1,10 +1,12 @@
 // Review 282 on PO-8's process-tree hold: an incomplete listing (C1), PO-10's stop budget (C2), a process the stop could not
 // end (C3) and a declared language server (C4). A fake channel with a fake tree and fake process operations; no real CLI runs
 // and no real process is ended.
+import { readdirSync, readFileSync } from "node:fs";
+import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { CANNOT_LIST, servesAs, type ChannelEvent, type ChannelOptions, type NativeChannel, type SessionService } from "./channel.js";
 import type { EndResult, SweepOps } from "./contain/sweep.js";
-import type { Identity } from "./contain/trees.js";
+import { parseTreeLine, treesDir, type Identity } from "./contain/trees.js";
 import { credential, roster, until } from "./fixture-main.testutil.js";
 import { PostOffice, type OfficeEvent } from "./postOffice.js";
 import { offices, repos, useOfficeHooks } from "./postOffice.testutil.js";
@@ -14,6 +16,9 @@ useOfficeHooks();
 
 const CHILD = { pid: 900, startTime: 90 }, OTHER = { pid: 901, startTime: 91 }, SERVER = { pid: 950, startTime: 95 }, HELPER = { pid: 951, startTime: 96 };
 const wait = (ms: number) => new Promise((done) => setTimeout(done, ms));
+/** The pids of the processes the office's tree records name. */
+const recorded = (dir: string): number[] => readdirSync(treesDir(dir)).flatMap((file) => readFileSync(join(treesDir(dir), file), "utf8").split("\n"))
+  .map(parseTreeLine).flatMap((line) => line?.kind === "process" ? [line.pid] : []);
 
 interface Fake {
   tree: Identity[];
@@ -29,17 +34,26 @@ interface Fake {
   /** `hang`: each end waits until its signal aborts, as a busy host's helper call would. */
   end?: "ended" | "declined" | "hang";
   commands?: Record<number, string>;
+  /** The CLI never started: each listing says so, and a send fails with the launch error (review 298 C2). */
+  unstarted?: boolean;
+  /** Each listing takes this long. */
+  listMs?: number;
+  /** The next listing after a stop comes back only once the stop's budget has run out, with this process in it (review 296 C2). */
+  late?: Identity;
+  /** Called as s ends a process, before the end's own result. */
+  onEnd?: () => void;
 }
 
 async function office(fake: Fake) {
   const repo = makeRepo(); repos.push(repo);
-  const events: OfficeEvent[] = [], signals: (AbortSignal | undefined)[] = [];
-  let sends = 0, closes = 0, turns = 0, lists = 0;
+  const events: OfficeEvent[] = [], signals: (AbortSignal | undefined)[] = [], reads: (AbortSignal | undefined)[] = [];
+  let sends = 0, closes = 0, turns = 0, lists = 0, declares = 0;
   const ops: SweepOps = { platform: "linux", trust: null, wait: async () => {}, now: () => 0,
-    commandOf: async (pid) => fake.commands?.[pid] ?? `fake ${pid}`,
+    commandOf: async (pid, signal) => { reads.push(signal); return fake.commands?.[pid] ?? `fake ${pid}`; },
     probe: async (pid) => pid === process.pid ? 1 : fake.tree.find((one) => one.pid === pid)?.startTime ?? "absent",
     endIdentity: async (target, _tree, signal): Promise<EndResult> => {
       signals.push(signal);
+      fake.onEnd?.();
       if (fake.end === "hang") return new Promise((done) => signal?.addEventListener("abort", () => done("declined"), { once: true }));
       if (fake.end === "declined") return "declined";
       fake.tree.splice(0, fake.tree.length, ...fake.tree.filter((one) => one.pid !== target.pid));
@@ -48,14 +62,26 @@ async function office(fake: Fake) {
   const channel = (options: ChannelOptions): NativeChannel => ({
     guardian: { pid: 600, startTime: 6 },
     async started() {},
-    ...(fake.services ? { services: async () => fake.services! } : {}),
+    ...(fake.services ? { services: async () => { declares++; return fake.services!; } } : {}),
     async list() {
       lists++;
+      if (fake.listMs) await wait(fake.listMs);
+      if (fake.unstarted) return { status: "incomplete", reason: "the codex process did not start", lastVerified: [] };
+      const late = fake.late, budget = signals.at(-1);
+      if (late && budget) {
+        fake.late = undefined;
+        if (!budget.aborted) await new Promise((done) => budget.addEventListener("abort", done, { once: true }));
+        await wait(20);
+        return { status: "listed", processes: [...fake.tree, late] };
+      }
       if (fake.cannot) return { status: "incomplete", reason: CANNOT_LIST, lastVerified: [] };
       if (fake.fail > 0) { fake.fail--; return { status: "incomplete", reason: "the supervisor timed out", lastVerified: [...fake.tree] }; }
       return { status: "listed", processes: [...fake.tree] };
     },
-    async send(text) { sends++; fake.onTurn?.(++turns, options.onEvent); return { status: "completed", text, refusal: false }; },
+    async send(text) {
+      sends++;
+      if (fake.unstarted) return { status: "failed", text: "", refusal: false, error: { kind: "transport", message: "spawn codex ENOENT" } };
+      fake.onTurn?.(++turns, options.onEvent); return { status: "completed", text, refusal: false }; },
     async interrupt() { fake.onInterrupt?.(options.onEvent); }, async respondApproval() {},
     async close() { closes++; fake.tree.splice(0); if (fake.closed) options.onEvent({ type: "closed", data: {} }); },
   });
@@ -63,7 +89,7 @@ async function office(fake: Fake) {
     onEvent: (event) => events.push(event), channelFactory: channel });
   offices.push(made);
   const of = (type: string) => events.filter((event) => event.type === type).map((event) => event.data as Record<string, any>);
-  return { made, repo, of, signals, sent: () => sends, closed: () => closes, lists: () => lists };
+  return { made, repo, of, signals, reads, sent: () => sends, closed: () => closes, lists: () => lists, declares: () => declares };
 }
 
 describe("review 282: PO-8's process-tree hold", () => {
@@ -212,4 +238,61 @@ describe("review 282: PO-8's process-tree hold", () => {
     fake.tree.splice(0);
     expect((await run).status).toBe("completed");
   });
+
+  it("C2 (review 298): a CLI that never started has its turn sent, whose error is the launch failure, with no listing tried again", async () => {
+    const fake: Fake = { tree: [], fail: 0, unstarted: true };
+    const { made, sent, lists } = await office(fake);
+    await made.open("scout");
+    const before = lists();
+    const result = await made.send("scout", "one");
+    expect([result.status, sent(), lists() - before]).toEqual(["failed", 1, 2]);
+    expect(result.error?.message).toMatch(/spawn codex ENOENT/);
+    expect(result.error?.message).not.toMatch(/could not be listed/);
+  });
+
+  it("C3 (review 298): a stop during a first turn's failing start listing waits for that listing only, and sends nothing", async () => {
+    const fake: Fake = { tree: [], fail: Infinity, listMs: 50 };
+    const { made, sent, lists } = await office(fake);
+    await made.open("scout");
+    const before = lists();
+    const run = made.send("scout", "one");
+    await until(() => lists() > before);
+    await made.interrupt("scout");
+    const result = await run;
+    // One start listing (none tried again) and the turn end's one.
+    expect([result.status, sent(), lists() - before]).toEqual(["interrupted", 0, 2]);
+  });
+
+  it("C2, C4c (review 296): a command line read under the stop gets its budget, and a channel's services are read once", async () => {
+    const services: SessionService[] = [{ name: "typescript7", command: "node", args: ["/plugins/ts/scripts/start-server.mjs"], helpers: ["--lsp --stdio"] }];
+    const fake: Fake = { tree: [], fail: 0, services };
+    fake.onTurn = (turn) => { if (turn === 1) fake.tree.push(CHILD); };
+    fake.onEnd = () => { fake.onEnd = undefined; fake.tree.push(OTHER); };
+    const { made, of, reads, signals, declares } = await office(fake);
+    await made.open("scout");
+    const run = made.send("scout", "build");
+    await until(() => of("background_work").length > 0);
+    await made.interrupt("scout");
+    expect((await run).error?.message).toMatch(/2 processes it started were ended/);
+    expect(signals[0]).toBeDefined();
+    expect(reads).toContain(signals[0]);
+    expect(declares()).toBe(1);
+  });
+
+  it("C2 (review 296): a listing that comes back after the stop's budget ran out records nothing", async () => {
+    const LATE = { pid: 9902, startTime: 99 };
+    const fake: Fake = { tree: [], fail: 0, end: "declined" };
+    fake.onTurn = (turn) => { if (turn === 1) { fake.tree.push(CHILD); fake.late = LATE; } };
+    const { made, repo, of } = await office(fake);
+    await made.open("scout");
+    const run = made.send("scout", "build");
+    await until(() => of("background_work").length > 0);
+    await made.interrupt("scout");
+    expect((await run).error?.message).toMatch(/1 process it started could not be ended \(pid 900\)/);
+    await wait(200);
+    expect(recorded(repo.dir)).toContain(CHILD.pid);
+    expect(recorded(repo.dir)).not.toContain(LATE.pid);
+    fake.end = "ended";
+    await made.open("scout");
+  }, 45_000);
 });
