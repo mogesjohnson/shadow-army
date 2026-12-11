@@ -28,6 +28,15 @@ describe("tree records (PO-16, M1-AC16)", () => {
     expect(await readTrees(root)).toEqual([]);
   });
 
+  it("review 309 C3: a listing writing as the record is removed never writes it again", async () => {
+    const record = await TreeRecord.create(root, "iron-2", { pid: 10, startTime: 100 });
+    const listing = record.listing([{ pid: 20, startTime: 200 }, { pid: 21, startTime: 210 }, { pid: 22, startTime: 220 }]);
+    await record.remove();
+    await listing;
+    await record.listing([{ pid: 23, startTime: 230 }]);
+    expect(await readTrees(root)).toEqual([]);
+  });
+
   it("skips a line that doesn't parse, and a record of the wrong shape", () => {
     const text = ['{"kind":"cli","pid":4,"startTime":9}', "not json", '{"kind":"cli","pid":-1,"startTime":9}', '{"kind":"cli","pid":"4","startTime":9}',
       '{"kind":"job","label":1,"coalition":"2"}', '{"kind":"other","pid":4,"startTime":9}', "null", '{"kind":"git","pid":5,"startTime":0}', ""].join("\n");

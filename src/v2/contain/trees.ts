@@ -149,6 +149,9 @@ export class TreeRecord {
   private reported = false;
   /** A write failed, so the file may end in a line cut short: the next write ends it first (PO-5). */
   private torn = false;
+  /** Review 309 C3: the writes in order, so a removal waits for the one in flight; once removed, nothing writes the file again. */
+  private writes: Promise<unknown> = Promise.resolve();
+  private removed = false;
 
   private constructor(
     private readonly file: string, private readonly onListingFailure: (error: unknown) => void,
@@ -172,7 +175,13 @@ export class TreeRecord {
     return record;
   }
 
-  private async append(line: TreeLine, flag: "a" | "wx" = "a"): Promise<void> {
+  private append(line: TreeLine, flag: "a" | "wx" = "a"): Promise<void> {
+    const write = this.writes.then(() => this.removed ? undefined : this.write(line, flag));
+    this.writes = write.catch(() => undefined);
+    return write;
+  }
+
+  private async write(line: TreeLine, flag: "a" | "wx"): Promise<void> {
     const text = `${this.torn ? "\n" : ""}${serializeTreeLine(line)}\n`;
     try {
       const handle = await open(this.file, flag, 0o600);
@@ -217,6 +226,8 @@ export class TreeRecord {
 
   /** The entry is removed once the tree has ended. */
   async remove(): Promise<void> {
+    this.removed = true;
+    await this.writes;
     try { await unlink(this.file); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
   }
 }
