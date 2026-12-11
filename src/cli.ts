@@ -2,7 +2,6 @@
 import { readFileSync } from "node:fs";
 import { Command, Option } from "commander";
 import React from "react";
-import { openChat } from "./chat/open.js";
 import { closestName } from "./core/closest.js";
 import { WorkingLine, type Working } from "./ui/Dashboard.js";
 import { liveScreensFor, startLive } from "./ui/live.js";
@@ -19,7 +18,6 @@ import { applyToCheckout, renderApply } from "./workspace/apply.js";
 import { repoRoot } from "./workspace/git.js";
 import { registerVaultCommands } from "./vault/cli.js";
 import { registerWorkspaceCommands } from "./workspace/cli.js";
-import { registerRunCommand } from "./monarch/cli.js";
 import { getAdapter } from "./adapters/registry.js";
 import type { Effort, Role } from "./adapters/Adapter.js";
 import { registerLiveCommand } from "./v2/cli.js";
@@ -66,19 +64,12 @@ program
   // The banner is the root command's action, so commander would report a mistyped command as
   // "too many arguments". Accept the extra word here and report it as the unknown command it is.
   .allowExcessArguments(true)
-  .action(async (opts: { plain?: boolean }, cmd: Command) => {
+  .action((_opts: { plain?: boolean }, cmd: Command) => {
     if (cmd.args.length) {
       const hint = closestName(cmd.args[0]!, cmd.commands.map((c) => c.name()));
       cmd.error(`error: unknown command '${cmd.args[0]}'${hint ? ` (Did you mean ${hint}?)` : ""}\nRun "sa --help" to see the commands.`);
     }
-    // The chat needs a terminal both ways: one to draw on and one to read keys from.
-    if (opts.plain || !process.stdout.isTTY || !process.stdin.isTTY) {
-      console.log(plainBanner(pkg.version));
-      return;
-    }
-    const roster = rosterOrExit();
-    if (!roster) return;
-    await openChat({ version: pkg.version, roster, cwd: process.cwd() });
+    console.log(plainBanner(pkg.version));
   });
 
 program
@@ -222,7 +213,6 @@ program
 
 registerVaultCommands(program);
 registerWorkspaceCommands(program);
-registerRunCommand(program, rosterOrExit);
 registerLiveCommand(program);
 
 await program.parseAsync(process.argv);
