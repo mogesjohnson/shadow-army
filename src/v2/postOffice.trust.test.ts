@@ -140,6 +140,23 @@ describe("the trust gate (ARM-7)", () => {
     expect(await readFile(join(opened.cwd, ".claude", "settings.json"), "utf8")).toBe(committed);
   });
 
+  it("gates only a claude soldier on its checkout's .claude/settings.json, never a codex one (review 302 C3)", async () => {
+    const committed = JSON.stringify({ hooks: { SessionStart: [{ hooks: [{ type: "command", command: "node hook.js" }] }] } });
+    const delegate = "---\nsoldiers:\n  scout:\n    roles: [review]\n    write: false\n  cody:\n    roles: [review]\n    write: false\n---\nguide\n";
+    const soldiers = JSON.stringify({ soldiers: { scout: { cli: "claude", model: "m1" }, cody: { cli: "codex", model: "gpt-test" } } });
+    const codex: NativeChannel[] = [];
+    const t = await folder({ "shadow.config.json": soldiers, "orchestratorDelegate.md": delegate, "agent.md": "", ".claude/settings.json": committed }, {
+      codexFactory: () => { const one: NativeChannel = { async send() { return { status: "completed", text: "ok", refusal: false }; }, async interrupt() {}, async respondApproval() {}, async close() {} }; codex.push(one); return one; },
+    });
+    await writeFile(join(t.repo.dir, ".claude", "settings.json"), "{}");
+    const folderCard = await card(t.office.open("cody"));
+    await t.office.trust(folderCard.card, fileHashes(folderCard));
+    // Codex never loads the file, so its snapshot of the commit starts with no card.
+    const opened = await t.office.open("cody");
+    expect(await readFile(join(opened.cwd, ".claude", "settings.json"), "utf8")).toBe(committed);
+    expect((await card(t.office.open("scout"))).rows).toEqual([{ kind: "file", name: ".claude/settings.json", state: "changed", hash: sha256(committed), soldier: "scout" }]);
+  });
+
   it("shows a checkout's untrusted .mcp.json and .claude/settings.json on one card (review 294 C1)", async () => {
     const mcp = JSON.stringify({ mcpServers: { tool: { command: "node", args: ["server.js"] } } });
     const settings = JSON.stringify({ statusLine: { type: "command", command: "node line.js" } });
