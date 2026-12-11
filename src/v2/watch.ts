@@ -95,7 +95,7 @@ export function outputTransport(options: { command?: string; script?: string } =
   };
 }
 
-/** The watch's own event-backlog bound (not PO-7's): past 16 MiB of events not yet written, the post office stops reading its soldiers' output. */
+/** PO-7: past 16 MiB of events not yet written, the post office stops reading its soldiers' output. */
 export const EVENT_BACKLOG_LIMIT = 16 * 1024 * 1024;
 
 export interface EventWriter {
