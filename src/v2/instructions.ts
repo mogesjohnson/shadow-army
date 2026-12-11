@@ -1,4 +1,5 @@
 import type { Roster, SoldierSpec } from "../core/roster.js";
+import { DEFAULT_HANDOFF_LINE } from "./meter.js";
 import { shadowName } from "./roster.js";
 
 export { DEFAULT_SHADOW_NAMES, shadowName } from "./roster.js";
@@ -37,7 +38,7 @@ export function buildStandingInstructions(roster: Roster, soldier: SoldierSpec, 
     "Your agent.md rules:",
     roster.rules.perSoldier.get(soldier.key) ?? "(none)",
     "Reply in at most five lines of at most 120 characters each: what you did, which files, and what to check. Report failed or unrun checks honestly.",
-    "When asked for a handoff, reply under these headings: working on, done, decided, files, open. At 200,000 context tokens, write one unasked. The owner chooses whether to start fresh.",
+    `When asked for a handoff, reply under these headings: working on, done, decided, files, open. At ${DEFAULT_HANDOFF_LINE.toLocaleString("en-US")} context tokens, write one unasked. The owner chooses whether to start fresh.`,
   ].join("\n");
   const estimate = estimateInstructionTokens(text);
   if (estimate >= MAX_INSTRUCTION_TOKENS) {
