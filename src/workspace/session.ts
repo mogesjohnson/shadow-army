@@ -138,7 +138,7 @@ export async function openWriteSession(opts: {
   claims: string[];
   waitMs?: number;
   ttlMs?: number;
-  /** Commit or branch the worktree starts from. Default: the current commit. `sa run` uses its integration branch. */
+  /** Commit or branch the worktree starts from. Default: the current commit. A caller may pass an integration branch. */
   baseRef?: string;
   /** Override for tests. Defaults to `<repo>/.shadow`. */
   shadowRoot?: string;
