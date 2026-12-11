@@ -210,7 +210,7 @@ describe("M1b-26 PO-1 recovery of earlier offices' trees, turns and snapshots (f
     const events: OfficeEvent[] = [];
     const made = await PostOffice.create({ cwd: repo.dir, credential, roster, processOps: fakeOps(new Map()), onEvent: (event) => events.push(event), channelFactory: (options) => {
       atStart = treeFiles(repo.dir);
-      return { ...idle(options), guardian: { pid: 600, startTime: 6 }, list: async () => listings.shift()! };
+      return { ...idle(options), guardian: { pid: 600, startTime: 6 }, list: async () => listings.shift() ?? { status: "listed", processes: [] } };
     } }); offices.push(made);
     const opened = await made.open("scout");
     expect(atStart).toEqual([`${opened.session}.jsonl`]);
@@ -458,8 +458,16 @@ describe("M1b-26 PO-1 recovery of earlier offices' trees, turns and snapshots (f
     await settle();
     task("task_notification", "t1");
     followUp();
+    // Review 282 C5: the processes that joined while the task ran are held for their own lifetime, past its end and follow-up.
+    await settle();
+    expect(run.state.done).toBe(false);
+    listing.now = { status: "listed", processes: [{ pid: 701, startTime: 2 }] };
+    await settle();
+    expect(run.state.done).toBe(false);
+    listing.now = { status: "listed", processes: [] };
     await run.result;
-    expect(held("background_work").slice(1, 3)).toEqual([{ tasks: ["t1"], processes: [{ pid: 701, startTime: 2 }] }, { tasks: ["t1"], processes: [{ pid: 700, startTime: 9 }] }]);
+    expect(held("background_work").slice(1, 3)).toEqual([{ tasks: ["t1"], processes: [{ pid: 701, startTime: 2 }], line: "◐ 1 process still running" },
+      { tasks: ["t1"], processes: [{ pid: 700, startTime: 9 }], line: "◐ 2 processes still running" }]);
     expect(await treeLines(made.root, opened.session)).toEqual(expect.arrayContaining([{ kind: "process", pid: 701, startTime: 2 }, { kind: "process", pid: 700, startTime: 9 }]));
     expect(held("background_work").at(-1)).toEqual({ ended: true, joined: [{ pid: 701, startTime: 2 }, { pid: 700, startTime: 9 }] });
     // A notification before its start (out of order) never opens a task.
@@ -548,7 +556,7 @@ describe("M1b-26 PO-1 recovery of earlier offices' trees, turns and snapshots (f
     // Same pid and start time, another creation time: another process.
     listing.now = { status: "listed", processes: [{ pid: 700, startTime: 1 }, { pid: 701, startTime: 2, creationTime: "11" }] };
     await until(() => held("background_work").length === 3);
-    expect(held("background_work")[2]).toEqual({ tasks: ["t1"], processes: [{ pid: 701, startTime: 2, creationTime: "11" }] });
+    expect(held("background_work")[2]).toEqual({ tasks: ["t1"], processes: [{ pid: 701, startTime: 2, creationTime: "11" }], line: "◐ 1 process still running" });
     const closing = made.closeSession("scout");
     await settle();
     // The guard stays open until the tree's teardown has its outcome.

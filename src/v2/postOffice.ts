@@ -15,7 +15,7 @@ import { HarnessHold, type GitRepo } from "./git/hold.js";
 import { requireHarnessGit } from "./git/version.js";
 import { beginTurn, discardWrites, findWrites, FOLDER_FILE, openSnapshot, realish, removeInside, snapshotSubfolder, validateSnapshotRoot, within, type FolderFacts, type GitFactory, type RunGit, type Snapshot, type TurnStart } from "./snapshot.js";
 import { platformInspect } from "./winAcl.js";
-import type { ChannelEvent, ChannelFactory, NativeChannel, RetryNotice, TurnResult, WriteOutcome } from "./channel.js";
+import { servesAs, type ChannelEvent, type ChannelFactory, type NativeChannel, type RetryNotice, type TurnResult, type WriteOutcome } from "./channel.js";
 import { ClaudeChannel } from "./claude.js";
 import { CodexChannel } from "./codex.js";
 import { GrokChannel } from "./grok.js";
@@ -252,6 +252,8 @@ const taskFrame = (event: ChannelEvent): { subtype: "task_started" | "task_notif
 };
 /** How often a turn held for background work lists its tree again (PO-8). */
 const BACKGROUND_POLL_MS = 1_000, TREE_NOTICE_MS = 600_000, STOP_END_MS = 10_000;
+/** Review 282 C1: a loaded host's supervisor can time out listing the tree; a listing is tried this many times. */
+const LIST_TRIES = 3;
 /** A process's whole identity (PO-16): a reused pid is another process. */
 const identityKey = (one: Identity): string => `${one.pid}@${one.startTime}@${one.creationTime ?? ""}`;
 
@@ -299,6 +301,9 @@ interface Session {
   reportedTasks?: Set<string>;
   /** PO-8: processes that joined the tree during the turn and still run, by identity; those in it at the turn's start are its session services. */
   treeWork?: Map<string, Identity>;
+  /** PO-8 (review 282 C4): the session services, and their helpers, recognized by the command their configuration declares. */
+  services?: Set<string>;
+  serverNames?: Set<string>;
   /** PO-8: the turn is held for its background tasks; `settle` wakes the hold. */
   holding?: boolean;
   settle?: () => void;
@@ -1463,30 +1468,74 @@ export class PostOffice {
     return { processes, complete: listed.status === "listed" };
   }
 
+  /** PO-10 (review 282 C2): a listing waited for only until `budget` aborts; then none. */
+  private async listWithin(session: Session, budget?: AbortSignal): Promise<{ processes: Identity[]; complete: boolean } | undefined> {
+    const listing = this.listTree(session).catch(() => undefined);
+    if (!budget) return listing;
+    let cancel = (): void => {};
+    const expired = new Promise<undefined>((done) => { cancel = () => done(undefined); if (budget.aborted) cancel(); else budget.addEventListener("abort", cancel, { once: true }); });
+    try { return await Promise.race([listing, expired]); } finally { budget.removeEventListener("abort", cancel); }
+  }
+
+  /**
+   * Review 282 C1: a listing tried again while it is incomplete (a loaded host's supervisor can time out), at most `LIST_TRIES`
+   * times while the session is up. `undefined` with no listing (none at all, or the CLI's process has ended).
+   */
+  private async listComplete(session: Session): Promise<{ processes: Identity[]; complete: boolean } | undefined> {
+    let listed: { processes: Identity[]; complete: boolean } | undefined;
+    for (let tries = 0; tries < LIST_TRIES && !session.down; tries++) {
+      if (tries) await new Promise((done) => setTimeout(done, this.options.backgroundPollMs ?? BACKGROUND_POLL_MS));
+      listed = await this.listTree(session).catch((error: unknown) => {
+        this.record({ soldier: session.spec.key, type: "tree_record", data: { listed: false, reason: message(error) } }, session);
+        return { processes: [], complete: false };
+      });
+      if (!listed || listed.complete) return listed;
+    }
+    return listed;
+  }
+
+  /**
+   * PO-8, CH-8 (review 282 C4): `fresh` less the session services the channel's configuration declares, and the helpers its
+   * table names for a server already running; those join `session.services`, kept running and never held or ended by s.
+   * A process whose command line can't be read is the turn's work.
+   */
+  private async withoutServices(session: Session, fresh: readonly Identity[]): Promise<Identity[]> {
+    const ops = this.ops, channel = session.channel;
+    const declared = fresh.length && ops?.commandOf && channel?.services ? await channel.services().catch(() => []) : [];
+    if (!declared.length || !ops?.commandOf) return [...fresh];
+    const services = session.services ??= new Set(), servers = (session.serverNames ??= new Set());
+    const lines = await Promise.all(fresh.map((one) => ops.commandOf!(one.pid).catch(() => undefined)));
+    // Each server first, so a helper it starts in the same listing is known as its own.
+    fresh.forEach((one, at) => { const server = declared.find((each) => servesAs(each, lines[at])); if (server) { services.add(identityKey(one)); servers.add(server.name); } });
+    fresh.forEach((one, at) => { if (declared.some((each) => servers.has(each.name) && servesAs(each, lines[at], true))) services.add(identityKey(one)); });
+    return fresh.filter((one) => !services.has(identityKey(one)));
+  }
+
   /**
    * PO-8: past its end event, a turn stays open, and its guard with it, while a background task claude reported with
    * `task_started` has had no `task_notification`, or while a process that joined the tree during the turn still runs:
-   * one listed at the end and not at the turn's start (`started`; those are its session services), or one that joins while
-   * it is held and claude reports no task. Meanwhile the tree is listed again at each poll, so a process the work starts is recorded (PO-11). A
+   * one listed at the end and not at the turn's start (`started`), or one that joins while it is held, whether or not claude
+   * reports a task then (review 282 C5). A session service is never the turn's work: one in the tree at the turn's start, or
+   * one the channel's configuration declares (C4). Meanwhile the tree is listed again at each poll, so a process the work starts is recorded (PO-11). A
    * process is known by its whole identity, so a reused pid is a new process, never the service that had it. A process
    * leaves the hold only when a complete listing no longer has it. After `treeNoticeMs` the owner is told once that s
    * stops them; nothing ends them by itself. The hold ends when the last task reports and the last process exits, the
    * CLI's process ends, the session closes or the owner's stop has been answered for each task and has ended each
-   * process; only the last returns a line, naming each task claude did not stop, and those stay open, so the soldier's
-   * next turn waits for them.
+   * process within PO-10's 10 s; only the last returns a line, naming each task claude did not stop, and those stay open,
+   * so the soldier's next turn waits for them. A process the stop could not end takes the session down (C3).
    */
   private async holdForTasks(session: Session, atEnd: { processes: Identity[]; complete: boolean } | undefined, started?: readonly Identity[]): Promise<string | undefined> {
-    const tasks = session.tasks ??= new Set(), work = session.treeWork = new Map();
+    const tasks = session.tasks ??= new Set(), work = session.treeWork = new Map<string, Identity>();
     const before = new Set(started?.map(identityKey));
-    // Without complete listings at the turn's start and end, nothing tells the turn's processes from its session services.
-    if (started && atEnd?.complete) for (const one of atEnd?.processes ?? []) if (!before.has(identityKey(one))) work.set(identityKey(one), one);
+    // Without complete listings at the turn's start and end, nothing tells the turn's processes from its session services (C1 handles that before).
+    if (started && atEnd?.complete) for (const one of await this.withoutServices(session, atEnd.processes.filter((each) => !before.has(identityKey(each))))) work.set(identityKey(one), one);
     // Review 220: past the owner's stop, the hold lasts until the channel's stop has answered for each task (claude's stop_task).
     const working = (): boolean => tasks.size > 0 || session.followUp === true || work.size > 0;
     const taskOpen = (): boolean => (tasks.size > 0 || session.followUp === true) && (!session.stopRequested || session.answering === true);
-    let unended = 0;
+    let unended: Identity[] = [];
     // endTasks drops `work` from the session when the CLI's process ends or the session closes, so a listing still in flight changes nothing.
     const mine = (): boolean => session.treeWork === work;
-    const open = (): boolean => taskOpen() || (work.size > 0 && unended === 0 && mine());
+    const open = (): boolean => taskOpen() || (work.size > 0 && unended.length === 0 && mine());
     // Review 215 C1: the CLI's process may end, clearing the work, before this hold begins; its turn is still not completed.
     if (!working()) return this.lostLine(session);
     const known = new Set([...before, ...(atEnd?.processes ?? []).map(identityKey)]), joined: Identity[] = [...work.values()];
@@ -1505,24 +1554,31 @@ export class PostOffice {
         session.settle = undefined;
         if (!open()) break;
         // MSG-9: the owner's stop ends each process the turn started, once its tasks' stop has been answered.
+        let budget: AbortSignal | undefined;
         if (session.stopRequested && !session.answering && work.size) {
           const ops = this.ops;
           stopAt ??= performance.now();
-          // PO-10's limit: a process still listed 10 s after the first end is reported, and the hold lets go.
-          if (!ops || performance.now() - stopAt > STOP_END_MS) { unended = work.size; break; }
-          for (const id of work.keys()) sent.add(id);
-          await this.processOps(ops, [...work.values()]).end([...work.values()]);
+          // PO-10's limit (review 282 C2): each end and listing gets what is left of the 10 s from the first end, and is
+          // cancelled when it runs out; a process still listed then is reported, and the hold lets go.
+          const left = stopAt + STOP_END_MS - performance.now();
+          if (!ops || left <= 0) { unended = [...work.values()]; break; }
+          budget = AbortSignal.timeout(Math.ceil(left));
+          for (const [id, one] of work) {
+            if (budget.aborted) break;
+            sent.add(id);
+            await ops.endIdentity(one, false, budget).catch(() => "declined");
+          }
         }
-        const listed = await this.listTree(session).catch(() => undefined);
+        const listed = await this.listWithin(session, budget);
         if (!mine()) break;
         if (listed?.complete) {
           const now = new Set(listed.processes.map(identityKey));
           for (const id of [...work.keys()]) if (!now.has(id)) { work.delete(id); if (sent.has(id)) ended++; }
         }
         const fresh = (listed?.processes ?? []).filter((one) => !known.has(identityKey(one)));
-        // While claude reports the work as tasks, its task frames say when that work ends; a process joining then is recorded only.
-        const byTasks = tasks.size > 0 || session.followUp === true;
-        for (const one of fresh) { known.add(identityKey(one)); joined.push(one); if (!byTasks) { work.set(identityKey(one), one); held = true; } }
+        for (const one of fresh) { known.add(identityKey(one)); joined.push(one); }
+        // C5: a process that joins while claude's task is open is held for its own lifetime, past the task's end and its follow-up.
+        for (const one of await this.withoutServices(session, fresh)) { work.set(identityKey(one), one); held = true; }
         if (fresh.length) this.record({ soldier: key, type: "background_work", data: { tasks: [...tasks], processes: fresh, ...running() } }, session);
         if (!noticed && work.size && performance.now() >= noticeAt) {
           noticed = true;
@@ -1535,6 +1591,13 @@ export class PostOffice {
       session.settle = undefined;
     }
     this.record({ soldier: key, type: "background_work", data: { ended: true, joined } }, session);
+    const one = unended.length === 1, pids = unended.map((each) => each.pid).join(", ");
+    if (unended.length) {
+      // Review 282 C3: the process stays this turn's. The session takes no other turn, so its writes never land in a later
+      // turn's baseline; a reconnect or close ends the CLI's whole tree (PO-1) before anything starts again.
+      session.down = true;
+      this.record({ soldier: key, type: "down", data: { reason: `${plural(unended.length)} the stopped turn started could not be ended (pid ${pids}); reconnect or close the session to end ${one ? "it" : "them"}`, processes: unended } }, session);
+    }
     const lost = this.lostLine(session);
     if (lost) return lost;
     // The adapter's interrupt reaches no follow-up turn (it has no turn of its own then), so that turn runs on and the next
@@ -1551,7 +1614,7 @@ export class PostOffice {
       + "so it may still change files, and the soldier's next turn waits for it; nothing is applied";
     const parts = [
       ...(asked.length && session.stopRequested ? [`claude stopped background task${asked.length === 1 ? "" : "s"} ${asked.join(", ")} (stop_task)`] : []),
-      ...(unended ? [`${plural(unended)} it started could not be ended, so ${unended === 1 ? "it" : "they"} may still change files`]
+      ...(unended.length ? [`${plural(unended.length)} it started could not be ended (pid ${pids}), so ${one ? "it" : "they"} may still change files until the session is reconnected or closed`]
         : ended && session.stopRequested ? [`${plural(ended)} it started ${ended === 1 ? "was" : "were"} ended`]
           : held && session.stopRequested ? ["the processes it started had already exited"] : []),
     ];
@@ -1861,10 +1924,13 @@ export class PostOffice {
     // PO-11: the guardian goes into the tree's record before the channel's first turn; a failed write sends nothing.
     if (!session.stopRequested) await this.identify(session).catch((error: unknown) => { startFailure ??= message(error); session.stopRequested = true; });
     // PO-8: what runs in the tree as the turn starts is the session's services; a process that joins after it is the turn's work.
-    // The CLI's own start (codex's and grok's handshake) is not the turn's: the start list waits for it. `ready` is each channel's own.
-    await (session.channel as { ready?: Promise<unknown> } | undefined)?.ready?.catch(() => undefined);
-    const startList = session.stopRequested ? undefined : await this.listTree(session).catch(() => undefined);
+    // The CLI's own start (codex's and grok's handshake) is not the turn's: the start list waits for it (review 282 C6).
+    await session.channel?.started?.().catch(() => undefined);
+    const startList = session.stopRequested ? undefined : await this.listComplete(session);
     const started = startList?.complete ? startList.processes : undefined;
+    // Review 282 C1: without a complete start listing nothing tells the turn's processes from the session's services, so nothing is sent.
+    const unlisted = startList && !startList.complete
+      ? "the CLI's process tree could not be listed before the turn, so what the turn starts could not be told from its session services; nothing was sent" : undefined;
     let result: TurnResult;
     try {
       this.check();
@@ -1874,6 +1940,7 @@ export class PostOffice {
         await session.channel!.close();
         result = { status: "failed", text: "", refusal: false, error: { kind: "other", message: "the claims lease was lost before this turn, so nothing was sent; reconnect to claim the files again" } };
       } else if (session.stopRequested) result = { status: "interrupted", text: "", refusal: false };
+      else if (unlisted) result = { status: "interrupted", text: "", refusal: false, error: { kind: "other", message: unlisted } };
       else result = await session.channel!.send(text);
     } catch (error) {
       result = { status: "failed", text: "", refusal: false, error: { kind: "transport", message: String(error) } };
@@ -1883,9 +1950,19 @@ export class PostOffice {
     this.flushBlocks(session, true);
     if (result.status === "completed") session.loginNeeded = false;
     else if (result.error?.kind === "login_needed") session.loginNeeded = true;
-    const atEnd = await this.listTree(session).catch((error: unknown) => { this.record({ soldier: session.spec.key, type: "tree_record", data: { listed: false, reason: message(error) } }, session); return undefined; });
+    const atEnd = started ? await this.listComplete(session)
+      : await this.listTree(session).catch((error: unknown) => { this.record({ soldier: session.spec.key, type: "tree_record", data: { listed: false, reason: message(error) } }, session); return undefined; });
+    // Review 282 C1: with no complete listing after the turn either, its processes can't be told from the services. The turn is
+    // interrupted and the CLI's tree closed; containment's recovery below keeps the guard open while a process it named runs.
+    let unowned: string | undefined;
+    if (started && atEnd && !atEnd.complete && !session.down) {
+      unowned = "the CLI's process tree could not be listed after the turn, so what the turn started could not be told from its session services; the session was closed to end them";
+      session.containmentFailed = session.down = true;
+      this.record({ soldier: session.spec.key, type: "down", data: { reason: unowned } }, session);
+      await session.channel?.close().catch(() => undefined);
+    }
     // PO-8: the turn is not over at its end event while a background task claude reported still runs; its guard stays open.
-    const stopped = await this.holdForTasks(session, atEnd, started);
+    const stopped = unowned ?? await this.holdForTasks(session, atEnd, started);
     // Review 219 C1: the stopped turn's end has been read; while the backlog is still full, its channel waits for the drain.
     session.stopRead = true;
     if (session.stopping) { session.stopping = false; this.pauseIfFull(session); }

@@ -153,7 +153,7 @@ describe.each(["cody", "gro"] as const)("PO-8: %s's turn waits for a process it 
     await made.interrupt(key);
     const result = await run;
     expect(result.status).toBe("interrupted");
-    expect(result.error?.message).toMatch(/1 process it started could not be ended, so it may still change files; nothing is applied/);
+    expect(result.error?.message).toMatch(/1 process it started could not be ended \(pid 900\), so it may still change files until the session is reconnected or closed; nothing is applied/);
     expect(tree).toEqual([CHILD]);
   }, 60_000);
 
