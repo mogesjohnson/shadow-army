@@ -15,7 +15,7 @@ import { HarnessHold, type GitRepo } from "./git/hold.js";
 import { requireHarnessGit } from "./git/version.js";
 import { beginTurn, discardWrites, findWrites, FOLDER_FILE, openSnapshot, realish, removeInside, snapshotSubfolder, validateSnapshotRoot, within, type FolderFacts, type GitFactory, type RunGit, type Snapshot, type TurnStart } from "./snapshot.js";
 import { platformInspect } from "./winAcl.js";
-import { CANNOT_LIST, servesAs, type SessionService, type ChannelEvent, type ChannelFactory, type NativeChannel, type RetryNotice, type TurnResult, type WriteOutcome } from "./channel.js";
+import { CANNOT_LIST, servesAs, type ChannelEvent, type ChannelFactory, type NativeChannel, type RetryNotice, type TurnResult, type WriteOutcome } from "./channel.js";
 import { ClaudeChannel } from "./claude.js";
 import { CodexChannel } from "./codex.js";
 import { GrokChannel } from "./grok.js";
@@ -271,10 +271,10 @@ const BACKGROUND_POLL_MS = 1_000, TREE_NOTICE_MS = 600_000, STOP_END_MS = 10_000
 /** Review 282 C1: a loaded host's supervisor can time out listing the tree; a listing is tried this many times. */
 const LIST_TRIES = 3;
 /**
- * Review 298 C2: the reason claude, codex and the ACP channel give for a listing when their CLI never started. A changed
- * wording fails closed: the turn is then held and reported as not listed, as before this check.
+ * Review 298 C2: the whole reason claude, codex and the ACP channel give for a listing when their CLI never started, with no
+ * process verified. A changed wording fails closed: the turn is then held and reported as not listed, as before this check.
  */
-const NOT_STARTED = /\bprocess did not start$/;
+const NOT_STARTED = /^the \S+ process did not start$/;
 /** A tree listing as the post office records it; `unsupported` where the driver cannot list at all (review 296 C1). */
 interface Listing { processes: Identity[]; complete: boolean; unsupported?: boolean }
 /** A process's whole identity (PO-16): a reused pid is another process. */
@@ -327,8 +327,8 @@ interface Session {
   /** PO-8 (review 282 C4): the session services, and their helpers, recognized by the command their configuration declares. */
   services?: Set<string>;
   serverNames?: Set<string>;
-  /** Review 296 C4c: the services a channel's configuration declares, read once for that channel; a failed read is not kept. */
-  declared?: { channel: NativeChannel; services: readonly SessionService[] };
+  /** Review 296 C2: the tree record is being removed, so no late listing writes it again. */
+  treeRemoved?: boolean;
   /** PO-8: the turn is held for its background tasks; `settle` wakes the hold. */
   holding?: boolean;
   settle?: () => void;
@@ -1418,7 +1418,9 @@ export class PostOffice {
 
   /** PO-1: a turn's pending baseline needs its post office's identity at a later start, so the tree record stays with it. */
   private removeTree(session: Session): Promise<void> | undefined {
-    return this.keepsTree(session.id) ? undefined : session.tree?.remove();
+    if (this.keepsTree(session.id) || !session.tree) return undefined;
+    session.treeRemoved = true;
+    return session.tree.remove();
   }
 
   /**
@@ -1507,23 +1509,26 @@ export class PostOffice {
    * verified ones kept. Returns the processes recorded, or `undefined` with no listing; `complete` is false for an incomplete one,
    * and `unsupported` is set where the platform's driver cannot list at all (review 296 C1). A CLI that never started has no
    * tree, so none (review 298 C2): its turn goes to the channel, whose send reports the launch failure itself. Review 296 C2:
-   * a listing that comes back after `budget` aborted is dropped unrecorded: the hold has let go, and the session may be closed.
+   * a listing that comes back after `budget` aborted is still recorded, for containment's recovery, but returns none (the hold
+   * has let go); once the record is being removed, nothing writes it again.
    */
   private async listTree(session: Session, budget?: AbortSignal): Promise<Listing | undefined> {
     const channel = session.channel, tree = session.tree;
     if (!channel?.list || !tree) return undefined;
     const listed = await channel.list().catch((error: unknown) => ({ status: "incomplete" as const, reason: `the channel's listing failed: ${message(error)}`, lastVerified: [] as Identity[] }));
-    if (listed.status === "ended" || budget?.aborted) return undefined;
+    if (listed.status === "ended" || session.treeRemoved) return undefined;
     if (listed.status === "incomplete") this.record({ soldier: session.spec.key, type: "tree_record", data: { listed: false, reason: listed.reason } }, session);
-    if (listed.status === "incomplete" && NOT_STARTED.test(listed.reason)) return undefined;
+    if (listed.status === "incomplete" && !listed.lastVerified.length && NOT_STARTED.test(listed.reason)) return undefined;
     const processes = listed.status === "listed" ? listed.processes : listed.lastVerified;
     await tree.listing(processes);
+    if (budget?.aborted) return undefined;
     if (listed.status === "incomplete" && listed.reason === CANNOT_LIST) return { processes, complete: false, unsupported: true };
     return { processes, complete: listed.status === "listed" };
   }
 
   /** PO-10 (review 282 C2): a listing waited for only until `budget` aborts; then none. */
   private async listWithin(session: Session, budget?: AbortSignal): Promise<Listing | undefined> {
+    if (budget?.aborted) return undefined;
     const listing = this.listTree(session, budget).catch(() => undefined);
     if (!budget) return listing;
     let cancel = (): void => {};
@@ -1536,11 +1541,13 @@ export class PostOffice {
    * times while the session is up, a session's first turn too. `undefined` with no listing (none at all, or the CLI's process
    * has ended). Review 296 C1: only a driver that says it cannot list at all (`CANNOT_LIST`) is not tried again, whatever the
    * session's history: its turns have no process hold. Review 298 C3: with `untilStop` (a turn's start listing, whose turn a
-   * stop interrupts unsent) no try starts once the owner's stop is in, so the stop waits for one listing at most.
+   * stop interrupts unsent) no try and no wait for one starts once the owner's stop is in: the stop waits only for the listing
+   * in flight, then the turn end's one listing.
    */
   private async listComplete(session: Session, untilStop = false): Promise<Listing | undefined> {
     let listed: Listing | undefined;
     for (let tries = 0; tries < LIST_TRIES && !session.down; tries++) {
+      if (tries && untilStop && session.stopRequested) break;
       if (tries) await new Promise((done) => setTimeout(done, this.options.backgroundPollMs ?? BACKGROUND_POLL_MS));
       if (tries && untilStop && session.stopRequested) break;
       listed = await this.listTree(session).catch((error: unknown) => {
@@ -1561,12 +1568,7 @@ export class PostOffice {
   private async withoutServices(session: Session, fresh: readonly Identity[], budget?: AbortSignal): Promise<Identity[]> {
     const ops = this.ops, channel = session.channel;
     if (!fresh.length || !ops?.commandOf || !channel?.services || budget?.aborted) return [...fresh];
-    let declared = session.declared?.channel === channel ? session.declared.services : undefined;
-    if (!declared) {
-      declared = await channel.services().catch(() => undefined);
-      if (!declared) return [...fresh];
-      session.declared = { channel, services: declared };
-    }
+    const declared = await channel.services().catch(() => []);
     if (!declared.length) return [...fresh];
     const services = session.services ??= new Set(), servers = (session.serverNames ??= new Set());
     const lines = await Promise.all(fresh.map((one) => ops.commandOf!(one.pid, budget).catch(() => undefined)));
