@@ -20,6 +20,15 @@ describe("army and soldier states", () => {
     s = run([{ soldier: "iron", type: "turn_end", data: { status: "completed" } }], s);
     expect(stateOfId(s, "iron").state).toBe("idle");
   });
+  it("review 299 C1: a PO-8 hold after turn_end is work until delivery; its end or a down soldier changes nothing", () => {
+    const held: OfficeEvent = { soldier: "iron", type: "background_work", data: { tasks: ["b1"], processes: [] } };
+    let s = run([opened("iron"), { soldier: "iron", type: "turn_end", data: { status: "completed" } }, held]);
+    expect(stateOfId(s, "iron").state).toBe("work");
+    s = run([{ soldier: "iron", type: "background_work", data: { ended: true, joined: [] } }], s);
+    expect(stateOfId(s, "iron").state).toBe("work");
+    expect(stateOfId(run([delivery("iron")], s), "iron").state).toBe("idle");
+    expect(stateOfId(run([{ soldier: "iron", type: "down", data: { reason: "x" } }, held], s), "iron").state).toBe("down");
+  });
   it("context at the bar reads as near, from usage events and turn_end", () => {
     const s = run([opened("iron"), { soldier: "iron", type: "usage", data: { scope: "main", contextTokens: NEAR_TOKENS } }]);
     expect(stateOfId(s, "iron")).toMatchObject({ state: "near", tokensK: 150 });

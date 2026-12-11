@@ -86,6 +86,51 @@ describe("T4 live app model", () => {
     expect(cmd(m.calls, "interrupt")).toEqual([{ action: "interrupt", soldier: "kaisel" }]);
   });
 
+  /** Review 299 C1: a turn that ends (turn_end) and is then held by PO-8 for the work it started. */
+  const hold = (m: ReturnType<typeof memory>, soldier: string) => {
+    m.send({ soldier, type: "text", data: "starting the dev server" });
+    m.send({ soldier, type: "turn_end", data: { status: "completed" } });
+    m.send({ soldier, type: "background_work", data: { tasks: [], processes: [{ pid: 7 }], line: "◐ 1 process still running" } });
+  };
+  it("review 299 C1: s stops the one held soldier, and the board shows it working until delivery", async () => {
+    const m = memory(undefined, () => armyWith("idle"));
+    await m.model.start();
+    m.send(opened("iron")); await tick();
+    hold(m, "iron");
+    expect(m.model.scene(110).scene.cards.iron!.note?.text).toMatch(/held · s stops/);
+    expect(m.model.scene(110).view.soldiers[0]!.state).toBe("work");
+    expect(await m.model.stop()).toBe("stopped iron");
+    expect(cmd(m.calls, "interrupt")).toEqual([{ action: "interrupt", soldier: "iron" }]);
+    m.send({ soldier: "iron", type: "background_work", data: { ended: true, joined: [] } });
+    m.send(delivery("iron", undefined, "interrupted"));
+    expect(m.model.scene(110).view.soldiers[0]!.state).toBe("idle");
+    // A hold the office's exit leaves on the card is not stopped.
+    hold(m, "iron"); m.exit("post office exited (code 1)");
+    expect(await m.model.stop()).toMatch(/no soldier is working/);
+    expect(cmd(m.calls, "interrupt")).toHaveLength(1);
+  });
+
+  it("review 299 C1: with one soldier held and another working, s stops only the held one", async () => {
+    const m = memory(undefined, () => armyWith("idle", "idle"));
+    await m.model.start();
+    m.send(opened("iron")); m.send(opened("igris")); await tick();
+    m.send({ soldier: "igris", type: "text", data: "reading the tests" });
+    hold(m, "iron");
+    expect(await m.model.stop()).toBe("stopped iron");
+    expect(cmd(m.calls, "interrupt")).toEqual([{ action: "interrupt", soldier: "iron" }]);
+  });
+
+  it("review 299 C1: a held soldier and another's pinned question, or two held, stop none", async () => {
+    const m = memory(undefined, () => armyWith("idle", "idle"));
+    await m.model.start();
+    m.send(opened("iron")); m.send(opened("igris")); await tick();
+    hold(m, "iron"); m.send(approval("igris", "r2"));
+    expect(await m.model.stop()).toMatch(/iron is held and igris is pinned/);
+    m.send(delivery("igris")); hold(m, "igris");
+    expect(await m.model.stop()).toMatch(/2 soldiers are held/);
+    expect(cmd(m.calls, "interrupt")).toHaveLength(0);
+  });
+
   it("stop with nobody working, or refused, says so and sends nothing more", async () => {
     const idle = memory(undefined, () => armyWith("idle"));
     await idle.model.start();

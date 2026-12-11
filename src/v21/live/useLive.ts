@@ -13,7 +13,7 @@ import { emptyFinish, foldFinish, toFinish } from "./finish.js";
 import { toView } from "./fold.js";
 import type { Answer, Source } from "./source.js";
 
-export const HINT = "n needs you · 1-3 answer · s stop the working soldier (pinned one first) · t summary · q quit";
+export const HINT = "n needs you · 1-3 answer · s stop (pinned, else held, else the working one) · t summary · q quit";
 const TICK_MS = 1000;
 const clockText = () => new Date().toTimeString().slice(0, 8);
 
@@ -94,10 +94,18 @@ export function openLive(make: (tap: (e: OfficeEvent) => void) => Source, clock:
     },
     async stop() {
       // The pinned soldier, else the only one working: with several working and none pinned, an interrupt cannot be undone, so none is guessed.
-      const working = source.state().soldiers.filter((x) => x.life === "work").map((x) => x.id);
-      const id = open()[0]?.soldier ?? (working.length === 1 ? working[0] : undefined);
-      if (!working.length) return say("no soldier is working");
-      if (!id) return say(`${working.length} soldiers are working; pin one (answer its question) before stopping`);
+      // Review 299 C1: a held turn's card says "s stops", so the one held soldier comes before any other working one.
+      const soldiers = source.state().soldiers;
+      const working = soldiers.filter((x) => x.life === "work").map((x) => x.id);
+      // A hold the office's exit or a down left on the card is not stoppable: only a soldier the board still has live counts.
+      const live = new Set(soldiers.filter((x) => x.life === "work" || x.life === "idle").map((x) => x.id));
+      const held = cards.soldiers.filter((x) => x.hold && !x.down && live.has(x.id)).map((x) => x.id);
+      const pin = open()[0]?.soldier;
+      // A held card promises s stops it: a question pinned on another soldier makes the target ambiguous, so none is guessed.
+      if (pin && held.length && !held.includes(pin)) return say(`${held[0]} is held and ${pin} is pinned; answer ${pin}'s question before stopping`);
+      const id = pin ?? (held.length ? (held.length === 1 ? held[0] : undefined) : working.length === 1 ? working[0] : undefined);
+      if (!working.length && !held.length) return say("no soldier is working");
+      if (!id) return say(held.length > 1 ? `${held.length} soldiers are held for background work, so none is guessed` : `${working.length} soldiers are working; pin one (answer its question) before stopping`);
       try { await source.interrupt(id); } catch (e) { return say(`could not stop ${id}: ${failure(e)}`); }
       return say(`stopped ${id}`);
     },

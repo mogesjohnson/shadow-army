@@ -198,6 +198,8 @@ export function fold(s: FoldState, ev: OfficeEvent, at = "--:--:--"): FoldState 
     case "closed": case "down":
       // The stream died or the soldier went down; a turn without turn_end ends here, and its open questions with it.
       return without(patch(s, id, { life: "down", task: "", reason: reasonText(data), trust: undefined }), id, "delivered");
+    // Review 299 C1: PO-8 holds the turn after its turn_end, and the office still calls it working until delivery.
+    case "background_work": return me.life === "down" || obj(data)?.ended === true ? s : patch(s, id, { life: "work" });
     case "restarted": return patch(s, id, { life: "idle", reason: undefined, trust: undefined });
     case "trust_wait": return patch(s, id, { trust: str(obj(data)?.line) ? text(obj(data)?.line, 60) : "waiting for you to trust this folder" });
     case "session_closed": case "shutdown": return without(patch(s, id, { life: "closed", task: "", fault: undefined, reason: undefined }), id, "delivered");
