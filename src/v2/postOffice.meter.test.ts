@@ -3,6 +3,7 @@ import { makeRepo } from "../workspace/testRepo.testutil.js";
 import { makeRoster } from "../core/roster.testutil.js";
 import type { ChannelEvent, ChannelOptions, NativeChannel, TurnResult } from "./channel.js";
 import { PostOffice, type OfficeEvent, type OfficeOptions } from "./postOffice.js";
+import { startOfficeServer } from "./server.js";
 import { credential, until } from "./fixture-main.testutil.js";
 import { offices, repos, useOfficeHooks } from "./postOffice.testutil.js";
 
@@ -10,7 +11,7 @@ useOfficeHooks();
 // Each test opens a soldier on a real repository and snapshot: about 1 s to make the office and 3 s to open on a loaded machine.
 vi.setConfig({ testTimeout: process.platform === "win32" ? 60_000 : 30_000 });
 
-const roster = makeRoster({ scout: { cli: "claude", model: "synthetic", roles: ["review"], write: false } });
+const rosterFor = (cli: "claude" | "codex" | "grok") => makeRoster({ scout: { cli, model: "synthetic", roles: ["review"], write: false } });
 
 /** One turn of a fake claude: the events it emits, then its result (by default completed, its text the message's). */
 type Turn = (emit: (event: ChannelEvent) => void, text: string) => Promise<Partial<TurnResult> | void> | Partial<TurnResult> | void;
@@ -28,7 +29,7 @@ const streamStart = (id: string, tokens: number): ChannelEvent[] => [
 const turnEnd = (contextWindow: number): ChannelEvent => ({ type: "usage", data: { scope: "turn", contextWindow, raw: {} } });
 const emitting = (...events: ChannelEvent[][]): Turn => (emit) => { for (const event of events.flat()) emit(event); };
 
-async function makeOffice(options: Partial<OfficeOptions> = {}) {
+async function makeOffice(options: Partial<OfficeOptions> = {}, cli: "claude" | "codex" | "grok" = "claude") {
   const repo = makeRepo(); repos.push(repo);
   const fake: Fake = { turns: [], sent: [], channels: 0, instructions: [] };
   const events: OfficeEvent[] = [];
@@ -44,7 +45,8 @@ async function makeOffice(options: Partial<OfficeOptions> = {}) {
       async interrupt() {}, async respondApproval() {}, async close() {},
     };
   };
-  const office = await PostOffice.create({ cwd: repo.dir, credential, roster, restartDelaysMs: [0, 0, 0], channelFactory, onEvent: (event) => events.push(event), ...options });
+  const factories = cli === "codex" ? { codexFactory: channelFactory } : cli === "grok" ? { grokFactory: channelFactory } : { channelFactory };
+  const office = await PostOffice.create({ cwd: repo.dir, credential, roster: rosterFor(cli), restartDelaysMs: [0, 0, 0], ...factories, onEvent: (event) => events.push(event), ...options });
   offices.push(office);
   return { office, fake, events };
 }
@@ -86,7 +88,7 @@ describe("the handoff at the line (SES-4, M4-AC2)", () => {
   const SUMMARY = "working on: the meter\ndone: the wiring\ndecided: ids\nfiles: meter.ts\nopen: none";
   /** A turn that crosses a 100k line, then the handoff request's turn, which waits for `gate` and returns `reply`. */
   async function crossed(reply: Partial<TurnResult> = { text: SUMMARY }) {
-    const made = await makeOffice({ handoffAt: { scout: 100_000 } });
+    const made = await makeOffice({ handoffAt: { scout: 100_000 }, handoffHold: true });
     let open!: () => void;
     const gate = new Promise<void>((done) => { open = done; });
     made.fake.turns.push(emitting(assistant("msg_A", 120_000)), async () => { await gate; return reply; });
@@ -102,7 +104,7 @@ describe("the handoff at the line (SES-4, M4-AC2)", () => {
     expect(office.handoff("scout")!.held).toBe(1);
     open();
     await until(() => office.handoff("scout")?.state === "handoff ready");
-    expect(office.handoff("scout")).toEqual({ state: "handoff ready", summary: SUMMARY, held: 1 });
+    expect(office.handoff("scout")).toEqual({ state: "handoff ready", summary: SUMMARY, held: 1, choices: ["accept", "edit", "keep going"] });
     expect(fake.sent).toEqual(["look", expect.stringContaining("working on, done, decided, files, open")]);
     expect(() => office.keepGoing("nobody")).toThrow(/no handoff card/);
     const fresh = await office.acceptHandoff("scout");
@@ -143,22 +145,38 @@ describe("the handoff at the line (SES-4, M4-AC2)", () => {
     expect(office.handoff("scout")).toMatchObject({ state: "preparing handoff" });
   });
 
-  it("a stream that dies while preparing leaves the card ready with its reason, and messages stay held", async () => {
+  it("a failed summary request leaves the card ready with its reason; plain accept is refused and retry asks again (review 307 C3)", async () => {
     const { office, fake, open } = await crossed({ status: "failed", text: "", error: { kind: "transport", message: "Claude connection lost" } });
     const held = office.send("scout", "next task");
     expect(() => office.keepGoing("scout")).toThrow(/still preparing/);
     open();
     await until(() => office.handoff("scout")?.state === "handoff ready");
-    expect(office.handoff("scout")).toEqual({ state: "handoff ready", reason: "Claude connection lost", held: 1 });
+    expect(office.handoff("scout")).toEqual({ state: "handoff ready", reason: "Claude connection lost", held: 1, choices: ["edit", "retry", "keep going"] });
     expect(fake.sent).not.toContain("next task");
+    await expect(office.acceptHandoff("scout")).rejects.toThrow(/no summary \(Claude connection lost\); retry, edit it or keep going/);
+    fake.turns.push(() => ({ text: SUMMARY }));
+    office.retryHandoff("scout");
+    await until(() => office.handoff("scout")?.summary === SUMMARY);
+    expect(office.handoff("scout")).toMatchObject({ held: 1, choices: ["accept", "edit", "keep going"] });
     await office.acceptHandoff("scout");
     await held;
-    expect(fake.instructions[1]).not.toContain("handoff summary");
+    expect(fake.instructions[1]).toContain(SUMMARY);
     expect(fake.sent.at(-1)).toBe("next task");
   });
 
+  it("a crash before the request goes never asks the restarted conversation; only edit or keep going is offered (review 307 C3)", async () => {
+    const { office, fake } = await makeOffice({ handoffAt: { scout: 100_000 }, handoffHold: true });
+    fake.turns.push(async (emit) => { emitting(assistant("msg_A", 120_000))(emit, ""); emit({ type: "closed", data: {} }); return { status: "failed", error: { kind: "transport", message: "claude exited" } }; });
+    await office.send("scout", "look");
+    await until(() => office.handoff("scout")?.state === "handoff ready");
+    expect(office.handoff("scout")).toMatchObject({ reason: expect.stringContaining("conversation to summarize is gone"), choices: ["edit", "keep going"] });
+    expect(fake.sent).toEqual(["look"]);
+    await expect(office.acceptHandoff("scout")).rejects.toThrow(/no summary/);
+    expect(() => office.retryHandoff("scout")).toThrow(/the session that reached the line is gone/);
+  });
+
   it("a stop on the turn that reached the line stops the request too, and the card is ready with the reason", async () => {
-    const { office, fake } = await makeOffice({ handoffAt: { scout: 100_000 } });
+    const { office, fake } = await makeOffice({ handoffAt: { scout: 100_000 }, handoffHold: true });
     let end!: () => void;
     const gate = new Promise<void>((done) => { end = done; });
     fake.turns.push(async (emit) => { emitting(assistant("msg_A", 120_000))(emit, ""); await gate; return { status: "interrupted" }; });
@@ -196,5 +214,102 @@ describe("the handoff at the line (SES-4, M4-AC2)", () => {
     await office.closeSession("scout");
     await held;
     expect(office.handoff("scout")).toBeUndefined();
+  });
+
+  it("after keep going, a compaction below the line keeps the 20k target: 95k then 100k does not ask, 141k does (review 307 C4)", async () => {
+    const { office, fake, open } = await crossed();
+    open();
+    await until(() => office.handoff("scout")?.state === "handoff ready");
+    office.keepGoing("scout");
+    fake.turns.push(emitting(assistant("msg_B", 95_000)), emitting(assistant("msg_C", 100_000)));
+    await office.send("scout", "after the compaction");
+    await office.send("scout", "regrown 5k");
+    expect(office.handoff("scout")).toBeUndefined();
+    fake.turns.push(emitting(assistant("msg_D", 141_000)));
+    await office.send("scout", "past the target");
+    expect(office.handoff("scout")).toMatchObject({ state: "preparing handoff" });
+  });
+
+  it("a stop on a message keep going released holds the rest until g or a new message, which goes first (review 307 C2, MSG-9)", async () => {
+    const { office, fake, open } = await crossed();
+    open();
+    await until(() => office.handoff("scout")?.state === "handoff ready");
+    let end!: () => void;
+    const gate = new Promise<void>((done) => { end = done; });
+    fake.turns.push(async () => { await gate; return { status: "interrupted" }; });
+    const first = office.send("scout", "one"), second = office.send("scout", "two");
+    office.keepGoing("scout");
+    await until(() => fake.sent.includes("one"));
+    await office.interrupt("scout");
+    end();
+    expect((await first).status).toBe("interrupted");
+    await new Promise((done) => setTimeout(done, 200));
+    expect(fake.sent).not.toContain("two");
+    const third = office.send("scout", "three");
+    await Promise.all([second, third]);
+    expect(fake.sent.slice(-2)).toEqual(["three", "two"]);
+    expect(() => office.sendHeld("scout")).toThrow(/no queue held/);
+  });
+
+  it("keep going after a login-needed close keeps the messages queued, in order, until the reconnect (review 307 C5, MSG-3)", async () => {
+    const { office, fake } = await makeOffice({ handoffAt: { scout: 100_000 }, handoffHold: true });
+    fake.turns.push(emitting(assistant("msg_A", 120_000)), (emit) => {
+      emit({ type: "error", data: { kind: "login_needed", message: "Not logged in" } });
+      emit({ type: "closed", data: {} });
+      return { status: "failed", text: "", error: { kind: "login_needed", message: "Not logged in" } };
+    });
+    await office.send("scout", "look");
+    await until(() => office.handoff("scout")?.state === "handoff ready");
+    expect(office.handoff("scout")).toMatchObject({ reason: "Not logged in", choices: ["edit", "keep going"] });
+    const first = office.send("scout", "one"), second = office.send("scout", "two");
+    office.keepGoing("scout");
+    await new Promise((done) => setTimeout(done, 200));
+    expect(fake.sent).not.toContain("one");
+    await office.open("scout");
+    await Promise.all([first, second]);
+    expect(fake.channels).toBe(2);
+    expect(fake.sent.slice(-2)).toEqual(["one", "two"]);
+  });
+});
+
+describe("the handoff hold is opt-in (review 307 C1)", () => {
+  const stamps = async (pid: number) => pid === process.pid ? "1000" : pid === process.ppid ? "50" : null;
+
+  it("a server /send past the line answers, and the next one too: the server opens no hold it can't resolve", async () => {
+    const repo = makeRepo(); repos.push(repo);
+    let turn = 0;
+    const factory = (channel: ChannelOptions): NativeChannel => ({
+      async send(text: string) { if (turn++ === 0) emitting(assistant("msg_A", 120_000))(channel.onEvent, text); return { status: "completed", text: `reply to ${text}`, refusal: false }; },
+      async interrupt() {}, async respondApproval() {}, async close() {},
+    });
+    // Even a caller that asks for the hold gets none from the server.
+    const server = await startOfficeServer({ cwd: repo.dir, credential, roster: rosterFor("claude"), live: true, startTimeOf: stamps, channelFactory: factory, handoffAt: { scout: 100_000 }, handoffHold: true });
+    try {
+      const send = (text: string) => fetch(`${server.url}/command`, { method: "POST", headers: { Authorization: `Bearer ${credential}`, "Content-Type": "application/json" }, body: JSON.stringify({ action: "send", soldier: "scout", text }) });
+      expect((await send("look")).status).toBe(200);
+      expect((await send("next")).status).toBe(200);
+      expect(server.office.meter("scout")).toMatchObject({ contextTokens: 120_000, handoffLine: 100_000 });
+      expect(server.office.handoff("scout")).toBeUndefined();
+    } finally { await server.close(); }
+  });
+});
+
+describe("codex and grok readings in the post office (review 307 C6)", () => {
+  // The adapters drop older-turn (codex) and other-session (both) updates before a main reading, so the post office takes
+  // what arrives in order. grok: untested (fakes only); live provider ordering is not verified here.
+  it.each(["codex", "grok"] as const)("%s: a lower reading after a compaction is taken, and the next crossing opens the handoff", async (cli) => {
+    const { office, fake } = await makeOffice({ handoffAt: { scout: 100_000 }, handoffHold: true }, cli);
+    const main = (contextTokens: number): ChannelEvent => ({ type: "usage", data: { scope: "main", contextTokens, contextWindow: 258_400, raw: {} } });
+    fake.turns.push(emitting([main(90_000), { type: "usage", data: { scope: "auxiliary", raw: {} } }]), emitting([main(30_000)]), emitting([main(110_000)]));
+    await office.send("scout", "first");
+    expect(office.meter("scout")).toMatchObject({ contextTokens: 90_000, handoffLine: 100_000 });
+    await office.send("scout", "compacted");
+    expect(office.meter("scout")).toMatchObject({ contextTokens: 30_000 });
+    expect(office.handoff("scout")).toBeUndefined();
+    await office.send("scout", "regrown");
+    expect(office.meter("scout")).toMatchObject({ contextTokens: 110_000 });
+    expect(office.handoff("scout")).toMatchObject({ state: "preparing handoff" });
+    await until(() => office.handoff("scout")?.state === "handoff ready");
+    expect(fake.sent.at(-1)).toContain("working on, done, decided, files, open");
   });
 });
