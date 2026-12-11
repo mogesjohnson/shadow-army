@@ -11,9 +11,14 @@ describe("the trust card's rows, as `sa live` and the mod share them (F9)", () =
 
   it("takes Claude Code's project settings rows by their exact `/` names, and no look-alike (#240)", () => {
     const row = (name: string) => ({ kind: "file", name, state: "new", hash: A });
-    for (const name of [".claude/settings.json", ".claude/settings.local.json"]) expect(isTrustRow(row(name)), name).toBe(true);
+    expect(isTrustRow(row(".claude/settings.json"))).toBe(true);
+    expect(isTrustRow({ kind: "file", name: ".claude/settings.json", state: "gone", hash: "" })).toBe(true);
     for (const name of [".claude\\settings.json", ".claude/settings.json.bak", "claude/settings.json", ".claude/settings", "settings.json"]) expect(isTrustRow(row(name)), name).toBe(false);
-    expect(isTrustRow({ kind: "file", name: ".claude/settings.local.json", state: "gone", hash: "" })).toBe(true);
+  });
+
+  it("takes no row for the git-ignored .claude/settings.local.json, which no soldier reads (review 294 C2)", () => {
+    expect(TRUST_FILE_NAMES).not.toContain(".claude/settings.local.json");
+    for (const state of ["new", "changed", "gone"]) expect(isTrustRow({ kind: "file", name: ".claude/settings.local.json", state, hash: A }), state).toBe(false);
   });
 
   it("gives a gone row the last trusted hash or none, and every other file row a full hash", () => {
