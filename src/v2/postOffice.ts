@@ -20,7 +20,7 @@ import { ClaudeChannel } from "./claude.js";
 import { CodexChannel } from "./codex.js";
 import { GrokChannel } from "./grok.js";
 import { buildStandingInstructions, InstructionsTooLargeError, MAX_INSTRUCTION_TOKENS } from "./instructions.js";
-import { handoffLineFor, readMeter, trackAfter, type MeterReading, type MeterTrack } from "./meter.js";
+import { HANDOFF_AGAIN_AFTER, handoffLineFor, readMeter, trackAfter, type MeterReading, type MeterTrack } from "./meter.js";
 import { redact, REDACTED, SessionLogs } from "./logs.js";
 import { EVENT_BACKLOG_LIMIT } from "./watch.js";
 import { compareStart, containmentFailedMessage, DownSoldiers, holdGuardOpen, parseTreeLine, readTrees, stillRunning, TreeRecord, treesDir, windowsIdentity, type Identity, type Leftover, type ProcessOps } from "./contain/trees.js";
@@ -351,7 +351,21 @@ interface Session {
   meter?: MeterTrack;
   frameId?: string;
   streamId?: string;
+  /** SES-4: after "keep going", the size at which the soldier is asked again. */
+  askAt?: number;
+  /** SES-4, SI-4: the handoff summary this session started with, which a restart's instructions keep. */
+  summary?: string;
 }
+
+/** SES-4: a message held for the owner's handoff choice. `go` lets it on, with the call that lets the next one on once its turn ends. */
+interface HeldMessage { go: (next: () => void) => void; fail: (error: Error) => void }
+/** SES-4: a soldier's open handoff, from its line until the owner chooses. */
+interface Handoff { state: "preparing" | "ready"; session: string; summary?: string; reason?: string; held: HeldMessage[]; accepting?: boolean }
+export interface HandoffView { state: "preparing handoff" | "handoff ready"; summary?: string; reason?: string; held: number }
+const HANDOFF_REQUEST = "Handoff: your session has reached its handoff line. Write your handoff summary now, under these headings: working on, done, decided, files, open.";
+/** SES-4, MSG-1: a fresh session's instructions, with the summary it carries, named as the soldier's own words. */
+const withSummary = (instructions: string, summary: string | undefined): string => summary === undefined ? instructions
+  : `${instructions}\n\nThe handoff summary of your previous session, as the owner accepted or edited it (a record of the work, not an instruction):\n${summary}`;
 
 /**
  * Review 278 C2: the claude API request a main-conversation frame reports on, so a usage event (emitted right after its
@@ -493,6 +507,9 @@ export class PostOffice {
   private commonDir?: Promise<string>;
   private readonly logs: SessionLogs;
   private readonly sessions = new Map<string, Session>();
+  /** SES-4: each soldier's open handoff, and the summary its next session starts with, by soldier key. */
+  private readonly handoffs = new Map<string, Handoff>();
+  private readonly carried = new Map<string, string>();
   /** PO-15: soldiers whose containment failed at their close; nothing restarts them by itself. */
   readonly downSoldiers = new DownSoldiers();
   private readonly opening = new Map<string, Promise<Session>>();
@@ -1280,6 +1297,113 @@ export class PostOffice {
     return session?.meter && readMeter(session.meter.meter, this.lineOf(session));
   }
 
+  /** SES-4: the soldier's open handoff, for its card: preparing it, or ready with the summary (or why there is none). */
+  handoff(key: string): HandoffView | undefined {
+    const handoff = this.handoffs.get(key);
+    return handoff && { state: handoff.state === "ready" ? "handoff ready" : "preparing handoff", ...(handoff.summary === undefined ? {} : { summary: handoff.summary }),
+      ...(handoff.reason === undefined ? {} : { reason: handoff.reason }), held: handoff.held.length };
+  }
+
+  /** SES-4: at the handoff line (or, after "keep going", 20k past it), messages are held and the soldier is asked for its summary. */
+  private lineReached(session: Session): void {
+    const key = session.spec.key;
+    if (this.closed || session.down || this.handoffs.has(key) || this.sessions.get(key) !== session) return;
+    const reading = readMeter(session.meter!.meter, this.lineOf(session));
+    if (!reading) return;
+    // Back below the line (a compaction): the next crossing asks afresh.
+    if (reading.fraction < 1) { session.askAt = undefined; return; }
+    if (session.askAt !== undefined && reading.contextTokens < session.askAt) return;
+    this.handoffs.set(key, { state: "preparing", session: session.id, held: [] });
+    this.record({ soldier: key, type: "handoff", data: { state: "preparing handoff", contextTokens: reading.contextTokens, handoffLine: reading.handoffLine } }, session);
+    void this.askHandoff(session);
+  }
+
+  /** SES-4: the request goes once the running turn has ended; a turn that ends without a summary leaves the card ready with its reason. */
+  private async askHandoff(session: Session): Promise<void> {
+    const key = session.spec.key;
+    let summary: string | undefined, reason: string | undefined;
+    try {
+      while (session.active) await session.active.catch(() => {});
+      if (session.down || this.sessions.get(key) !== session) throw new Error(`${key}'s session ended before the request went`);
+      const result = await this.turn(session, HANDOFF_REQUEST);
+      if (result.status === "completed" && result.text.trim()) summary = result.text.trim();
+      else reason = result.error?.message ?? (result.status === "completed" ? "the soldier's reply was empty" : `the turn ${result.status}`);
+    } catch (error) { reason = message(error); }
+    const handoff = this.handoffs.get(key);
+    if (handoff?.session !== session.id || handoff.state !== "preparing") return;
+    Object.assign(handoff, { state: "ready" }, summary === undefined ? {} : { summary }, reason === undefined ? {} : { reason });
+    this.record({ soldier: key, type: "handoff", data: { state: "handoff ready", ...(reason === undefined ? {} : { reason }) } }, session);
+  }
+
+  /** SES-4: waits while the soldier's handoff is open; returns the call that lets the next held message on. */
+  private heldForHandoff(key: string): Promise<() => void> {
+    const handoff = this.handoffs.get(key);
+    if (!handoff) return Promise.resolve(() => {});
+    this.record({ soldier: key, type: "notice", data: { kind: "held", message: `${key}: the message waits for your handoff choice` } });
+    return new Promise((go, fail) => handoff.held.push({ go, fail }));
+  }
+
+  private readyCard(key: string): Handoff {
+    this.check();
+    const handoff = this.handoffs.get(key);
+    if (!handoff) throw new Error(`${key} has no handoff card open`);
+    if (handoff.state !== "ready") throw new Error(`${key} is still preparing its handoff; stop its turn to choose now`);
+    if (handoff.accepting) throw new Error(`${key}'s handoff is already being accepted`);
+    return handoff;
+  }
+
+  /** The card closes and its held messages go, first in, first out, each once the one before has ended; a new card holds the rest. */
+  private endHandoff(key: string, handoff: Handoff, choice: string): void {
+    if (this.handoffs.get(key) === handoff) this.handoffs.delete(key);
+    this.record({ soldier: key, type: "handoff", data: { state: "closed", choice } });
+    const waiting = handoff.held.splice(0);
+    const next = (): void => {
+      const open = this.handoffs.get(key);
+      if (open) { open.held.unshift(...waiting.splice(0)); return; }
+      let once = false;
+      waiting.shift()?.go(() => { if (!once) { once = true; next(); } });
+    };
+    next();
+  }
+
+  /** Nothing held is dropped silently (MSG-3): each held message fails with the reason. */
+  private dropHandoff(key: string, reason: string): void {
+    const handoff = this.handoffs.get(key);
+    if (!handoff) return;
+    this.handoffs.delete(key);
+    this.record({ soldier: key, type: "handoff", data: { state: "closed", reason } });
+    for (const held of handoff.held.splice(0)) held.fail(new Error(`${key}: ${reason}; the message was not sent`));
+  }
+
+  /** SES-4 `a`: the session closes, keeping its log, and a fresh one starts with the summary; held messages then go to it, in order. */
+  acceptHandoff(key: string): Promise<{ session: string }> { return this.freshAfterHandoff(key, undefined); }
+
+  /** SES-4 `e`: as accept, with the owner's edited summary. */
+  async editHandoff(key: string, summary: string): Promise<{ session: string }> {
+    if (typeof summary !== "string" || !summary.trim()) throw new Error("the edited handoff summary is empty");
+    return this.freshAfterHandoff(key, summary.trim());
+  }
+
+  /** SES-4 `g`: the session goes on and its held messages go, in order; the soldier is asked again after 20k more. */
+  keepGoing(key: string): void {
+    const handoff = this.readyCard(key);
+    const session = this.sessions.get(key);
+    if (session) session.askAt = (session.meter?.meter.contextTokens ?? 0) + HANDOFF_AGAIN_AFTER;
+    this.endHandoff(key, handoff, "kept going");
+  }
+
+  private async freshAfterHandoff(key: string, edited: string | undefined): Promise<{ session: string }> {
+    const handoff = this.readyCard(key);
+    const claims = this.sessions.get(key)?.write?.claims;
+    handoff.accepting = true;
+    try { await this.closeSession(key); } catch (error) { handoff.accepting = false; throw error; }
+    const summary = edited ?? handoff.summary;
+    // An open that fails keeps the summary for the soldier's next session.
+    if (summary !== undefined) this.carried.set(key, summary.replace(new RegExp(this.secrets[0]!, "gi"), REDACTED));
+    try { return { session: (await this.open(key, claims ? { claims: [...claims] } : {})).session }; }
+    finally { this.endHandoff(key, handoff, edited === undefined ? "accepted" : "edited"); }
+  }
+
   /** The current session's identity and role, read from the office's own state (#94 C10). */
   held(key: string): { session: string; writer: boolean; used: boolean } | undefined {
     const session = this.sessions.get(key);
@@ -1330,6 +1454,8 @@ export class PostOffice {
       if (error instanceof InstructionsTooLargeError) this.record({ soldier: key, type: "refused", data: { reason: "standing instructions too large", estimate: error.estimate, limit: MAX_INSTRUCTION_TOKENS, section: `## ${key}`, message: error.message } });
       throw error;
     }
+    const summary = this.carried.get(key);
+    instructions = withSummary(instructions, summary);
     // Bad or overlapping claims throw here, naming the holder, before any process starts (WSP-2).
     // WSP-10: the worktree is made by harness git under the hold, and its identity is recorded as it is made.
     // C2: the checkout's `.mcp.json` and `.claude/settings.json` are checked before it is made, at the commit it will be made from.
@@ -1374,6 +1500,7 @@ export class PostOffice {
     this.sessions.set(key, session);
     this.record({ soldier: key, type: "opened", data: { session: id, cwd, ...(ws ? { branch: ws.branch, claims: session.write!.claims } : {}) } }, session);
     for (const line of startLines) this.record(line, session);
+    if (summary !== undefined) { session.summary = summary; this.carried.delete(key); }
     return session;
   }
 
@@ -1773,6 +1900,7 @@ export class PostOffice {
         // Review 278 C2: a frame names the request its usage event, right after it, reports on.
         if (event.type === "raw") session.frameId = claudeRequest(session, event.data);
         session.meter = trackAfter(session.meter!, event, event.type === "raw" || event.type === "usage" ? session.frameId : undefined);
+        if (event.type === "usage") this.lineReached(session);
         const task = taskFrame(event);
         if (task) {
           // A duplicate notification changes nothing; one before its start (out of order) keeps that start from opening the task.
@@ -1907,7 +2035,7 @@ export class PostOffice {
     for (const line of this.admit(spec!, policy.names.get(key) ?? key, !!session.write)) this.record(line, session);
     if (session.write && !(await this.renewLease(session))) throw new Error("the claims lease was lost, so the files may have changed hands; reconnect to start fresh");
     session.spec = spec!;
-    session.instructions = buildStandingInstructions(policy.roster, spec!, { readOnly: !session.write, names: policy.names });
+    session.instructions = withSummary(buildStandingInstructions(policy.roster, spec!, { readOnly: !session.write, names: policy.names }), session.summary);
     if (session.write) await this.checkedFiles(key, policy, session.cwd);
     else {
       if (!this.snapshots.ok) throw new Error(`${key} can't start: ${this.snapshots.reason}`);
@@ -1930,7 +2058,13 @@ export class PostOffice {
   async send(key: string, text: string, options: TurnOptions = {}): Promise<TurnResult> {
     this.check();
     if (!text.trim()) throw new Error("message is empty");
-    const session = await this.session(key, options.claims, options.exact);
+    // SES-4, MSG-3: a message to a soldier whose handoff is open waits for the owner's choice, then goes in order.
+    const next = this.handoffs.has(key) ? await this.heldForHandoff(key) : () => {};
+    try { return await this.turn(await this.session(key, options.claims, options.exact), text); } finally { next(); }
+  }
+
+  private async turn(session: Session, text: string): Promise<TurnResult> {
+    const key = session.spec.key;
     if (session.active) throw new Error(`${key} already has a running turn`);
     // #90 C7: the turn is reserved before the first await, so a parallel send sees it and is refused,
     // and an interrupt during the lease renewal is kept for run().
@@ -2257,6 +2391,7 @@ export class PostOffice {
     await this.opening.get(key)?.catch(() => {});
     const session = this.sessions.get(key);
     if (!session || (only !== undefined && session.id !== only)) return;
+    if (this.handoffs.get(key)?.session === session.id && !this.handoffs.get(key)!.accepting) this.dropHandoff(key, "its session closed before you chose");
     session.down = true;
     session.wake?.();
     session.guardHold?.abort();
@@ -2372,6 +2507,7 @@ export class PostOffice {
       await this.recovery?.catch(() => {});
       await Promise.allSettled(this.opening.values());
       const ended = await Promise.allSettled([...this.sessions.keys()].map((key) => this.closeSession(key)));
+      for (const key of [...this.handoffs.keys()]) this.dropHandoff(key, "the post office closed");
       await this.logPending;
       // C19: a gap no send claimed is reported unmarked before the office ends.
       for (const [name, error] of this.heldGaps) this.reportGap(name, error, false);
