@@ -1,10 +1,10 @@
 import { randomUUID } from "node:crypto";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { isAbsolute, join } from "node:path";
+import { isAbsolute, join, resolve } from "node:path";
 import type { Readable } from "node:stream";
 import { StringDecoder } from "node:string_decoder";
-import type { ChannelEvent, ChannelOptions, ModelUsage, NativeChannel, NativeError, RetryNotice, TurnResult, TurnUsage } from "./channel.js";
+import type { ChannelEvent, ChannelOptions, ModelUsage, NativeChannel, NativeError, RetryNotice, SessionService, TurnResult, TurnUsage } from "./channel.js";
 import type { Identity } from "./contain/trees.js";
 import { redact } from "./logs.js";
 import type { TreeListing } from "./contain/windows.js";
@@ -163,6 +163,36 @@ export function claudeNativeError(frame: Frame, message: string): NativeError {
   else if (code === "authentication_failed" || code === "oauth_org_not_allowed" || code === "cloud_credential_error" || status === 401) kind = "login_needed";
   const resetAt = string(frame.reset_at) ?? string(object(frame.error)?.reset_at);
   return { kind, message, ...(resetAt === undefined ? {} : { resetAt }) };
+}
+
+/**
+ * PO-8, CH-8: where claude declares a plugin's session services, and the helpers each known server starts for itself, as
+ * read from claude 2.1.345. A plugin folder is one `--plugin-dir` names; plugins enabled in claude's own settings are SET-2's (M4).
+ */
+export const CLAUDE_SERVICES = {
+  cliVersion: "2.1.345",
+  manifests: [[".claude-plugin", "plugin.json"], [".lsp.json"]],
+  /** This repository's TypeScript 7 plugin runs the compiler's own server with these arguments. */
+  helpers: { typescript7: ["--lsp --stdio"] } as Record<string, string[]>,
+} as const;
+const fill = (text: string, root: string, cwd: string): string => text.replaceAll("${CLAUDE_PLUGIN_ROOT}", root).replaceAll("${CLAUDE_PROJECT_DIR}", cwd);
+/** The language servers the plugin folders in `args` declare (`lspServers` in a manifest, or a `.lsp.json`), variables filled in. */
+export async function claudeServices(args: readonly string[], cwd: string): Promise<SessionService[]> {
+  const roots = args.flatMap((arg, at) => arg === "--plugin-dir" && args[at + 1] ? [resolve(cwd, args[at + 1]!)] : []);
+  const found: SessionService[] = [];
+  for (const root of roots) for (const parts of CLAUDE_SERVICES.manifests) {
+    const text = await readFile(join(root, ...parts), "utf8").catch(() => undefined);
+    let parsed: unknown;
+    try { parsed = text === undefined ? undefined : JSON.parse(text); } catch { continue; }
+    const servers = object(parts.length > 1 ? object(parsed)?.lspServers : parsed) ?? {};
+    for (const [name, value] of Object.entries(servers)) {
+      const server = object(value), command = string(server?.command);
+      if (!command) continue;
+      const args = Array.isArray(server?.args) ? server.args.filter((one): one is string => typeof one === "string") : [];
+      found.push({ name, command: fill(command, root, cwd), args: args.map((one) => fill(one, root, cwd)), helpers: CLAUDE_SERVICES.helpers[name] ?? [] });
+    }
+  }
+  return found;
 }
 
 /**
@@ -365,6 +395,16 @@ export class ClaudeChannel implements NativeChannel {
   /** PO-9: the guardian holding this CLI's containment, once it has started. */
   get guardian(): Identity | undefined {
     return this.managed?.guardian;
+  }
+
+  /** PO-8: settles once claude's initialize handshake is over, whether or not it succeeded. */
+  started(): Promise<void> {
+    return this.ready.catch(() => undefined);
+  }
+
+  /** PO-8 (review 282 C4): the language servers the plugin folders claude is started with declare. */
+  services(): Promise<readonly SessionService[]> {
+    return claudeServices(this.options.command?.args ?? [], this.options.cwd);
   }
 
   /** PO-11: the processes in this CLI's containment, from the driver; "incomplete" where it can't list. */

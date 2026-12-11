@@ -295,6 +295,11 @@ export class CodexChannel implements NativeChannel {
     return this.managed?.guardian;
   }
 
+  /** PO-8 (review 282 C6): settles once codex's handshake is over, whether or not it succeeded. */
+  started(): Promise<void> {
+    return this.ready.catch(() => undefined);
+  }
+
   async list(): Promise<TreeListing> {
     const managed = await this.process.catch(() => undefined);
     if (!managed) return { status: "incomplete", reason: "the codex process did not start", lastVerified: [] };

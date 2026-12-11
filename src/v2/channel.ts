@@ -115,6 +115,33 @@ export interface NativeChannel {
    * as `channel.list?.()`. Missing evidence is "incomplete", never an empty list.
    */
   list?(): Promise<TreeListing>;
+  /** PO-8: settles once the CLI's own start (its handshake) is over, so a turn's start listing leaves it out. Never rejects. */
+  started?(): Promise<void>;
+  /** PO-8, CH-8: the session services the CLI's configuration declares, with the helpers the adapter's table names for each. */
+  services?(): Promise<readonly SessionService[]>;
   close(): Promise<void>;
+}
+/** A server the CLI starts itself and keeps between turns (PO-8): its command and arguments as declared, variables filled in. */
+export interface SessionService {
+  name: string;
+  command: string;
+  args: readonly string[];
+  /** Fragments of the command lines of processes the server starts for itself, such as a compiler server (the adapter's table). */
+  helpers: readonly string[];
+}
+const unquoted = (line: string): string => line.replace(/"/g, "").replace(/\\/g, "/").trim();
+const programName = (path: string): string => (path.split("/").at(-1) ?? "").replace(/\.exe$/i, "").toLowerCase();
+/**
+ * PO-8: whether a process's command line is the declared server's: the same program, ending with its declared arguments.
+ * `helper` matches one of the server's named helpers instead. Quotes and path separators are ignored.
+ */
+export function servesAs(service: SessionService, commandLine: string | undefined, helper = false): boolean {
+  if (!commandLine) return false;
+  const line = unquoted(commandLine);
+  if (helper) return service.helpers.some((fragment) => fragment && line.includes(unquoted(fragment)));
+  const args = unquoted(service.args.join(" "));
+  if (args && !line.endsWith(args)) return false;
+  const program = line.slice(0, args ? line.length - args.length : line.length).trim();
+  return programName(program) === programName(unquoted(service.command));
 }
 export type ChannelFactory = (options: ChannelOptions) => NativeChannel;
