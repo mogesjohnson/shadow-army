@@ -18,7 +18,7 @@ const SUMMARY_110 = String.raw`
  SHADOW ARMY  war table  run r-0412 · finished                                                       0 working
  focus: pane  nothing needs you   t shows the ledger
  ╭─ Iron ──────────────────────────╮ ╭─ Igris ─────────────────────────╮ ╭─ Beru ──────────────────────────╮
- │ ○ idle            claude-sonnet │ │ ○ idle                codex-sol │ │ ○ idle                     grok │
+ │ ○ idle            claude-sonnet │ │ ○ idle                codex-sol │ │ ○ idle           grok: untested │
  │ build · toggle done · 2 files   │ │ build · theme tokens done       │ │ build · lint pass after your OK │
  │ cold in 56m                     │ │ cold in 12m                     │ │                                 │
  │ ▓▓▓░░░░░░░ 58k/200k handoff     │ │ ▓▓▓▓▓▓▓░░░ 142k/200k handoff    │ │ ▓▓▓▓░░░░░░ 71k/200k handoff     │
@@ -45,7 +45,7 @@ const SUMMARY_110 = String.raw`
 │ ✓ The shadows return.  3:05 · $0.64 where the CLIs report a cost                                           │
 │ nothing is running · /send <soldier> <message> to type to one                                              │
 ╰────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
- army  ○ Iron 58k  ○ Igris 142k  ○ Beru 71k  ○ Tusk 38k  ○ Kaisel 64k  · Bellion`.slice(1).split("\n");
+ army  ○ Iron 58k  ○ Igris 142k  ○ Beru grok: untested 71k  ○ Tusk 38k  ○ Kaisel 64k  · Bellion`.slice(1).split("\n");
 
 // The "ledger 110" frame is the same board under its own focus line and drawer.
 const LEDGER_110 = [
@@ -67,7 +67,7 @@ const REPLAY_110 = String.raw`
  REPLAY   14:31:40  ◂ [  2/5  ] ▸  14:31 ■·◆·····□····!···■ 14:33                                 history only
  focus: pane  the table as it was at 14:31:40   a dash is something the records do not hold · esc back to live
  ╭─  ▶ Iron  ──────────────────────╮ ╭─ Igris ─────────────────────────╮ ╭─ Beru ──────────────────────────╮
- │ ◐ working  0:38   claude-sonnet │ │ ◐ working             codex-sol │ │ ○ idle                     grok │
+ │ ◐ working  0:38   claude-sonnet │ │ ◐ working             codex-sol │ │ ○ idle           grok: untested │
  │ build · toggle in settings      │ │ build · theme tokens            │ │ build · no message yet          │
  │ from the records: delivered     │ │ from the records: sent          │ │                                 │
  │ ░░░░░░░░░░ — not in the records │ │ ░░░░░░░░░░ — not in the records │ │ ░░░░░░░░░░ — not in the records │
@@ -94,7 +94,7 @@ const REPLAY_110 = String.raw`
 │ 14:32:30  Beru    ! you      asks: Run this command?                                        waiting on you │
 │ 14:32:40  Monarch ■ Kaisel   brief "review the toggle" · queued, cold                             … queued │
 ╰────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
- army  ◐ Iron  ◐ Igris  ○ Beru  ◐ Tusk  ○ Kaisel  · Bellion`.slice(1).split("\n");
+ army  ◐ Iron  ◐ Igris  ○ Beru grok: untested  ◐ Tusk  ○ Kaisel  · Bellion`.slice(1).split("\n");
 
 const text = (rows: Row[]) => rows.map((r) => plain(r).trimEnd());
 type Table = (width: number, ascii?: boolean) => ArmyView;
@@ -130,12 +130,16 @@ describe("a narrow screen reflows instead of clipping", () => {
       expect(drawer).toContain(l.outcome.text);
     }
   });
-  it("marks only the grok soldier untested in the ledger, at 110 and 44 columns, without clipping its name", () => {
-    for (const w of [110, 44]) {
-      const drawer = drawerText(from(text(ledgerRows(finishedTable(w), LEDGER_SCENE, LEDGER, 31)), "╭─ ✓ war ledger"));
-      expect(drawer.split(GROK_UNTESTED)).toHaveLength(2);
-      expect(drawer).toContain("Beru");
-    }
+  it.each([[110, 31], [44, 24], [44, 18]])("keeps the ledger's grok label whole on one line and Beru's outcome in view at %ix%i", (w, h) => {
+    const rows = from(text(ledgerRows(finishedTable(w), LEDGER_SCENE, LEDGER, h)), "╭─ ✓ war ledger").filter((r) => r.startsWith("│"));
+    expect(rows.filter((r) => r.includes(GROK_UNTESTED))).toHaveLength(1);
+    expect(rows.find((r) => r.includes(GROK_UNTESTED))).toContain("Beru");
+    expect(drawerText(rows)).toContain("answered Allow once");
+  });
+  it.each([110, 44])("names the grok author's label in a summary that wrote no files, at %i columns", (w) => {
+    const title = from(text(summaryRows(finishedTable(w), FINISHED_SCENE, { ...SUMMARY, from: "beru", worktrees: [] }, 24)), "╭─ ✓")[0];
+    expect(title).toContain(`Beru ${GROK_UNTESTED}`);
+    expect(from(text(summaryRows(finishedTable(w), FINISHED_SCENE, { ...SUMMARY, from: "iron", worktrees: [] }, 24)), "╭─ ✓")[0]).not.toContain("untested");
   });
   it("marks a grok worktree untested in the summary, and no other", () => {
     const rows = (soldier: string) => drawerText(from(text(summaryRows(finishedTable(44), FINISHED_SCENE, { ...SUMMARY, worktrees: [{ soldier, line: "1 file" }] }, 31)), "╭─ ✓ summary"));

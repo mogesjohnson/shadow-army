@@ -26,7 +26,8 @@ export function wrapRow(row: Row, w: number): Row[] {
   const put = (text: string, x: Seg, width: number) => { lines[lines.length - 1].push({ ...x, text }); used += width; };
   const next = () => { lines.push([]); used = 0; };
   for (const x of row) {
-    for (const token of x.text.split(/(\s+)/).filter(Boolean)) {
+    // The grok label is one word for wrapping: it is never split between lines.
+    for (const token of x.text.split(new RegExp(`(${GROK_UNTESTED}|\\s+)`)).filter(Boolean)) {
       const width = cells(token);
       if (/^\s+$/.test(token)) { if (used && used + width <= w) put(token, x, width); continue; }
       if (used && used + width > w) next();
@@ -176,8 +177,13 @@ export function summaryRows(view: ArmyView, scene: TableScene, sum: Summary, hei
   const facts = changes.length + tests.length + applied.length === 3 && rw(one) <= inner ? [one] : [...changes, ...tests, ...applied];
   // The switch hint is kept: the soldier and the report path give up cells before it does.
   const hint = seg("  t ledger", "fa");
-  const lead: Row = [seg("✓", "ok"), seg(` summary from ${who(sum.from)}`, "ac", true), seg(` · ${t(sum.report)}`, "dm")];
-  const title: Row = [...(rw(lead) + rw([hint]) <= view.width - 5 ? lead : fit(lead, Math.max(1, view.width - 5 - rw([hint])))), hint];
+  // A grok author's label stays whole beside the name: the report path gives way first, then the words "summary from".
+  const flag: Row = untested(soldier(sum.from)?.host) ? [seg(` ${GROK_UNTESTED}`, "wn")] : [];
+  const report = seg(` · ${t(sum.report)}`, "dm");
+  const room = view.width - 5 - rw([hint]);
+  const forms: Row[] = [[seg("✓", "ok"), seg(` summary from ${who(sum.from)}`, "ac", true), ...flag, report], [seg("✓", "ok"), seg(` summary from ${who(sum.from)}`, "ac", true), ...flag], [seg("✓", "ok"), seg(` ${who(sum.from)}`, "ac", true), ...flag]];
+  const lead: Row = (flag.length ? forms.find((f) => rw(f) <= room) : rw(forms[0]) <= room ? forms[0] : undefined) ?? (flag.length ? [seg("✓", "ok"), ...fit([seg(` ${who(sum.from)}`, "ac", true)], Math.max(1, room - 1 - rw(flag))), ...flag] : fit(forms[0], Math.max(1, room)));
+  const title: Row = [...lead, hint];
   return finishedRows(view, scene, height, (room) => drawerBox(view, title, [
     ...field("answered", sum.answered),
     ...facts,
