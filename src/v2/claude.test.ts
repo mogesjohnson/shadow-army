@@ -208,18 +208,18 @@ describe("native persistent Claude channel (synthetic protocol; no provider call
     emit({ type: "result", subtype: "success", user_message_uuid: first.id, result: "ok", usage: { input_tokens: 3, output_tokens: 1 }, total_cost_usd: 0.1 });
     await first.pending;
     const free = await send("zero cost");
-    emit({ type: "result", subtype: "success", user_message_uuid: free.id, result: "ok", usage: { input_tokens: 5, output_tokens: 2 }, total_cost_usd: 0 });
+    emit({ type: "result", subtype: "success", user_message_uuid: free.id, result: "ok", usage: { input_tokens: 5, cache_creation_input_tokens: 21844, output_tokens: 2 }, total_cost_usd: 0 });
     const zero = (await free.pending).usage;
     expect(zero?.costUsd).toBeUndefined();
-    expect(zero?.inputTokens).toBe(5);
+    expect(zero).toMatchObject({ inputTokens: 5, cacheCreationInputTokens: 21844 });
     const after = await send("after zero");
     // CH-2: with no result before it, input and cache are the main-loop messages' sums and output is the result's.
-    emit({ type: "assistant", parent_tool_use_id: null, message: { id: "after-a", usage: { input_tokens: 4, cache_read_input_tokens: 2, output_tokens: 1 } } });
-    emit({ type: "assistant", parent_tool_use_id: null, message: { id: "after-b", usage: { input_tokens: 3, cache_read_input_tokens: 1, output_tokens: 1 } } });
+    emit({ type: "assistant", parent_tool_use_id: null, message: { id: "after-a", usage: { input_tokens: 4, cache_read_input_tokens: 2, cache_creation_input_tokens: 20, output_tokens: 1 } } });
+    emit({ type: "assistant", parent_tool_use_id: null, message: { id: "after-b", usage: { input_tokens: 3, cache_read_input_tokens: 1, cache_creation_input_tokens: 5, output_tokens: 1 } } });
     emit({ type: "result", subtype: "success", user_message_uuid: after.id, result: "ok", usage: { input_tokens: 6, output_tokens: 2 }, total_cost_usd: 0.4 });
     const next = (await after.pending).usage;
     expect(next?.costUsd).toBeUndefined();
-    expect(next).toMatchObject({ inputTokens: 7, cachedInputTokens: 3, outputTokens: 2 });
+    expect(next).toMatchObject({ inputTokens: 7, cachedInputTokens: 3, cacheCreationInputTokens: 25, outputTokens: 2 });
     expect(next?.raw.models).toBeUndefined();
     const later = await send("later");
     emit({ type: "result", subtype: "success", user_message_uuid: later.id, result: "ok", usage: { input_tokens: 6, output_tokens: 2 }, total_cost_usd: 0.45 });

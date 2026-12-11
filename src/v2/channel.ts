@@ -21,6 +21,8 @@ export interface ModelUsage {
 export interface TurnUsage {
   inputTokens?: number;
   cachedInputTokens?: number;
+  /** Input written to the cache, where the CLI counts it apart from `inputTokens` (claude's `cache_creation_input_tokens`). */
+  cacheCreationInputTokens?: number;
   outputTokens?: number;
   costUsd?: number;
   costSource?: "native_cli_estimate";
