@@ -100,6 +100,25 @@ const frameOf = (event: ChannelEvent): { type?: unknown; event?: { type?: unknow
   event.type === "raw" && event.data && typeof event.data === "object" ? event.data as { type?: unknown; event?: { type?: unknown; delta?: unknown } } : undefined;
 /** A raw stream delta: its text reaches the log only inside the assembled block. */
 const isDelta = (event: ChannelEvent): boolean => frameOf(event)?.type === "stream_event" && frameOf(event)?.event?.delta !== undefined;
+/**
+ * Review 280 C2 (WSP-8): codex streams a message, its reasoning and a command's output, and grok a message and its thought, across
+ * many notifications, so a key can be split between two. Their raw frames are forwarded but never logged one by one: a message and
+ * its reasoning reach the log whole through their `text` and `thinking` events, and other codex output is joined by item here.
+ */
+interface VendorFrame { method?: unknown; params?: { itemId?: unknown; delta?: unknown; item?: { id?: unknown; aggregatedOutput?: unknown }; update?: { sessionUpdate?: unknown } } }
+const vendorFrame = (event: ChannelEvent): VendorFrame | undefined =>
+  event.type === "raw" && event.data && typeof event.data === "object" && typeof (event.data as VendorFrame).method === "string" ? event.data as VendorFrame : undefined;
+const VENDOR_TEXT = new Set(["item/agentMessage/delta", "item/reasoning/summaryTextDelta", "item/reasoning/textDelta"]);
+const GROK_CHUNKS = new Set(["agent_message_chunk", "agent_thought_chunk"]);
+/** A vendor's streamed piece: `output` is codex output the office joins by item, absent for text logged through its events. */
+function vendorDelta(event: ChannelEvent): { output?: { item: string; text: string } } | undefined {
+  const frame = vendorFrame(event);
+  if (!frame) return undefined;
+  const method = frame.method as string;
+  if (method === "session/update") return GROK_CHUNKS.has(String(frame.params?.update?.sessionUpdate)) ? {} : undefined;
+  if (!/delta$/i.test(method) || typeof frame.params?.delta !== "string") return undefined;
+  return VENDOR_TEXT.has(method) ? {} : { output: { item: String(frame.params.itemId), text: frame.params.delta } };
+}
 /** The parts of a raw Claude frame that carry a tool call's streamed input or its whole call. */
 interface RawFrame {
   type?: unknown;
@@ -441,6 +460,10 @@ export class PostOffice {
   private logFailure?: Error;
   /** Session id to its held tool input, by block (C10). */
   private readonly toolInputs = new Map<string, Map<string, ToolInput>>();
+  /** Session id to its codex output still streaming, by item (review 280 C2). */
+  private readonly outputs = new Map<string, Map<string, string[]>>();
+  /** `session|item` of a codex command whose cut-short output held a secret: its tool result is logged without that output. */
+  private readonly cutSecrets = new Set<string>();
   /** Sessions whose opening record is being written: a failure there is reported by the refused send alone (C13). */
   private readonly openingWrites = new Set<string>();
   /** Sessions whose `opened` record is being written. */
@@ -560,6 +583,21 @@ export class PostOffice {
     const soldier = session.spec.key;
     this.trackToolInput(session, event);
     this.trackBlock(session, event);
+    const piece = vendorDelta(event);
+    if (piece) {
+      this.options.onEvent?.(redact({ soldier, ...event }, this.secrets) as OfficeEvent);
+      if (piece.output) this.holdOutput(session, piece.output.item, piece.output.text);
+      return;
+    }
+    const done = vendorFrame(event);
+    const item = done?.method === "item/completed" ? done.params?.item : undefined;
+    if (item?.id !== undefined && this.flushOutputs(session, String(item.id), typeof item.aggregatedOutput === "string" ? item.aggregatedOutput : undefined)) {
+      // Codex cut a secret's output short, maybe past the key's header: neither this frame nor the tool result made from it keeps it.
+      this.cutSecrets.add(`${session.id}|${String(item.id)}`);
+      event = { ...event, data: { ...done, params: { ...done!.params, item: { ...item, aggregatedOutput: REDACTED } } } } as ChannelEvent;
+    }
+    const result = event.type === "tool_result" && event.data && typeof event.data === "object" ? event.data as { id?: unknown } : undefined;
+    if (result && this.cutSecrets.delete(`${session.id}|${String(result.id)}`)) event = { ...event, data: { ...result, aggregatedOutput: REDACTED } } as ChannelEvent;
     const kind = FRAGMENT_KINDS.find((name) => name === event.type);
     if ((kind && typeof event.data === "string") || isDelta(event)) {
       this.options.onEvent?.(redact({ soldier, ...event }, this.secrets) as OfficeEvent);
@@ -637,6 +675,39 @@ export class PostOffice {
     if (!turnOver) return;
     this.writeToolInputs(session, [...(this.toolInputs.get(session.id)?.values() ?? [])]);
     this.toolInputs.delete(session.id);
+    this.flushOutputs(session);
+  }
+
+  /** Review 280 C2: one piece of a codex item's streamed output, held until the item, the turn or the process ends. */
+  private holdOutput(session: Session, item: string, text: string): void {
+    const held = this.outputs.get(session.id) ?? new Map<string, string[]>();
+    this.outputs.set(session.id, held);
+    const parts = held.get(item) ?? [];
+    parts.push(text);
+    held.set(item, parts);
+  }
+
+  /**
+   * Writes held output joined, so it is redacted as one text: one item at its end, or every item at the turn's or the process's
+   * end (an interrupt, a crash), marked unfinished. An item whose end carries the same output is logged by that frame instead;
+   * one that codex cut short keeps the joined text, whose key header the cut may have left out. True when that joined text held a
+   * secret, so the frame's own cut output must not be logged.
+   */
+  private flushOutputs(session: Session, item?: string, whole?: string): boolean {
+    const held = this.outputs.get(session.id);
+    if (!held) return false;
+    const ended = [...held].filter(([key]) => item === undefined || key === item);
+    for (const [key] of ended) held.delete(key);
+    if (held.size === 0) this.outputs.delete(session.id);
+    const written = ended.map(([key, parts]) => [key, parts.join("")] as const).filter(([, text]) => text !== whole);
+    if (written.length === 0) return false;
+    const secret = whole !== undefined && written.some(([, text]) => redact(text, this.secrets) !== text);
+    this.logPending = this.logPending.then(async () => {
+      for (const [key, text] of written) {
+        await this.logs.write(session.id, { soldier: session.spec.key, type: "output", item: key, ...(item === undefined ? { unfinished: true } : {}), text, time: new Date().toISOString() });
+      }
+    }).catch(() => {});
+    return secret;
   }
 
   /** The office with PO-1's recovery tried, for callers that hold the folder themselves. A held recovery resumes at the next open. */

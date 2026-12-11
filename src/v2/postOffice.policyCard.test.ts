@@ -5,6 +5,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { makeRoster } from "../core/roster.testutil.js";
 import { makeRepo } from "../workspace/testRepo.testutil.js";
 import type { ChannelOptions, NativeChannel } from "./channel.js";
 import { credential } from "./fixture-main.testutil.js";
@@ -97,6 +98,18 @@ describe("the soldier policy's trust card at post office start (ARM-9, M2-AC13)"
     const shown = await card(t.office.armyTrusted());
     expect(policyRow(shown)).toMatchObject({ state: "new", changes: [{ soldier: "Hunter", cli: "agy", model: "gemini-x", change: "build added" }] });
     expect(t.started).toHaveLength(0);
+  });
+
+  it("names a supplied roster's soldier on the policy row by its supplied name, not its key (review 280 C5)", async () => {
+    const repo = makeRepo({ "README.md": "x\n", ...TEXT }); repos.push(repo);
+    const home = await mkdtemp(join(homedir(), ".sa-test-policy-card-home-")); homes.push(home);
+    const policy = JSON.stringify({ version: 1, models: [{ cli: "agy", model: "gemini-x", kinds: ["build", "review", "research", "test"] }] });
+    const office = await PostOffice.create({ cwd: repo.dir, credential, trustHome: home, restartDelaysMs: [0, 0, 0], policy: loadPolicy({ SHADOW_POLICY: policy }),
+      roster: makeRoster({ scout: { cli: "agy", model: "gemini-x", roles: ["review"], write: false } }), names: new Map([["scout", "Hunter"]]),
+      channelFactory: () => { throw new Error("no soldier starts before the card is accepted"); } });
+    offices.push(office);
+    const shown = await card(office.armyTrusted());
+    expect(policyRow(shown)).toMatchObject({ state: "new", changes: [{ soldier: "Hunter", cli: "agy", model: "gemini-x", change: "build added" }] });
   });
 
   it("starts soldiers once the owner accepts the card, and keeps starting them after", async () => {
