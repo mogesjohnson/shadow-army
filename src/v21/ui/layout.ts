@@ -1,5 +1,6 @@
 // Pure layout for the War Table: rows of styled segments, exactly `w` cells wide. No Ink, so the mod can reuse it.
 import stringWidth from "string-width";
+import { GROK_UNTESTED, untested } from "./grokUntested.js";
 import { STATES, WORD, needs, safeText, toAscii, type ArmyView, type Soldier, type Tone } from "./model.js";
 
 export interface Seg { text: string; tone?: Tone; bold?: boolean }
@@ -73,6 +74,7 @@ function stripItem(s: Soldier, mode: StripMode): Row {
     seg(safeText(mode === "tag" ? s.tag : s.name), s.colour, true),
   ];
   if (word) row.push(seg(` ${word}`, look.tone, look.bold));
+  if (untested(s.host)) row.push(seg(` ${GROK_UNTESTED}`, "wn"));
   if (mode === "full" && s.tokensK) row.push(seg(" "), ...cell5(s.tokensK), seg(` ${kfmt(s.tokensK)}`, "dm"));
   if (mode === "tokens" && s.tokensK) row.push(seg(` ${kfmt(s.tokensK)}`, "dm"));
   return row;
