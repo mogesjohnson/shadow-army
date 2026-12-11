@@ -1,16 +1,16 @@
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { existsSync, linkSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync } from "node:fs";
+import { existsSync, linkSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, unlinkSync } from "node:fs";
 import { describe, expect, it, vi } from "vitest";
 import { armyMark, type GitFactory } from "./snapshot.js";
 import { HarnessGit } from "./git/harness.js";
 import { HarnessHold } from "./git/hold.js";
-import { git } from "../workspace/git.js";
+import { canonicalPath, git } from "../workspace/git.js";
 import { makeRepo } from "../workspace/testRepo.testutil.js";
 import { makeRoster } from "../core/roster.testutil.js";
 import type { ChannelOptions, NativeChannel } from "./channel.js";
-import { PostOffice, type OfficeEvent } from "./postOffice.js";
+import { findRepo, PostOffice, type OfficeEvent } from "./postOffice.js";
 import { credential, factory, roster, until } from "./fixture-main.testutil.js";
 import { offices, repos, setup, snapshots, useOfficeHooks } from "./postOffice.testutil.js";
 
@@ -130,6 +130,19 @@ describe("M1b-26 harness git and outside snapshots", () => {
     const outside = mkdtempSync(join(homedir(), ".sa-test-nogit-"));
     try { await expect(PostOffice.create({ cwd: outside, credential, roster })).rejects.toThrow("the army runs only inside a git working tree"); }
     finally { rmSync(outside, { recursive: true, force: true }); }
+  });
+
+  it("finds the repository through a junction, as git does, and still refuses one into a folder git rejects", () => {
+    const repo = makeRepo(); repos.push(repo);
+    const outside = mkdtempSync(join(homedir(), ".sa-test-nogit-"));
+    const alias = join(tmpdir(), `sa-test-alias-${process.pid}-${Date.now()}`), stray = `${alias}-nogit`;
+    symlinkSync(join(repo.dir, "src"), alias, "junction");
+    symlinkSync(outside, stray, "junction");
+    try {
+      // The folder git names from the junction, not the junction's own parents (the mod relay starts in such a folder).
+      expect(canonicalPath(findRepo(alias).workTree)).toBe(canonicalPath(repo.git("rev-parse", "--show-toplevel")));
+      expect(() => findRepo(stray)).toThrow("the army runs only inside a git working tree");
+    } finally { unlinkSync(alias); unlinkSync(stray); rmSync(outside, { recursive: true, force: true }); }
   });
 });
 
