@@ -61,7 +61,9 @@ describe("the post office keeps each soldier's meter (SES-2, SES-3, SES-8)", () 
 
   it("keeps a newer request's 165,000 over an older request's late 142,000, and takes a newer request's 40,000 after a compaction", async () => {
     const { office, fake } = await makeOffice();
-    fake.turns.push(emitting(streamStart("msg_A", 120_000), streamStart("msg_B", 165_000), assistant("msg_A", 142_000)));
+    // claude's `model_changed` frame between a frame and its usage event leaves the identity (review self-review P3).
+    const late = assistant("msg_A", 142_000);
+    fake.turns.push(emitting(streamStart("msg_A", 120_000), streamStart("msg_B", 165_000), [late[0]!, { type: "raw", data: { type: "model_changed" } }, late[1]!]));
     await office.send("scout", "look");
     expect(office.meter("scout")).toMatchObject({ contextTokens: 165_000, nearHandoff: true });
     fake.turns.push(emitting(streamStart("msg_C", 40_000)));
@@ -153,6 +155,37 @@ describe("the handoff at the line (SES-4, M4-AC2)", () => {
     await held;
     expect(fake.instructions[1]).not.toContain("handoff summary");
     expect(fake.sent.at(-1)).toBe("next task");
+  });
+
+  it("a stop on the turn that reached the line stops the request too, and the card is ready with the reason", async () => {
+    const { office, fake } = await makeOffice({ handoffAt: { scout: 100_000 } });
+    let end!: () => void;
+    const gate = new Promise<void>((done) => { end = done; });
+    fake.turns.push(async (emit) => { emitting(assistant("msg_A", 120_000))(emit, ""); await gate; return { status: "interrupted" }; });
+    const turn = office.send("scout", "look");
+    await until(() => office.handoff("scout") !== undefined);
+    await office.interrupt("scout");
+    end();
+    await turn;
+    await until(() => office.handoff("scout")?.state === "handoff ready");
+    expect(office.handoff("scout")).toMatchObject({ reason: "you stopped the turn before the request went" });
+    expect(fake.sent).toEqual(["look"]);
+  });
+
+  it("a message sent after keep going waits behind the messages the card held", async () => {
+    const { office, fake, open } = await crossed();
+    open();
+    await until(() => office.handoff("scout")?.state === "handoff ready");
+    let end!: () => void;
+    const gate = new Promise<void>((done) => { end = done; });
+    fake.turns.push(async () => { await gate; }, () => {});
+    const first = office.send("scout", "one");
+    office.keepGoing("scout");
+    const later = office.send("scout", "two");
+    await until(() => fake.sent.includes("one"));
+    end();
+    await Promise.all([first, later]);
+    expect(fake.sent.slice(-2)).toEqual(["one", "two"]);
   });
 
   it("a session closed before the owner chooses fails its held messages with the reason, never silently", async () => {

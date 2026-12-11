@@ -510,6 +510,8 @@ export class PostOffice {
   /** SES-4: each soldier's open handoff, and the summary its next session starts with, by soldier key. */
   private readonly handoffs = new Map<string, Handoff>();
   private readonly carried = new Map<string, string>();
+  /** SES-4, MSG-3: messages a closed card let go, still going one at a time; a new message waits behind them. */
+  private readonly draining = new Map<string, HeldMessage[]>();
   /** PO-15: soldiers whose containment failed at their close; nothing restarts them by itself. */
   readonly downSoldiers = new DownSoldiers();
   private readonly opening = new Map<string, Promise<Session>>();
@@ -1256,6 +1258,8 @@ export class PostOffice {
 
   async open(key: string, options: TurnOptions = {}): Promise<{ soldier: string; cwd: string; session: string; branch?: string }> {
     this.check();
+    // SES-4: the fresh session an accepted handoff starts is that accept's, with its summary.
+    if (this.handoffs.get(key)?.accepting) throw new Error(`${key} is starting a fresh session from its handoff; open it once that is done`);
     let existing = this.sessions.get(key);
     if (existing?.down) {
       if (existing.containmentFailed && !await this.nothingStarted(existing)) {
@@ -1323,7 +1327,10 @@ export class PostOffice {
     const key = session.spec.key;
     let summary: string | undefined, reason: string | undefined;
     try {
-      while (session.active) await session.active.catch(() => {});
+      // The turn that reached the line, and any restart it left, end first; a stop on that turn stops the request too (MSG-9).
+      while (session.active || session.restart) await (session.active ?? session.restart)!.catch(() => {});
+      if (session.stopRequested) throw new Error("you stopped the turn before the request went");
+      if (session.trustWait) throw session.trustWait;
       if (session.down || this.sessions.get(key) !== session) throw new Error(`${key}'s session ended before the request went`);
       const result = await this.turn(session, HANDOFF_REQUEST);
       if (result.status === "completed" && result.text.trim()) summary = result.text.trim();
@@ -1338,9 +1345,10 @@ export class PostOffice {
   /** SES-4: waits while the soldier's handoff is open; returns the call that lets the next held message on. */
   private heldForHandoff(key: string): Promise<() => void> {
     const handoff = this.handoffs.get(key);
-    if (!handoff) return Promise.resolve(() => {});
-    this.record({ soldier: key, type: "notice", data: { kind: "held", message: `${key}: the message waits for your handoff choice` } });
-    return new Promise((go, fail) => handoff.held.push({ go, fail }));
+    const queue = handoff?.held ?? this.draining.get(key);
+    if (!queue) return Promise.resolve(() => {});
+    if (handoff) this.record({ soldier: key, type: "notice", data: { kind: "held", message: `${key}: the message waits for your handoff choice` } });
+    return new Promise((go, fail) => queue.push({ go, fail }));
   }
 
   private readyCard(key: string): Handoff {
@@ -1359,11 +1367,13 @@ export class PostOffice {
     const waiting = handoff.held.splice(0);
     const next = (): void => {
       const open = this.handoffs.get(key);
-      if (open) { open.held.unshift(...waiting.splice(0)); return; }
+      if (open) open.held.unshift(...waiting.splice(0));
+      const one = open ? undefined : waiting.shift();
+      if (!one) { if (this.draining.get(key) === waiting) this.draining.delete(key); return; }
       let once = false;
-      waiting.shift()?.go(() => { if (!once) { once = true; next(); } });
+      one.go(() => { if (!once) { once = true; next(); } });
     };
-    next();
+    if (waiting.length) { this.draining.set(key, waiting); next(); }
   }
 
   /** Nothing held is dropped silently (MSG-3): each held message fails with the reason. */
@@ -1398,9 +1408,10 @@ export class PostOffice {
     handoff.accepting = true;
     try { await this.closeSession(key); } catch (error) { handoff.accepting = false; throw error; }
     const summary = edited ?? handoff.summary;
-    // An open that fails keeps the summary for the soldier's next session.
+    // An open that fails keeps the summary for the soldier's next session: the one the accept asked for.
     if (summary !== undefined) this.carried.set(key, summary.replace(new RegExp(this.secrets[0]!, "gi"), REDACTED));
-    try { return { session: (await this.open(key, claims ? { claims: [...claims] } : {})).session }; }
+    // Opens and sends wait or are refused while accepting, so the session made here is the one that takes the summary.
+    try { return { session: (await this.session(key, claims ? [...claims] : undefined)).id }; }
     finally { this.endHandoff(key, handoff, edited === undefined ? "accepted" : "edited"); }
   }
 
@@ -1898,7 +1909,9 @@ export class PostOffice {
         if (generation !== session.generation) return;
         this.recordNative(session, event);
         // Review 278 C2: a frame names the request its usage event, right after it, reports on.
-        if (event.type === "raw") session.frameId = claudeRequest(session, event.data);
+        // Only claude's conversation frames (those with `parent_tool_use_id`) name one: a synthetic frame between a frame and its
+        // usage event, such as `model_changed`, leaves it.
+        if (event.type === "raw" && typeof event.data === "object" && event.data !== null && "parent_tool_use_id" in event.data) session.frameId = claudeRequest(session, event.data);
         session.meter = trackAfter(session.meter!, event, event.type === "raw" || event.type === "usage" ? session.frameId : undefined);
         if (event.type === "usage") this.lineReached(session);
         const task = taskFrame(event);
@@ -2059,7 +2072,7 @@ export class PostOffice {
     this.check();
     if (!text.trim()) throw new Error("message is empty");
     // SES-4, MSG-3: a message to a soldier whose handoff is open waits for the owner's choice, then goes in order.
-    const next = this.handoffs.has(key) ? await this.heldForHandoff(key) : () => {};
+    const next = this.handoffs.has(key) || this.draining.has(key) ? await this.heldForHandoff(key) : () => {};
     try { return await this.turn(await this.session(key, options.claims, options.exact), text); } finally { next(); }
   }
 
@@ -2391,7 +2404,8 @@ export class PostOffice {
     await this.opening.get(key)?.catch(() => {});
     const session = this.sessions.get(key);
     if (!session || (only !== undefined && session.id !== only)) return;
-    if (this.handoffs.get(key)?.session === session.id && !this.handoffs.get(key)!.accepting) this.dropHandoff(key, "its session closed before you chose");
+    // A card whose session a reconnect replaced goes with the soldier's close too.
+    if (this.handoffs.has(key) && !this.handoffs.get(key)!.accepting) this.dropHandoff(key, "its session closed before you chose");
     session.down = true;
     session.wake?.();
     session.guardHold?.abort();

@@ -70,7 +70,7 @@ export interface MeterTrack {
   meter: Meter;
   ids: readonly string[];
 }
-/** Enough identities to place a late reading among the last few turns' requests. */
+/** Enough identities to place a late reading among the last few turns' requests; one older than the last 64 is taken as new. */
 const TRACKED_IDS = 64;
 const isMainReading = (event: ChannelEvent): boolean =>
   event.type === "usage" && typeof event.data === "object" && event.data !== null && (event.data as { scope?: unknown }).scope === "main";
