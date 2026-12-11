@@ -10,9 +10,9 @@ import { plain, rowWidth } from "./layout.js";
 // The design's out/d1.txt without the canvas's right padding and the host's own last three lines.
 const WORK_144 = String.raw`
  SHADOW ARMY  war table  run r-0412 · 6 soldiers                                                                  2 working  1 needs you  1 cold
- focus: pane   ! 1 NEEDS YOU   Beru asks: Run this command?   the table is the pane zoomed; esc returns it to its width
+ focus: pane   ! 1 NEEDS YOU   Beru grok: untested asks: Run this command?   the table is the pane zoomed; esc returns it to its width
  ╭─  ▶ Iron  · build ─────────────────────────╮ ╭─ Igris · build ────────────────────────────╮ ┏━ Beru · build ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓
- │ ◐ working  2:14              claude-sonnet │ │ ⚠ near handoff  6:02             codex-sol │ ┃ ! waiting on you                      grok ┃
+ │ ◐ working  2:14              claude-sonnet │ │ ⚠ near handoff  6:02             codex-sol │ ┃ ! waiting on you            grok: untested ┃
  │ toggle in settings                         │ │ theme tokens                               │ ┃ asks: Run this command?                    ┃
  │ ↳ Edit Page.tsx +18 −2                     │ │ ↳ Bash npm test                            │ ┃ 1-3 answer in the card                     ┃
  │ ▓▓▓▓▓▓░░░░ 112k/200k handoff               │ │ ▓▓▓▓▓▓▓▓▓░ 181k/200k handoff               │ ┃ ▓▓▓░░░░░░░ 64k/200k handoff                ┃
@@ -39,12 +39,12 @@ const WORK_144 = String.raw`
 │ 14:32:30  Beru    ! you      asks: Run this command?                                                                          waiting on you │
 │ 14:32:40  Monarch ■ Kaisel   brief "review the toggle" · queued, cold                                                               … queued │
 ╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
- army  ◐ Iron ▓▓▓░░ 112k  ⚠ Igris ▓▓▓▓▓ 181k  ! Beru waiting ▓▓░░░ 64k  ○ Tusk ▓░░░░ 38k  ❄ Kaisel ▓▓▓▓░ 142k  · Bellion`.slice(1).split("\n");
+ army  ◐ Iron ▓▓▓░░ 112k  ⚠ Igris ▓▓▓▓▓ 181k  ! Beru waiting grok: untested ▓▓░░░ 64k  ○ Tusk ▓░░░░ 38k  ❄ Kaisel ▓▓▓▓░ 142k  · Bellion`.slice(1).split("\n");
 const NEEDS_110 = String.raw`
  SHADOW ARMY  war table  run r-0412 · 6 soldiers                                 1 working  2 need you  1 cold
- focus: pane   ! 2 NEED YOU   Beru asks: Run this command? · Igris handoff ready   Tab jumps · 1-3 answer
+ focus: pane   ! 2 NEED YOU   Beru grok: untested asks: Run this command? · Igris handoff ready   Tab jumps ·…
  ╭─ Iron ──────────────────────────╮ ┏━ Igris ━━━━━━━━━━━━━━━━━━━━━━━━━┓ ┏━  ▶ Beru  ━━━━━━━━━━━━━━━━━━━━━━┓
- │ ◐ working  2:14   claude-sonnet │ ┃ ⇥ handoff ready       codex-sol ┃ ┃ ! waiting on you           grok ┃
+ │ ◐ working  2:14   claude-sonnet │ ┃ ⇥ handoff ready       codex-sol ┃ ┃ ! waiting on you grok: untested ┃
  │ build · toggle in settings      │ ┃ build · handoff summary saved   ┃ ┃ build · asks: Run this command? ┃
  │ ↳ Edit Page.tsx +18 −2          │ ┃ a accept  e edit  g go on       ┃ ┃ 1-3 answer in the card          ┃
  │ ▓▓▓▓▓▓░░░░ 112k/200k handoff    │ ┃ ▓▓▓▓▓▓▓▓▓▓ 200k/200k handoff    ┃ ┃ ▓▓▓░░░░░░░ 64k/200k handoff     ┃
@@ -53,7 +53,7 @@ const NEEDS_110 = String.raw`
                   │                                   ⇥                                   !
 ╔═ MONARCH you + Claude ═════════════════════════════════════════════════════════════════════════════════════╗
 ║ briefs  4 sent · 1 answered · 1 queued                                          2:41 since the first brief ║
-║ ! waiting on you  Beru, Igris                                           $0.58 where the CLIs report a cost ║
+║ ! waiting on you  Beru grok: untested, Igris                            $0.58 where the CLIs report a cost ║
 ║ talk  Igris ◆▸ Iron  "tokens ready: bg.dark, text.dark"  (one line in Claude's transcript, MSG-6)          ║
 ╚════════════════════════════════════════════════════════════════════════════════════════════════════════════╝
                   │                                   ┊                                   ┆
@@ -64,26 +64,26 @@ const NEEDS_110 = String.raw`
  ┆ ▓▓░░░░░░░░ 38k/200k handoff     ┆ ┆ ▓▓▓▓▓▓▓░░░ 142k/200k handoff    ┆ ┆                                 ┆
  ┆                                 ┆ ┆                                 ┆ ┆                                 ┆
  ╰┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄╯ ╰┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄╯ ╰┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄╯
-┏━ ! Beru grok asks   2 need you  Tab: next → Igris ⇥ ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓
+┏━ ! Beru grok: untested grok asks   2 need you  Tab: next → Igris ⇥ ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓
 ┃ worktree  shadow/beru-4      asked  14:32:30      waiting  0:15                                            ┃
 ┃ grok asks:  Run this command?    npm run lint -- --fix                                                     ┃
 ┃ 1 Allow once      2 Allow for this session      3 Reject      grok own prompt, relayed unchanged           ┃
 ┃ Beru turn is paused until you answer · 64k / 200k handoff · 25% window · grok has no known cache lifetime  ┃
 ┃ 1-3 answer with the pane keys (HOST-5) · esc later · the table keeps this card pinned                      ┃
 ┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛
- army  ◐ Iron 112k  ⇥ Igris handoff 181k  ! Beru waiting 64k  ○ Tusk 38k  ❄ Kaisel 142k  · Bellion`.slice(1).split("\n");
+ army  ◐ Iron  ⇥ Igris handoff  ! Beru waiting grok: untested  ○ Tusk  ❄ Kaisel  · Bellion`.slice(1).split("\n");
 const FOLD_72 = String.raw`
  SHADOW ARMY  war table                            1 working  2 need you
  focus: pane   ! 2 NEED YOU   Tab next
  MONARCH briefs 4 sent · 1 answered · 1 queued              2:41 · $0.58
  ├─ Ir ◐ working         ▓▓▓▓▓▓░░░░ 112k  ↳ Edit Page.tsx
  ├─ Ig ⇥ handoff ready   ▓▓▓▓▓▓▓▓▓▓ 200k  a accept  e edit
- ├─ Be ! waiting on you  ▓▓▓░░░░░░░  64k  1-3 answer
+ ├─ Be ! waiting on you grok: untested ▓▓▓░░░░░░░  64k  1-3 answer
  ├─ Tu ○ idle            ▓▓░░░░░░░░  38k
  ├─ Ka ❄ cold            ▓▓▓▓▓▓▓░░░ 142k  cold · tools changed
  └─ Bl · not started     ░░░░░░░░░░
 
-┏━ ! Beru grok asks  1/2 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓
+┏━ ! Beru grok: untested grok asks  1/2 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓
 ┃ grok asks: Run this command?  npm run lint -- --fix                  ┃
 ┃ 1 Allow once   2 Allow for this session   3 Reject                   ┃
 ┃ grok own prompt, relayed unchanged                                   ┃

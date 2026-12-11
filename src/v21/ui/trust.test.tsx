@@ -156,4 +156,18 @@ describe("w418 trust card keys", () => {
     await app.waitUntilExit();
     expect(m.calls.some((c) => c.action === "trust")).toBe(false);
   });
+
+  it("marks a grok soldier's row untested and leaves the others", () => {
+    const row = (cli: string) => trustRows(100, { rows: [{ kind: "soldier", name: "Beru", cli, model: "m", autonomy: "auto" }] as never, typed: "", hint: "h" }, 12).map((r) => r.map((x) => x.text).join("")).join("\n");
+    expect(row("grok")).toContain("Beru · grok: untested · m · auto");
+    expect(row("claude")).not.toContain("untested");
+  });
+
+  it("keeps the whole label and the question at 44 columns, cutting the model and the name before the label", () => {
+    const rows = (name: string) => trustRows(44, { rows: [{ kind: "soldier", name, cli: "grok", model: "grok-4.7", autonomy: "full" }] as never, typed: "", hint: "h" }, 14).map((r) => r.map((x) => x.text).join("").trimEnd());
+    expect(rows("Beru").find((l) => l.includes("Beru"))).toBe("   Beru · grok: untested · grok-4.7 · full");
+    const long = rows("B".repeat(60));
+    expect(long.filter((l) => l.includes("grok: untested"))).toHaveLength(1);
+    expect(long.join("\n")).toContain("Trust this folder's Shadow Army files?");
+  });
 });

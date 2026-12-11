@@ -1,5 +1,7 @@
 # grok contract fixture (M2-AC1, M2-AC2, M2-AC6, M2-AC7, M2-AC11)
 
+> **grok: untested (no subscription, 2026-12-10): built and tested against fakes only; live runs and recordings are not possible.**
+
 Not recorded yet: it waits on the owner's recording (VER-4), as claude's and codex's do. `src/v2/grok.test.ts` covers the same rules with hand-written ACP frames shaped like grok 1.0.70's real ones from probe P-1 and spike S6. The fixture replays a real session through `GrokChannel`.
 
 ## What it must hold

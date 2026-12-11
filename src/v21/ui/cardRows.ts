@@ -2,6 +2,8 @@
 import { STATES, needs, safeText, toAscii, type Soldier, type SoldierState, type Tone } from "./model.js";
 import { cells, fit, lr, rowWidth, takeCells, type Row, type Seg } from "./layout.js";
 
+import { GROK_UNTESTED, untested } from "./grokUntested.js";
+
 const segmenter = new Intl.Segmenter(undefined, { granularity: "grapheme" });
 
 /** What a card shows beyond the view model's soldier. */
@@ -44,6 +46,10 @@ function stateRow(s: Soldier, elapsed: string | undefined, inner: number, seg: M
   const look = STATES[s.state];
   const left = [seg(`${look.glyph} ${look.word}`, look.tone, look.bold)];
   if (elapsed) left.push(seg(`  ${safeText(elapsed)}`, "dm"));
+  // A grok soldier's state line ends in the whole label in place of its host name; a line too short for it is drawn the usual way.
+  const label = untested(s.host) ? seg(GROK_UNTESTED, "wn") : undefined;
+  if (label && rowWidth(left) + 1 + rowWidth([label]) <= inner) return lr(left, [label], inner);
+  if (label && elapsed && rowWidth([left[0]]) + 1 + rowWidth([label]) <= inner) return lr([left[0]], [label], inner);
   const room = inner - rowWidth(left) - 1;
   const host = seg(safeText(s.host), "dm");
   // The host is cut to the room left; under four cells it would say nothing, so it is dropped.
@@ -134,6 +140,15 @@ export function cardRows(s: Soldier, info: CardInfo, opts: CardOpts): Row[] {
     while (body.length < 5) body.push([]);
   } else {
     body = [stateRow(s, info.elapsed, inner, seg), narrow ? [seg(`${role} · `, "dm"), task] : [task], third, meter, win];
+  }
+
+  // A card whose state line had no room for the label carries it on a row of its own: the last empty row below, else the context line's.
+  if (untested(s.host) && !body[0].some((x) => x.text === GROK_UNTESTED)) {
+    const at = [4, 2, 3].find((i) => i < body.length && !body[i].length);
+    const label = [seg(GROK_UNTESTED, "wn")];
+    if (at !== undefined) body[at] = label;
+    else if (decision) body.push(label);
+    else body[4] = label;
   }
 
   const col = Math.floor((w - 1) / 2);
