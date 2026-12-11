@@ -20,6 +20,7 @@ import { ClaudeChannel } from "./claude.js";
 import { CodexChannel } from "./codex.js";
 import { GrokChannel } from "./grok.js";
 import { buildStandingInstructions, InstructionsTooLargeError, MAX_INSTRUCTION_TOKENS } from "./instructions.js";
+import { handoffLineFor, readMeter, trackAfter, type MeterReading, type MeterTrack } from "./meter.js";
 import { redact, REDACTED, SessionLogs } from "./logs.js";
 import { EVENT_BACKLOG_LIMIT } from "./watch.js";
 import { compareStart, containmentFailedMessage, DownSoldiers, holdGuardOpen, parseTreeLine, readTrees, stillRunning, TreeRecord, treesDir, windowsIdentity, type Identity, type Leftover, type ProcessOps } from "./contain/trees.js";
@@ -190,6 +191,8 @@ export interface OfficeOptions {
   trustHome?: string;
   /** ARM-9: the soldier policy as loaded; tests pass their own. Default: read once from `SHADOW_POLICY` at construction. */
   policy?: PolicyLoad;
+  /** SES-8: each soldier's handoff line, by key; one with none, or none positive, uses 180k. Kept below a reported window. */
+  handoffAt?: Readonly<Record<string, number>>;
 }
 
 /** Why a CLI has no live channel yet, or undefined for one that has: claude, codex (CH-3) and grok (CH-4). agy waits on S-13. */
@@ -344,6 +347,26 @@ interface Session {
   refusedTasks?: Map<string, string>;
   /** ARM-7 (#143 C6): the card a restart met, or (F6) why its gate could not run; the next owner use tries again or gets it. */
   trustWait?: TrustNeeded | GateFailed;
+  /** SES-2 (review 278 C2): the meter of the CLI's current conversation, and the claude request the latest frame and stream named. */
+  meter?: MeterTrack;
+  frameId?: string;
+  streamId?: string;
+}
+
+/**
+ * Review 278 C2: the claude API request a main-conversation frame reports on, so a usage event (emitted right after its
+ * frame) carries its identity: an `assistant` frame's message id, and a stream's from its `message_start` to its
+ * `message_stop`. Other frames, other CLIs' and a subagent's included, name none, and their readings keep arrival order.
+ */
+function claudeRequest(session: Session, frame: unknown): string | undefined {
+  const one = frame as { type?: unknown; parent_tool_use_id?: unknown; message?: { id?: unknown }; event?: { type?: unknown; message?: { id?: unknown } } } | undefined;
+  if (!one || one.parent_tool_use_id !== null) return undefined;
+  if (one.type === "assistant") return typeof one.message?.id === "string" ? one.message.id : undefined;
+  if (one.type !== "stream_event") return undefined;
+  if (one.event?.type === "message_start") session.streamId = typeof one.event.message?.id === "string" ? one.event.message.id : undefined;
+  const id = session.streamId;
+  if (one.event?.type === "message_stop") session.streamId = undefined;
+  return id;
 }
 
 /** The owner's one-line notice for a CLI backing off before an API retry. */
@@ -1246,6 +1269,17 @@ export class PostOffice {
     return { soldier: key, cwd: session.cwd, session: session.id, ...(session.write ? { branch: session.write.ws.branch } : {}) };
   }
 
+  /** SES-8: the soldier's handoff line, kept below the window its CLI reported. */
+  private lineOf(session: Session): number {
+    return handoffLineFor(this.options.handoffAt?.[session.spec.key], session.meter?.meter.contextWindow);
+  }
+
+  /** SES-2, SES-3: the soldier's meter on its own handoff line, for the panes; undefined until its CLI has reported a size. */
+  meter(key: string): MeterReading | undefined {
+    const session = this.sessions.get(key);
+    return session?.meter && readMeter(session.meter.meter, this.lineOf(session));
+  }
+
   /** The current session's identity and role, read from the office's own state (#94 C10). */
   held(key: string): { session: string; writer: boolean; used: boolean } | undefined {
     const session = this.sessions.get(key);
@@ -1726,12 +1760,19 @@ export class PostOffice {
     const generation = ++session.generation;
     session.restartPending = false;
     session.identified = false;
+    // SES-2: a new process starts a new conversation (CH-9's resume is later), so only the window it reported is kept.
+    const window = session.meter?.meter.contextWindow;
+    session.meter = { meter: window === undefined ? {} : { contextWindow: window }, ids: [] };
+    session.frameId = session.streamId = undefined;
     // ARM-9: the CLI's environment carries no `SHADOW_POLICY`; a test's factory passes it on with the rest of the options.
     const make = session.spec.cli === "codex" || session.spec.cli === "grok" ? this.vendorFactories[session.spec.cli] : this.factory;
     session.channel = make(withSoldierEnvironment({ cwd: session.cwd, model: session.spec.model, autonomy: session.spec.autonomy, instructions: session.instructions,
       onEvent: (event: ChannelEvent) => {
         if (generation !== session.generation) return;
         this.recordNative(session, event);
+        // Review 278 C2: a frame names the request its usage event, right after it, reports on.
+        if (event.type === "raw") session.frameId = claudeRequest(session, event.data);
+        session.meter = trackAfter(session.meter!, event, event.type === "raw" || event.type === "usage" ? session.frameId : undefined);
         const task = taskFrame(event);
         if (task) {
           // A duplicate notification changes nothing; one before its start (out of order) keeps that start from opening the task.
