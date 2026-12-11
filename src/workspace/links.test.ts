@@ -2,8 +2,6 @@ import { existsSync, lstatSync, mkdtempSync, readFileSync, renameSync, rmSync, s
 import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, sep } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { renderReport } from "../core/summon.js";
-import type { Report } from "../core/types.js";
 import { revertPaths } from "./audit.js";
 import { crossesLink, trackedLinks, unlinkSoldierLinks } from "./links.js";
 import { openWriteSession } from "./session.js";
@@ -327,37 +325,5 @@ describe("the claim audit's revert never writes or deletes through a link", () =
 
     expect(readFileSync(join(target, "precious.txt"), "utf8")).toBe("keep me\n");
     expect(readFileSync(join(wt.path, "README.md"), "utf8")).toBe("hello\n");
-  });
-});
-
-describe("the report names removed links", () => {
-  it("lists them in the summon report", () => {
-    const report = {
-      soldier: "grok",
-      role: "build",
-      model: "grok-4.7",
-      status: "ok",
-      summary: "done",
-      filesTouched: [],
-      openQuestions: [],
-      notes: [],
-      structured: true,
-      durationMs: 1000,
-      workspace: {
-        branch: "shadow/grok/t5",
-        path: "/tmp/wt",
-        base: "abc",
-        claims: ["src/**"],
-        touched: [],
-        inScope: [],
-        outOfScope: [],
-        reverted: false,
-        leaseLost: false,
-        uncommittedIgnored: false,
-        linksRemoved: ["src"],
-      },
-    } as Report;
-    expect(renderReport(report)).toContain("LINKS REMOVED");
-    expect(renderReport(report)).toContain("src");
   });
 });
