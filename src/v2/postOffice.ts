@@ -21,6 +21,7 @@ import { CodexChannel } from "./codex.js";
 import { GrokChannel } from "./grok.js";
 import { buildStandingInstructions, InstructionsTooLargeError, MAX_INSTRUCTION_TOKENS } from "./instructions.js";
 import { redact, REDACTED, SessionLogs } from "./logs.js";
+import { EVENT_BACKLOG_LIMIT } from "./watch.js";
 import { compareStart, containmentFailedMessage, DownSoldiers, holdGuardOpen, parseTreeLine, readTrees, stillRunning, TreeRecord, treesDir, windowsIdentity, type Identity, type Leftover, type ProcessOps } from "./contain/trees.js";
 import { launcherChanged } from "./contain/windows.js";
 import { readVerifiedTrees, sweepTrees, systemOps, type SweepOps, type VerifiedTree } from "./contain/sweep.js";
@@ -96,6 +97,11 @@ const EMPTY_ROSTER: Roster = { monarch: { default: "" }, soldiers: new Map(), gu
 
 /** Streamed fragments the log holds until their block ends (C1): thinking first, as the CLI streams it. */
 const FRAGMENT_KINDS = ["thinking", "text"] as const;
+/** ARM-7: the policy files Claude Code reads from a soldier's own checkout, gated there as the folder's are (review 294 C1). */
+const CHECKOUT_FILES = [".mcp.json", ".claude/settings.json"] as const satisfies readonly PolicyFile[];
+type CheckoutFile = (typeof CHECKOUT_FILES)[number];
+/** Review 280 C2: a codex item's streamed output, held until it ends; `dropped` counts the bytes past the bound (review 293 C1). */
+type HeldOutput = { parts: string[]; bytes: number; dropped: number };
 const frameOf = (event: ChannelEvent): { type?: unknown; event?: { type?: unknown; delta?: unknown } } | undefined =>
   event.type === "raw" && event.data && typeof event.data === "object" ? event.data as { type?: unknown; event?: { type?: unknown; delta?: unknown } } : undefined;
 /** A raw stream delta: its text reaches the log only inside the assembled block. */
@@ -171,6 +177,8 @@ export interface OfficeOptions {
   processOps?: SweepOps | null;
   /** How often a turn held for background work lists its tree again (PO-8: 1 s); tests pass less. */
   backgroundPollMs?: number;
+  /** Review 293 C1: the most codex output a session holds unwritten, in bytes (PO-7's 16 MiB); tests pass less. */
+  heldOutputBytes?: number;
   /** PO-8: how long a turn waits on processes it started before the owner is told once that s stops them (10 min); tests pass less. */
   treeNoticeMs?: number;
   /** ARM-7: the home whose `.shadow-army/trust/` holds the accepted hashes. Tests pass their own. */
@@ -471,7 +479,7 @@ export class PostOffice {
   /** Session id to its held tool input, by block (C10). */
   private readonly toolInputs = new Map<string, Map<string, ToolInput>>();
   /** Session id to its codex output still streaming, by item (review 280 C2). */
-  private readonly outputs = new Map<string, Map<string, string[]>>();
+  private readonly outputs = new Map<string, Map<string, HeldOutput>>();
   /** `session|item` of a codex command whose cut-short output held a secret: its tool result is logged without that output. */
   private readonly cutSecrets = new Set<string>();
   /** Sessions whose opening record is being written: a failure there is reported by the refused send alone (C13). */
@@ -690,18 +698,26 @@ export class PostOffice {
 
   /** Review 280 C2: one piece of a codex item's streamed output, held until the item, the turn or the process ends. */
   private holdOutput(session: Session, item: string, text: string): void {
-    const held = this.outputs.get(session.id) ?? new Map<string, string[]>();
+    const held = this.outputs.get(session.id) ?? new Map<string, HeldOutput>();
     this.outputs.set(session.id, held);
-    const parts = held.get(item) ?? [];
-    parts.push(text);
-    held.set(item, parts);
+    const output = held.get(item) ?? { parts: [], bytes: 0, dropped: 0 };
+    held.set(item, output);
+    // Review 293 C1: past the bound for the session, an item keeps what it holds and only counts the rest, so a soldier that
+    // streams on can't grow the office's memory without end. Once an item drops text, it drops all its later text too.
+    const size = Buffer.byteLength(text, "utf8");
+    const total = [...held.values()].reduce((sum, one) => sum + one.bytes, 0);
+    if (output.dropped > 0 || total + size > (this.options.heldOutputBytes ?? EVENT_BACKLOG_LIMIT)) { output.dropped += size; return; }
+    output.parts.push(text);
+    output.bytes += size;
   }
 
   /**
    * Writes held output joined, so it is redacted as one text: one item at its end, or every item at the turn's or the process's
    * end (an interrupt, a crash), marked unfinished. An item whose end carries the same output is logged by that frame instead;
    * one that codex cut short keeps the joined text, whose key header the cut may have left out. True when that joined text held a
-   * secret, so the frame's own cut output must not be logged.
+   * secret, so the frame's own cut output must not be logged. Output that dropped text past the bound is cut back to its last
+   * whole line, so no secret is kept in part, and records the bytes dropped; its frame's output, unchecked against the text
+   * dropped, is not logged either.
    */
   private flushOutputs(session: Session, item?: string, whole?: string): boolean {
     const held = this.outputs.get(session.id);
@@ -709,12 +725,15 @@ export class PostOffice {
     const ended = [...held].filter(([key]) => item === undefined || key === item);
     for (const [key] of ended) held.delete(key);
     if (held.size === 0) this.outputs.delete(session.id);
-    const written = ended.map(([key, parts]) => [key, parts.join("")] as const).filter(([, text]) => text !== whole);
+    const written = ended.map(([key, { parts, dropped }]) => {
+      const joined = parts.join(""), kept = dropped > 0 ? joined.slice(0, joined.lastIndexOf("\n") + 1) : joined;
+      return [key, kept, dropped > 0 ? dropped + Buffer.byteLength(joined, "utf8") - Buffer.byteLength(kept, "utf8") : 0] as const;
+    }).filter(([, text, dropped]) => dropped > 0 || text !== whole);
     if (written.length === 0) return false;
-    const secret = whole !== undefined && written.some(([, text]) => redact(text, this.secrets) !== text);
+    const secret = whole !== undefined && written.some(([, text, dropped]) => dropped > 0 || redact(text, this.secrets) !== text);
     this.logPending = this.logPending.then(async () => {
-      for (const [key, text] of written) {
-        await this.logs.write(session.id, { soldier: session.spec.key, type: "output", item: key, ...(item === undefined ? { unfinished: true } : {}), text, time: new Date().toISOString() });
+      for (const [key, text, dropped] of written) {
+        await this.logs.write(session.id, { soldier: session.spec.key, type: "output", item: key, ...(item === undefined ? { unfinished: true } : {}), text, ...(dropped > 0 ? { droppedBytes: dropped } : {}), time: new Date().toISOString() });
       }
     }).catch(() => {});
     return secret;
@@ -1121,7 +1140,7 @@ export class PostOffice {
     return { ok: true };
   }
 
-  /** The commit a new checkout is made from, fixed once so its `.mcp.json` is checked at that commit (C2). */
+  /** The commit a new checkout is made from, fixed once so its own policy files are checked at that commit (C2). */
   private async headCommit(): Promise<string> {
     const out = await this.officeGit.run(["rev-parse", "--verify", "HEAD^{commit}"], "other");
     const commit = out.stdout.trim();
@@ -1129,37 +1148,49 @@ export class PostOffice {
     return commit;
   }
 
-  /** ARM-7: a session's own `.mcp.json` that no working tree accepted raises the card, named for the soldier. */
-  private mcpCard(key: string, policy: Trusted, bytes: Buffer): TrustNeeded {
-    const status = policy.record?.accepted[".mcp.json"]?.length ? "changed" : "new";
-    return this.raiseCard(policy.record, [{ name: ".mcp.json", status, hash: sha256(bytes) }], policy.files, this.names.get(key) ?? shadowName(key), bytes, policy.policy);
+  /** ARM-7: a session's own `.mcp.json` or `.claude/settings.json` that no working tree accepted raises one card, named for the soldier. */
+  private checkoutCard(key: string, policy: Trusted, found: { name: CheckoutFile; bytes: Buffer }[]): void {
+    const untrusted = found.filter(({ name, bytes }) => !isAccepted(policy.record, name, sha256(bytes)));
+    if (untrusted.length === 0) return;
+    const rows = untrusted.map(({ name, bytes }): Untrusted => ({ name, status: policy.record?.accepted[name]?.length ? "changed" : "new", hash: sha256(bytes) }));
+    const mcp = untrusted.find(({ name }) => name === ".mcp.json")?.bytes;
+    throw this.raiseCard(policy.record, rows, policy.files, this.names.get(key) ?? shadowName(key), mcp, policy.policy);
   }
 
   /**
-   * C2 (ARM-7, WSP-11): the `.mcp.json` a checkout of `commit` will hold, read by harness git with checkout's own
-   * conversions before the checkout is made. One no working tree accepted raises the card, and nothing is made.
+   * C2 (ARM-7, WSP-11): the `.mcp.json` and `.claude/settings.json` a checkout of `commit` will hold, read by harness git
+   * with checkout's own conversions before the checkout is made. One no working tree accepted raises the card, and
+   * nothing is made. Review 294 C1: `claude -p` runs a committed settings file's hooks with no prompt, as it starts
+   * a committed `.mcp.json`'s servers. Only a file entry counts: a folder or submodule at the path is read as nothing.
    */
-  private async checkoutMcp(key: string, policy: Trusted, commit: string): Promise<void> {
-    const listed = await this.officeGit.run(["ls-tree", "--name-only", commit, ".mcp.json"], "other");
-    if (listed.code !== 0) throw new Error(`the checkout's .mcp.json can't be read, so nothing was started: ${listed.stderr.trim()}`);
-    if (!listed.stdout.trim()) return;
-    // F4: the commit's own attributes decide the conversions, never the folder's uncommitted `.gitattributes`; `commit` is a full ID (headCommit).
-    // Review 241 C3: git before 2.41 has no `--attr-source` and fails closed, saying which git is needed instead of its usage text.
-    const out = await this.officeGit.run([`--attr-source=${commit}`, "cat-file", "--filters", `${commit}:.mcp.json`], "other");
-    if (out.code === 129 && /unknown option:?\s+--attr-source/.test(out.stderr)) throw new Error(`the checkout's .mcp.json can't be read, so nothing was started: this git is older than ${MIN_GIT_ATTR_SOURCE}, the first to read a file by the commit's own attributes (--attr-source); update git`);
-    if (out.code !== 0) throw new Error(`the checkout's .mcp.json can't be read, so nothing was started: ${out.stderr.trim()}`);
-    const bytes = out.bytes ?? Buffer.from(out.stdout, "utf8");
-    if (!isAccepted(policy.record, ".mcp.json", sha256(bytes))) throw this.mcpCard(key, policy, bytes);
+  private async checkoutFiles(key: string, policy: Trusted, commit: string): Promise<void> {
+    const found: { name: CheckoutFile; bytes: Buffer }[] = [];
+    for (const name of CHECKOUT_FILES) {
+      const listed = await this.officeGit.run(["ls-tree", commit, "--", name], "other");
+      if (listed.code !== 0) throw new Error(`the checkout's ${name} can't be read, so nothing was started: ${listed.stderr.trim()}`);
+      if (!listed.stdout.split("\n").some((line) => /^\d+ blob [0-9a-f]+\t/.test(line) && line.slice(line.indexOf("\t") + 1) === name)) continue;
+      // F4: the commit's own attributes decide the conversions, never the folder's uncommitted `.gitattributes`; `commit` is a full ID (headCommit).
+      // Review 241 C3: git before 2.41 has no `--attr-source` and fails closed, saying which git is needed instead of its usage text.
+      const out = await this.officeGit.run([`--attr-source=${commit}`, "cat-file", "--filters", `${commit}:${name}`], "other");
+      if (out.code === 129 && /unknown option:?\s+--attr-source/.test(out.stderr)) throw new Error(`the checkout's ${name} can't be read, so nothing was started: this git is older than ${MIN_GIT_ATTR_SOURCE}, the first to read a file by the commit's own attributes (--attr-source); update git`);
+      if (out.code !== 0) throw new Error(`the checkout's ${name} can't be read, so nothing was started: ${out.stderr.trim()}`);
+      found.push({ name, bytes: out.bytes ?? Buffer.from(out.stdout, "utf8") });
+    }
+    this.checkoutCard(key, policy, found);
   }
 
-  /** C2: the made checkout's `.mcp.json`, read once just before its CLI starts there: only accepted bytes, or none, go on. */
-  private async checkedMcp(key: string, policy: Trusted, cwd: string): Promise<void> {
-    let bytes: Buffer;
-    try { bytes = await readFile(join(cwd, ".mcp.json")); } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
-      throw error;
+  /** C2: the made checkout's own files, read once just before its CLI starts there: only accepted bytes, or none, go on. */
+  private async checkedFiles(key: string, policy: Trusted, cwd: string): Promise<void> {
+    const found: { name: CheckoutFile; bytes: Buffer }[] = [];
+    for (const name of CHECKOUT_FILES) {
+      try { found.push({ name, bytes: await readFile(join(cwd, name)) }); } catch (error) {
+        // Claude Code reads nothing at a missing path, under a `.claude` that is a file, or at a folder.
+        const code = (error as NodeJS.ErrnoException).code;
+        if (code === "ENOENT" || code === "ENOTDIR" || code === "EISDIR") continue;
+        throw error;
+      }
     }
-    if (!isAccepted(policy.record, ".mcp.json", sha256(bytes))) throw this.mcpCard(key, policy, bytes);
+    this.checkoutCard(key, policy, found);
   }
 
   /** `army` for the owner's own use (ARM-7): it passes the gate first, so an untrusted folder answers with the card. */
@@ -1261,9 +1292,9 @@ export class PostOffice {
     }
     // Bad or overlapping claims throw here, naming the holder, before any process starts (WSP-2).
     // WSP-10: the worktree is made by harness git under the hold, and its identity is recorded as it is made.
-    // C2: the checkout's `.mcp.json` is checked before it is made, at the commit it will be made from.
+    // C2: the checkout's `.mcp.json` and `.claude/settings.json` are checked before it is made, at the commit it will be made from.
     const base = await this.headCommit();
-    await this.checkoutMcp(key, policy, base);
+    await this.checkoutFiles(key, policy, base);
     const ws = claims?.length ? await openWriteSession({ cwd: this.root, soldier: key, claims, ttlMs: WRITE_LEASE_MS, git: this.sessionGit(), baseRef: base }) : undefined;
     const id = `session-${randomUUID()}`;
     let snapshot: Snapshot | undefined, tree: TreeRecord | undefined;
@@ -1280,7 +1311,7 @@ export class PostOffice {
       // WSP-11: a soldier whose snapshot can't be made does not start, and never runs in the folder itself.
       if (!ws && !this.snapshots.ok) throw new Error(`${key} can't start: ${this.snapshots.reason}`);
       if (!ws && this.snapshots.ok) { await this.unheld(); snapshot = await this.openRecorded(this.snapshots.root, id, base); }
-      await this.checkedMcp(key, policy, ws ? ws.cwd : snapshot!.path);
+      await this.checkedFiles(key, policy, ws ? ws.cwd : snapshot!.path);
     } catch (error) {
       if (snapshot) await this.dropSnapshot(snapshot);
       if (!this.keepsTree(id)) await tree?.remove().catch(() => {}); await ws?.release(); throw error;
@@ -1580,15 +1611,17 @@ export class PostOffice {
         }
         const listed = await this.listWithin(session, budget);
         if (!mine()) break;
+        const exited: Identity[] = [];
         if (listed?.complete) {
           const now = new Set(listed.processes.map(identityKey));
-          for (const id of [...work.keys()]) if (!now.has(id)) { work.delete(id); if (sent.has(id)) ended++; }
+          for (const [id, one] of [...work]) if (!now.has(id)) { work.delete(id); exited.push(one); if (sent.has(id)) ended++; }
         }
         const fresh = (listed?.processes ?? []).filter((one) => !known.has(identityKey(one)));
         for (const one of fresh) { known.add(identityKey(one)); joined.push(one); }
         // C5: a process that joins while claude's task is open is held for its own lifetime, past the task's end and its follow-up.
         for (const one of await this.withoutServices(session, fresh)) { work.set(identityKey(one), one); held = true; }
-        if (fresh.length) this.record({ soldier: key, type: "background_work", data: { tasks: [...tasks], processes: fresh, ...running() } }, session);
+        // The line is the whole running count, so a process that exits mid-hold lowers it too; a listing with no change records nothing.
+        if (fresh.length || exited.length) this.record({ soldier: key, type: "background_work", data: { tasks: [...tasks], processes: fresh, ...(exited.length ? { exited } : {}), ...running() } }, session);
         if (!noticed && work.size && performance.now() >= noticeAt) {
           noticed = true;
           const limit = this.options.treeNoticeMs ?? TREE_NOTICE_MS, after = limit >= 60_000 ? `${Math.round(limit / 60_000)} min` : `${Math.round(limit / 1_000)} s`;
@@ -1828,15 +1861,15 @@ export class PostOffice {
     if (session.write && !(await this.renewLease(session))) throw new Error("the claims lease was lost, so the files may have changed hands; reconnect to start fresh");
     session.spec = spec!;
     session.instructions = buildStandingInstructions(policy.roster, spec!, { readOnly: !session.write, names: policy.names });
-    if (session.write) await this.checkedMcp(key, policy, session.cwd);
+    if (session.write) await this.checkedFiles(key, policy, session.cwd);
     else {
       if (!this.snapshots.ok) throw new Error(`${key} can't start: ${this.snapshots.reason}`);
       const base = await this.headCommit();
-      await this.checkoutMcp(key, policy, base);
+      await this.checkoutFiles(key, policy, base);
       await this.unheld();
       session.snapshot = await this.openRecorded(this.snapshots.root, `${session.id}-r${session.restarts}`, base);
       session.cwd = session.snapshot.path;
-      try { await this.checkedMcp(key, policy, session.cwd); } catch (error) {
+      try { await this.checkedFiles(key, policy, session.cwd); } catch (error) {
         if (await this.dropSnapshot(session.snapshot, session)) session.snapshot = undefined;
         throw error;
       }

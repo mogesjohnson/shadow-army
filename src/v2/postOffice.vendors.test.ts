@@ -85,7 +85,7 @@ function fakeVendors(onTurn: (cwd: string, turn: { id: string; emit: (frame: Fra
 }
 
 /** The trusted office over a roster, with codex and grok channels that find their CLI at this process's own executable. */
-async function office(soldiers: Parameters<typeof makeRoster>[0]) {
+async function office(soldiers: Parameters<typeof makeRoster>[0], extra: Partial<Parameters<typeof PostOffice.create>[0]> = {}) {
   vi.stubEnv("SHADOW_POLICY", undefined);
   const repo = makeRepo(); repos.push(repo);
   const events: OfficeEvent[] = [];
@@ -94,7 +94,7 @@ async function office(soldiers: Parameters<typeof makeRoster>[0]) {
   const command = { file: process.execPath };
   const made = await PostOffice.create({ cwd: repo.dir, credential, roster: makeRoster(soldiers), trustHome: home, restartDelaysMs: [0, 0, 0], onEvent: (event) => events.push(event),
     codexFactory: (options) => { launched.push(options); return new CodexChannel({ ...options, command }); },
-    grokFactory: (options) => { launched.push(options); return new GrokChannel({ ...options, command }); } });
+    grokFactory: (options) => { launched.push(options); return new GrokChannel({ ...options, command }); }, ...extra });
   offices.push(made);
   const shown = await made.armyTrusted().then(() => undefined, (error: unknown) => error);
   if (shown instanceof TrustNeeded) await made.trust(shown.answer.trust.card, shown.answer.trust.rows.flatMap((row) => row.kind === "file" ? [row.hash] : []));
@@ -278,6 +278,44 @@ describe("vendor output split across notifications (review 280 C2)", () => {
     const text = await logged(t.repo.dir, "migrated");
     expectNoKey(text);
     expect(text).toMatch(/"type":"output","item":"cmd-1","unfinished":true,"text":"rotating/);
+  }, 60_000);
+
+  // Review 293 C1: a bound of 20 bytes here; the office's own is PO-7's 16 MiB.
+  const LONG = ["alpha\n", "beta-partial", "rest\n", "more\n"];
+  const streamLong = (turn: { id: string; emit: (frame: Frame) => void }) => {
+    turn.emit({ method: "item/started", params: { threadId: THREAD, turnId: turn.id, item: { type: "commandExecution", id: "cmd-1", command: "make", status: "inProgress" } } });
+    for (const delta of LONG) turn.emit({ method: "item/commandExecution/outputDelta", params: { threadId: THREAD, turnId: turn.id, itemId: "cmd-1", delta } });
+  };
+
+  it("holds a command's output up to the bound, cut back to a whole line, and records the bytes dropped (review 293 C1)", async () => {
+    fakeVendors((_cwd, turn) => {
+      streamLong(turn);
+      turn.emit({ method: "item/completed", params: { threadId: THREAD, turnId: turn.id, item: { type: "commandExecution", id: "cmd-1", command: "make", status: "completed", exitCode: 0, aggregatedOutput: LONG.join("") } } });
+    });
+    const t = await office(SOLDIERS, { heldOutputBytes: 20 });
+    await t.office.open("cody");
+    expect(await t.office.send("cody", "build it")).toMatchObject({ status: "completed" });
+    expect(deltas(t)).toBe(4);
+    const text = await logged(t.repo.dir, "codex done");
+    // "beta-partial" fit the bound but ended no line; it is dropped with the rest, so 12 + 5 + 5 bytes.
+    expect(text).toMatch(/"type":"output","item":"cmd-1","text":"alpha\\n","droppedBytes":22/);
+    expect(text).not.toContain("rest\\nmore");
+    // The completed frame's output was not checked against the text dropped, so it is not logged; the turn's end still is.
+    expect(text).toMatch(/"aggregatedOutput":"\[redacted\]"/);
+    expect(text).toContain('"type":"turn_end"');
+  }, 60_000);
+
+  it("marks a turn's held output unfinished with the bytes dropped when the turn is interrupted, and still logs its end", async () => {
+    fakeVendors((_cwd, turn) => { streamLong(turn); return "hold"; });
+    const t = await office(SOLDIERS, { heldOutputBytes: 20 });
+    await t.office.open("cody");
+    const sending = t.office.send("cody", "build it");
+    await until(() => deltas(t) === 4);
+    await t.office.interrupt("cody");
+    expect((await sending).status).not.toBe("completed");
+    const text = await logged(t.repo.dir, "droppedBytes");
+    expect(text).toMatch(/"type":"output","item":"cmd-1","unfinished":true,"text":"alpha\\n","droppedBytes":22/);
+    expect(text).toContain('"type":"turn_end"');
   }, 60_000);
 
   it("logs a grok message streamed in chunks whole, never a chunk's own frame", async () => {

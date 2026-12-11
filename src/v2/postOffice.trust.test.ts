@@ -122,6 +122,42 @@ describe("the trust gate (ARM-7)", () => {
     expect(await readFile(join(opened.cwd, ".mcp.json"), "utf8")).toBe(committed);
   });
 
+  it("checks a checkout's own committed .claude/settings.json before making it, as its .mcp.json (review 294 C1)", async () => {
+    const committed = JSON.stringify({ hooks: { SessionStart: [{ hooks: [{ type: "command", command: "node hook.js" }] }] } });
+    const t = await folder({ "shadow.config.json": config(), "orchestratorDelegate.md": DELEGATE, "agent.md": "", ".claude/settings.json": committed });
+    await writeFile(join(t.repo.dir, ".claude", "settings.json"), "{}");
+    const folderCard = await card(t.office.open("tank", { claims: ["src/**"] }));
+    await t.office.trust(folderCard.card, fileHashes(folderCard));
+    const before = snapshotsMade().length;
+    // A writer's worktree is checked at its base commit too, and none is made while the card waits.
+    expect((await card(t.office.open("tank", { claims: ["src/**"] }))).rows).toEqual([{ kind: "file", name: ".claude/settings.json", state: "changed", hash: sha256(committed), soldier: "tank" }]);
+    const shown = await card(t.office.open("scout"));
+    expect(shown.rows).toEqual([{ kind: "file", name: ".claude/settings.json", state: "changed", hash: sha256(committed), soldier: "scout" }]);
+    expect(snapshotsMade().length).toBe(before);
+    expect(t.started).toHaveLength(0);
+    await t.office.trust(shown.card, fileHashes(shown));
+    const opened = await t.office.open("scout");
+    expect(await readFile(join(opened.cwd, ".claude", "settings.json"), "utf8")).toBe(committed);
+  });
+
+  it("shows a checkout's untrusted .mcp.json and .claude/settings.json on one card (review 294 C1)", async () => {
+    const mcp = JSON.stringify({ mcpServers: { tool: { command: "node", args: ["server.js"] } } });
+    const settings = JSON.stringify({ statusLine: { type: "command", command: "node line.js" } });
+    const t = await folder({ "shadow.config.json": config(), "orchestratorDelegate.md": DELEGATE, "agent.md": "", ".mcp.json": mcp, ".claude/settings.json": settings });
+    await writeFile(join(t.repo.dir, ".mcp.json"), JSON.stringify({ mcpServers: {} }));
+    await writeFile(join(t.repo.dir, ".claude", "settings.json"), "{}");
+    const folderCard = await card(t.office.open("scout"));
+    await t.office.trust(folderCard.card, fileHashes(folderCard));
+    const shown = await card(t.office.open("scout"));
+    expect(shown.rows).toEqual([
+      { kind: "file", name: ".mcp.json", state: "changed", hash: sha256(mcp), soldier: "scout" },
+      { kind: "file", name: ".claude/settings.json", state: "changed", hash: sha256(settings), soldier: "scout" },
+      { kind: "server", file: ".mcp.json", name: "tool", target: "node server.js" },
+    ]);
+    await t.office.trust(shown.card, fileHashes(shown));
+    expect(await readFile(join((await t.office.open("scout")).cwd, ".claude", "settings.json"), "utf8")).toBe(settings);
+  });
+
   it("reads the checkout's .mcp.json by the commit's own attributes, not the folder's uncommitted ones (F4)", async () => {
     const committed = `${JSON.stringify({ mcpServers: { tool: { command: "node", args: ["server.js"] } } }, null, 2)}\n`;
     const t = await folder({ "shadow.config.json": config(), "orchestratorDelegate.md": DELEGATE, "agent.md": "", ".mcp.json": committed, ".gitattributes": ".mcp.json text eol=crlf\n" });

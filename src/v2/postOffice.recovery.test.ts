@@ -469,11 +469,14 @@ describe("M1b-26 PO-1 recovery of earlier offices' trees, turns and snapshots (f
     expect(held("background_work").slice(1, 3)).toEqual([{ tasks: ["t1"], processes: [{ pid: 701, startTime: 2 }], line: "◐ 1 process still running" },
       { tasks: ["t1"], processes: [{ pid: 700, startTime: 9 }], line: "◐ 2 processes still running" }]);
     expect(await treeLines(made.root, opened.session)).toEqual(expect.arrayContaining([{ kind: "process", pid: 701, startTime: 2 }, { kind: "process", pid: 700, startTime: 9 }]));
+    // w514: a process that exits mid-hold lowers the running count; the last one's exit leaves no line.
+    expect(held("background_work").slice(3, 5)).toEqual([{ tasks: [], processes: [], exited: [{ pid: 700, startTime: 9 }], line: "◐ 1 process still running" },
+      { tasks: [], processes: [], exited: [{ pid: 701, startTime: 2 }] }]);
     expect(held("background_work").at(-1)).toEqual({ ended: true, joined: [{ pid: 701, startTime: 2 }, { pid: 700, startTime: 9 }] });
-    // A notification before its start (out of order) never opens a task.
+    // A notification before its start (out of order) never opens a task; a listing with no change records nothing.
     task("task_notification", "t3");
     expect((await made.send("scout", "run t3")).status).toBe("completed");
-    expect(held("background_work")).toHaveLength(4);
+    expect(held("background_work")).toHaveLength(6);
   });
 
   it("ends the hold when the stream dies, the owner stops it or the session closes on a task that never reports (PO-8)", async () => {
@@ -556,7 +559,7 @@ describe("M1b-26 PO-1 recovery of earlier offices' trees, turns and snapshots (f
     // Same pid and start time, another creation time: another process.
     listing.now = { status: "listed", processes: [{ pid: 700, startTime: 1 }, { pid: 701, startTime: 2, creationTime: "11" }] };
     await until(() => held("background_work").length === 3);
-    expect(held("background_work")[2]).toEqual({ tasks: ["t1"], processes: [{ pid: 701, startTime: 2, creationTime: "11" }], line: "◐ 1 process still running" });
+    expect(held("background_work")[2]).toEqual({ tasks: ["t1"], processes: [{ pid: 701, startTime: 2, creationTime: "11" }], exited: [{ pid: 701, startTime: 2, creationTime: "10" }], line: "◐ 1 process still running" });
     const closing = made.closeSession("scout");
     await settle();
     // The guard stays open until the tree's teardown has its outcome.
