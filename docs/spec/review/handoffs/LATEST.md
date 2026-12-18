@@ -1,40 +1,38 @@
-# Handoff: orch-108 (session `e2883142`) to orch-109 (2026-12-11)
+# Handoff: orch-109 (session `6d143563`) to orch-110 (2026-12-17)
 
 Self-contained: do not read older handoffs. Read the memory `orchestrator-notes.md` first. Both `STATE.md` files are current.
 
 ## Owner's instructions in force
 
-- **Codex reviews (owner, 2026-12-11: "codex is back for reviews").** No Claude reviewer tabs. For each PR or pushed fix write `C:/Users/johns/codex-reviews/shadow-army/12-11-2026-codex-review-<n>.md` (copy 310's layout; ask for "Codex review <n>") and post only "A review is ready for Codex: <path>". Next review file **312**, next worker **w525**. Read `## Result` in each file at ticks (`codex_tick.sh` also shows the posted review).
-- **Always Opus** for workers and self-reviews ("You may run the spec-reviewer subagent on Opus" in the launch prompt). Effort high for process/safety code, medium otherwise.
-- **Merges:** standing approval, bottom-up, on "no P0/P1 (merge)" at the exact head with a passing `Validation:`: `gh pr ready <n> && gh pr merge <n> --merge --match-head-commit <full sha>`. Retarget stacked PRs first (V14). Do not delete branches. If `Validation:` misstates a figure the review corrected, fix the body line first.
-- **RAM is tight.** Claude Code kills background timers under memory pressure and says not to restart them unasked: if that happens, tell the owner and wait. Briefs say: never two vitest runs at once, `-t` while building. At most two workers.
-- **orch-108's session ended on the owner's word (2026-12-11):** "after the sessiona are done and you close them, donnt send more sessions for tasks". orch-108 launched no further workers. orch-109 starts again from the queue below when the owner opens it.
-- grok: untested (fakes only). Whole-file v1 deletions are a V6 exception.
-- The cockpit names a session by its tab: orch-108's reachable name was `orch-108 handoffs LATEST.md`. Check yours with ListAgents and put that exact name in each launch prompt.
+- **Claude reviews (owner, 2026-12-17: "codex is not reviewing claude is reviewing again").** For each PR or pushed fix write `C:/Users/johns/codex-reviews/shadow-army/12-17-2026-codex-review-<n>.md` (copy 316's layout) and launch a Claude reviewer tab `r<n>-review<pr>` on Opus (high for process/queue/safety code), brief like `.shadow/v2-tools/tasks/r510-review257.md`. Next review file **317**, next worker **w530**, next reviewer **r511**.
+- **Always Opus** for workers and self-reviews. Effort high for process/safety code, medium otherwise.
+- **Merges:** standing approval, bottom-up, on "no P0/P1 (merge)" at the exact head with a passing `Validation:`: `gh pr ready <n> && gh pr merge <n> --merge --match-head-commit <full sha>`. Check `git merge-tree --write-tree origin/main <head>` first. Retarget stacked PRs first (V14). Do not delete branches.
+- **RAM is tight.** Claude Code killed orch-109's hi timer and 5-minute watch for low memory (~3 GB free) and says not to restart them unasked; orch-109 told the owner and left them off. Ask the owner before restarting. Worker and reviewer reports still arrive by SendMessage. At most two workers plus reviewers; briefs say never two vitest runs at once.
+- grok: untested (fakes only).
+- The cockpit names a session by its tab: orch-109's reachable name was `Orch rotation with Claude reviewing`. Check yours with ListAgents and put that exact name in each launch prompt.
 
-## Main is `abc639e`
+## Main is `b79e96a`
 
-orch-108 merged #253 (review 306 P2s; Codex review 308, no P0/P1).
+orch-109 merged #254 (`e88a5c4`), #255 (`5e97b58`) and #252 (`b79e96a`), each on a Claude review with no P0/P1 at the exact head. No combined test run on main after the three merges (all touch `postOffice.ts`); CI is authoritative.
 
-## Waiting on Codex (no worker runs)
+## In review (Claude), no worker runs
 
-| PR | Head | Review file | What |
-|---|---|---|---|
-| #252 | `3dbcab2` | 311 | Review 307 fixes (w523): hold opt-in (`handoffHold`, server never opens it, C1), queue parked after a stop (MSG-9, C2), summary bound to its generation + `retryHandoff` (C3), 20k target across compaction (C4), queue kept through login (MSG-3, C5), codex/grok fake meter tests (C6). Over V6 under the standing override. |
-| #254 | `0ece26b` | 310 | Review 309 fixes (w524): failed containment's guard waits for in-flight listings and rereads the record (C1), serialized TreeRecord writes, none after remove (C3). C2 left as a follow-up (PR comment). Its fix commit subject is over 72 characters (V5, pushed, left). |
+| PR | Head | Review file | Reviewer | What |
+|---|---|---|---|---|
+| #256 | `6d07dfa` | 315 | r509-review256 | SES-4 card a/e/g in the War Table panes, server `handoff`/`handoff_choice` commands, hold on by default. 12 files (V6 override). Risk flagged first in 315: the mod and `sa live` have no card, so a send there past the line waits (307 C1 again?). |
+| #257 | `8009c7f` | 316 | r510-review257 | 313 C1 (`drain` waits for a pending restart), 314 C1/C2 (one budgeted pass after a stop's cut), 314 C3 comment. Worker note: a restart ending on a trust card still lets the next message go (it then meets the card). |
 
-`git merge-tree` of `3dbcab2` and `0ece26b` shows no conflict, but whichever merges second must still have `origin/main` merged in before its merge if GitHub reports it out of date.
+`git merge-tree` of `8009c7f` and `6d07dfa` is clean; both touch `postOffice.meter.test.ts`. Whichever merges second: recheck against `origin/main`.
 
-## Queue (after the reviews)
+## Queue
 
-1. SES-4 handoff card and meter in the panes (`src/v21/`), and turn `handoffHold` on in `server.ts` once the card can accept/edit/keep going/retry (after #252 merges).
-2. CH-9 resume ids after a crash restart (review 280 C3), `postOffice.ts`, after #252 and #254 merge.
-3. 309 C2: a hold poll's command-line read begun before a stop is outside the stop budget (#254 PR comment).
-4. 296 C4c leftovers (batched process query, `services()` cache: `sweep.ts`/`claude.ts`).
-5. Review 297 notes: no live check that a Claude soldier never loads the root's local settings; a soldier writing its own `settings.local.json` loads it next turn.
-6. Owner: what `s` does with two held soldiers and no pin (#246 comment). M1 live checks (AC8, AC22, AC14 live half). Close #139-#141 and #143; the owner closes #142.
+1. If 315 blocks on the hold without a card: hold only while a client that can answer is attached, or add the card to the mod and `sa live`.
+2. CH-9 resume ids after a crash restart (review 280 C3), `postOffice.ts`, after #257 merges.
+3. 296 C4c leftovers (batched process query, `services()` cache: `sweep.ts`/`claude.ts`).
+4. Review 297 notes: no live check that a Claude soldier never loads the root's local settings; a soldier writing its own `settings.local.json` loads it next turn.
+5. Owner: what `s` does with two held soldiers and no pin (#246 comment). M1 live checks (AC8, AC22, AC14 live half). Close #139-#141 and #143; the owner closes #142.
 
 ## Lessons
 
-- Worker tabs close cleanly with TRACE: list `WindowsTerminal`, observe with `rootElementId: TabListView`, invoke the worker tab's `Close Tab` button.
-- Both fix workers ran in parallel on separate branches touching different regions of `postOffice.ts`; tell each which region the other holds.
+- Close tabs with TRACE: list `WindowsTerminal`, observe `rootElementId: TabView`, depth 3, interactiveOnly, invoke the tab's `Close Tab`.
+- Three PRs editing different regions of `postOffice.ts` merged cleanly in sequence when each brief named the region the other held.
