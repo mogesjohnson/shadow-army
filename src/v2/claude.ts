@@ -180,12 +180,19 @@ export const CLAUDE_SERVICES = {
   helpers: { typescript7: ["--lsp --stdio"] } as Record<string, string[]>,
 } as const;
 const fill = (text: string, root: string, cwd: string): string => text.replaceAll("${CLAUDE_PLUGIN_ROOT}", root).replaceAll("${CLAUDE_PROJECT_DIR}", cwd);
-/** The language servers the plugin folders in `args` declare (`lspServers` in a manifest, or a `.lsp.json`), variables filled in. */
+const ABSENT = new Set(["ENOENT", "ENOTDIR"]);
+/**
+ * The language servers the plugin folders in `args` declare (`lspServers` in a manifest, or a `.lsp.json`), variables filled in.
+ * A manifest that is not there declares none; any other read error rejects, so the caller may read again (review 296 C4c).
+ */
 export async function claudeServices(args: readonly string[], cwd: string): Promise<SessionService[]> {
   const roots = args.flatMap((arg, at) => arg === "--plugin-dir" && args[at + 1] ? [resolve(cwd, args[at + 1]!)] : []);
   const found: SessionService[] = [];
   for (const root of roots) for (const parts of CLAUDE_SERVICES.manifests) {
-    const text = await readFile(join(root, ...parts), "utf8").catch(() => undefined);
+    const text = await readFile(join(root, ...parts), "utf8").catch((error: NodeJS.ErrnoException) => {
+      if (ABSENT.has(error.code ?? "")) return undefined;
+      throw error;
+    });
     let parsed: unknown;
     try { parsed = text === undefined ? undefined : JSON.parse(text); } catch { continue; }
     const servers = object(parts.length > 1 ? object(parsed)?.lspServers : parsed) ?? {};
@@ -245,6 +252,7 @@ function modelDeltas(current: Record<string, Record<string, number>>, baseline: 
 export class ClaudeChannel implements NativeChannel {
   private readonly process: Promise<ManagedProcess>;
   private readonly ready: Promise<void>;
+  private servicesRead?: Promise<readonly SessionService[]>;
   private readonly controls = new Map<string, { resolve: (frame: Frame) => void; reject: (error: Error) => void; timer: NodeJS.Timeout }>();
   private readonly approvals = new Set<string>();
   /** PO-8: background tasks from `task_started` until their `task_notification`; ids already ended; ids with a `stop_task` pending. */
@@ -410,7 +418,12 @@ export class ClaudeChannel implements NativeChannel {
 
   /** PO-8 (review 282 C4): the language servers the plugin folders claude is started with declare. */
   services(): Promise<readonly SessionService[]> {
-    return claudeServices(this.options.command?.args ?? [], this.options.cwd);
+    // Review 296 C4c: claude reads its plugin folders once at start, so the channel reads them once; a failed read is tried again.
+    this.servicesRead ??= claudeServices(this.options.command?.args ?? [], this.options.cwd).catch((error: unknown) => {
+      this.servicesRead = undefined;
+      throw error;
+    });
+    return this.servicesRead;
   }
 
   /** PO-11: the processes in this CLI's containment, from the driver; "incomplete" where it can't list. */
