@@ -600,6 +600,25 @@ describe("native persistent Claude channel (synthetic protocol; no provider call
     expect(claudeChannelArgs(opts)).not.toContain("--tools");
   });
 
+  it("resumes with Claude Code's own --resume, and reports a resume it refuses so the post office starts fresh (CH-9, review 318 C1)", async () => {
+    const opts = { cwd: ".", model: "fake", instructions: "", onEvent: () => {} };
+    expect(claudeChannelArgs({ ...opts, resumeSessionId: "sess-1" }).slice(-2)).toEqual(["--resume", "sess-1"]);
+    expect(claudeChannelArgs(opts)).not.toContain("--resume");
+    const cwd = await mkdtemp(join(tmpdir(), "sa-native-claude-")); folders.push(cwd);
+    // claude's own refusal, as `claude -p --input-format stream-json --resume <unknown id>` printed it on 2026-12-18 (no input read).
+    const refusing = join(cwd, "refusing.mjs");
+    await writeFile(refusing, `const at = process.argv.indexOf("--resume");
+if (at < 0) await import(${JSON.stringify(new URL(`file:///${resolve("test/fakes/claude.mjs").replace(/\\/g, "/").replace(/^\//, "")}`).href)});
+else { const id = process.argv[at + 1]; process.stderr.write("No conversation found with session ID: " + id + "\\n");
+  process.stdout.write(JSON.stringify({ type: "result", subtype: "error_during_execution", is_error: true, num_turns: 0, session_id: id, errors: ["No conversation found with session ID: " + id], startup_failure_reason: "resume_target_not_found" }) + "\\n");
+  process.exit(1); }
+`);
+    const events: ChannelEvent[] = [];
+    channels.push(new ClaudeChannel({ cwd, model: "fake-model", instructions: "x", onEvent: (event) => events.push(event), command: { file: process.execPath, args: [refusing] }, resumeSessionId: "3f2c1a7e-0000-4000-8000-000000000002" }));
+    await until(() => events.some((event) => event.type === "closed"));
+    expect(events.find((event) => event.type === "closed")!.data).toMatchObject({ resumeFailed: true, refusedStart: false });
+  }, 15_000);
+
   windowsOnly("decodes JSON lines and UTF-8 characters split across chunks", async () => {
     const { channel, events } = await setup();
     expect((await channel.send("split")).text).toBe("split 🌙");
