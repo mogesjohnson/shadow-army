@@ -18,7 +18,8 @@ const rosterFor = (cli: "claude" | "codex" | "grok") => makeRoster({ scout: { cl
 
 /** One turn of a fake claude: the events it emits, then its result (by default completed, its text the message's). */
 type Turn = (emit: (event: ChannelEvent) => void, text: string) => Promise<Partial<TurnResult> | void> | Partial<TurnResult> | void;
-interface Fake { turns: Turn[]; sent: string[]; channels: number; instructions: string[]; closeMs?: number }
+/** `opened`: each channel's options (CH-9's resume id among them); `onOpen` runs just after a channel is made. */
+interface Fake { turns: Turn[]; sent: string[]; channels: number; instructions: string[]; closeMs?: number; opened: Array<ChannelOptions & { resumeSessionId?: string }>; onOpen?: (channel: ChannelOptions & { resumeSessionId?: string }) => void }
 
 // Claude's frames as its channel forwards them: the raw frame, then the usage event the adapter reads from it.
 const assistant = (id: string, tokens: number, parent: string | null = null): ChannelEvent[] => [
@@ -34,11 +35,13 @@ const emitting = (...events: ChannelEvent[][]): Turn => (emit) => { for (const e
 
 async function makeOffice(options: Partial<OfficeOptions> = {}, cli: "claude" | "codex" | "grok" = "claude") {
   const repo = makeRepo(); repos.push(repo);
-  const fake: Fake = { turns: [], sent: [], channels: 0, instructions: [] };
+  const fake: Fake = { turns: [], sent: [], channels: 0, instructions: [], opened: [] };
   const events: OfficeEvent[] = [];
   const channelFactory = (channel: ChannelOptions): NativeChannel => {
     fake.channels++;
     fake.instructions.push(channel.instructions);
+    fake.opened.push(channel);
+    if (fake.onOpen) setTimeout(() => fake.onOpen?.(channel), 0);
     return {
       async send(text: string) {
         fake.sent.push(text);
@@ -352,6 +355,54 @@ describe("the handoff at the line (SES-4, M4-AC2)", () => {
       expect(failed).toBeUndefined();
       expect(fake.channels).toBe(2);
       expect(fake.sent.slice(-2)).toEqual(["one", "two"]);
+    } finally { await rm(home, { recursive: true, force: true }); }
+  });
+
+  it("a crash before the request goes asks the conversation claude resumed by id, so the summary still comes (review 318 C3, CH-9)", async () => {
+    const { office, fake } = await makeOffice({ handoffAt: { scout: 100_000 }, handoffHold: true });
+    fake.turns.push(async (emit) => { emitting(assistant("msg_A", 120_000))(emit, ""); emit({ type: "closed", data: { sessionId: "sess-1" } }); return { status: "failed", error: { kind: "transport", message: "claude exited" } }; });
+    fake.turns.push(() => ({ text: SUMMARY }));
+    await office.send("scout", "look");
+    await until(() => office.handoff("scout")?.state === "handoff ready");
+    expect(fake.opened.map((one) => one.resumeSessionId)).toEqual([undefined, "sess-1"]);
+    expect(office.handoff("scout")).toMatchObject({ summary: SUMMARY, choices: ["accept", "edit", "keep going"] });
+  });
+
+  it("a resume the CLI refuses starts a fresh conversation at once, not counted as a crash, and says so (review 318 C1, CH-9)", async () => {
+    // One crash allowed: a refusal counted as a second would take the soldier down.
+    const { office, fake, events } = await makeOffice({ restartDelaysMs: [0] });
+    fake.onOpen = (channel) => { if (channel.resumeSessionId) channel.onEvent({ type: "closed", data: { sessionId: channel.resumeSessionId, resumeFailed: true } }); };
+    fake.turns.push((emit) => { emit({ type: "closed", data: { sessionId: "sess-1" } }); return { status: "interrupted", text: "" }; });
+    expect((await office.send("scout", "one")).status).toBe("interrupted");
+    await until(() => fake.channels === 3 || events.some((event) => event.type === "down"), { what: "the fresh start after the refusal" });
+    expect(events.filter((event) => event.type === "down")).toEqual([]);
+    expect(fake.opened.map((one) => one.resumeSessionId)).toEqual([undefined, "sess-1", undefined]);
+    expect(events.filter((event) => event.type === "notice" && (event.data as { kind?: string }).kind === "resume_failed")).toHaveLength(1);
+    expect((await office.send("scout", "two")).status).toBe("completed");
+  });
+
+  it("a message sent during the trust hold runs the gate again and lets the queue go once the card no longer applies (review 318 C2, MSG-3)", async () => {
+    const home = await mkdtemp(join(homedir(), ".sa-test-meter-home-"));
+    try {
+      const { office, fake, events, open } = await crossed(undefined, { trustHome: home });
+      open();
+      await until(() => office.handoff("scout")?.state === "handoff ready");
+      const rules = join(repos.at(-1)!.dir, "rules.md");
+      await writeFile(rules, "Be brief.\n");
+      fake.turns.push((emit) => { emit({ type: "closed", data: {} }); return { status: "interrupted", text: "" }; });
+      const first = office.send("scout", "one");
+      const second = office.send("scout", "two");
+      office.keepGoing("scout");
+      expect((await first).status).toBe("interrupted");
+      const held = (count: number) => events.some((event) => event.type === "notice" && JSON.stringify(event.data).includes(`${count} queued message(s) wait for the trust card`));
+      await until(() => held(1), { what: "the queue held on the card" });
+      // The owner puts the file back: the card no longer applies, and nothing calls trust().
+      await rm(rules);
+      const third = office.send("scout", "three");
+      expect(held(2)).toBe(true);
+      expect((await second).status).toBe("completed");
+      expect((await third).status).toBe("completed");
+      expect(fake.sent.slice(-2)).toEqual(["two", "three"]);
     } finally { await rm(home, { recursive: true, force: true }); }
   });
 

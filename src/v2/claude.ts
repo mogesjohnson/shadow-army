@@ -33,6 +33,8 @@ export interface ClaudeChannelOptions extends ChannelOptions {
   env?: NodeJS.ProcessEnv;
   /** Test seam for the quiet window after an unparseable line. */
   badLineQuietMs?: number;
+  /** CH-9: the session Claude Code's own `--resume` reopens after a crash. */
+  resumeSessionId?: string;
 }
 
 /** CH-1: the one validated target both the `--version` probe and the session start, by its real path (#111 C10). */
@@ -136,7 +138,7 @@ interface PendingTurn {
 }
 
 /** Native Claude flags only: preserve its prompt, tools, permissions and session persistence. */
-export function claudeChannelArgs(options: ChannelOptions, instructionPath?: string): string[] {
+export function claudeChannelArgs(options: ChannelOptions & { resumeSessionId?: string }, instructionPath?: string): string[] {
   const permission = permissionModeFor(options.autonomy);
   return [
     "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
@@ -145,6 +147,7 @@ export function claudeChannelArgs(options: ChannelOptions, instructionPath?: str
     // CH-2: --settings outranks user, project and local settings, so none turns auto memory back on.
     "--settings", AUTO_MEMORY_SETTINGS,
     ...(instructionPath ? ["--append-system-prompt-file", instructionPath] : ["--append-system-prompt", options.instructions]),
+    ...(options.resumeSessionId ? ["--resume", options.resumeSessionId] : []),
   ];
 }
 
@@ -283,6 +286,8 @@ export class ClaudeChannel implements NativeChannel {
   private loginNeeded?: NativeError;
   /** PO-1: an old, silent or managed-refused claude. The closed event says so, and it is never restarted. */
   private refusedStart = false;
+  /** CH-9 (review 318 C1): claude refused the `--resume` (`resume_target_not_found`: "No conversation found with session ID"). */
+  private resumeFailed = false;
   private containmentFailed = false;
 
   constructor(private readonly options: ClaudeChannelOptions) {
@@ -452,6 +457,7 @@ export class ClaudeChannel implements NativeChannel {
     this.sawFrame = true;
     this.emit("raw", frame);
     if (typeof frame.session_id === "string") this.sessionId = frame.session_id;
+    if (this.options.resumeSessionId && frame.startup_failure_reason === "resume_target_not_found") this.resumeFailed = true;
     const response = object(frame.response);
     if (frame.type === "control_response" && response) {
       const id = string(response.request_id);
@@ -893,7 +899,7 @@ export class ClaudeChannel implements NativeChannel {
       // containment outranks it: native work may still be running, so the turn must not read as a wait.
       const typed = containmentStopped && this.current?.error && this.current.error.kind !== "other" && this.current.error.kind !== "transport" ? this.current.error : undefined;
       this.finish(containmentStopped && this.closingResult ? this.closingResult : { status: "interrupted", text: this.current?.text ?? "", refusal: false, sessionId: this.sessionId, contextTokens: this.current?.contextTokens, usage: this.closingUsage(), error: typed ?? this.reason });
-      this.emit("closed", { sessionId: this.sessionId, reason: this.reason, containmentStopped, refusedStart: this.refusedStart });
+      this.emit("closed", { sessionId: this.sessionId, reason: this.reason, containmentStopped, refusedStart: this.refusedStart, resumeFailed: this.resumeFailed });
     })();
     return this.closePromise;
   }

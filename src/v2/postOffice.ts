@@ -366,7 +366,11 @@ interface Session {
   /** ARM-7 (#143 C6): the card a restart met, or (F6) why its gate could not run; the next owner use tries again or gets it. */
   trustWait?: TrustNeeded | GateFailed;
   /** CH-9 (review 280 C3): the native conversation a crash restart resumes by id, as the CLI's closed event named it. */
-  resume?: { cli: "codex" | "grok"; id: string };
+  resume?: { cli: "claude" | "codex" | "grok"; id: string };
+  /** Review 318 C1: the CLI refused that resume, so the next restart is a fresh start at once, not a counted crash. */
+  resumeRefused?: boolean;
+  /** SES-4 (review 318 C3): counts the native conversations; a restart that resumes one by id keeps the count. */
+  conversation?: number;
   /** SES-2 (review 278 C2): the meter of the CLI's current conversation, and the claude request the latest frame and stream named. */
   meter?: MeterTrack;
   frameId?: string;
@@ -384,12 +388,12 @@ interface Session {
 interface HeldMessage { go: (next: (stopped: boolean) => void) => void; fail: (error: Error) => void }
 /** SES-4, MSG-3, MSG-9: messages a closed card let go, one at a time (`busy` while one runs); parked after a stop or while the soldier is down. */
 interface Queue { waiting: HeldMessage[]; busy?: boolean; parked?: "stopped" | "down" | "trust" }
-/** SES-4: a soldier's open handoff, from its line until the owner chooses; `generation` is the native process whose conversation reached it. */
-interface Handoff { state: "preparing" | "ready"; session: string; generation: number; summary?: string; reason?: string; held: HeldMessage[]; accepting?: boolean }
+/** SES-4: a soldier's open handoff, from its line until the owner chooses; `conversation` is the native conversation that reached it. */
+interface Handoff { state: "preparing" | "ready"; session: string; conversation?: number; summary?: string; reason?: string; held: HeldMessage[]; accepting?: boolean }
 export type HandoffChoice = "accept" | "edit" | "retry" | "keep going";
 export interface HandoffView { state: "preparing handoff" | "handoff ready"; summary?: string; reason?: string; held: number; choices: HandoffChoice[] }
 /** Review 307 C3: why a summary can only come from the conversation that reached the line. */
-const CONTEXT_LOST = "its CLI restarted after the line, so the conversation to summarize is gone";
+const CONTEXT_LOST = "its CLI restarted fresh after the line, so the conversation to summarize is gone";
 const HANDOFF_REQUEST = "Handoff: your session has reached its handoff line. Write your handoff summary now, under these headings: working on, done, decided, files, open.";
 /** SES-4, MSG-1: a fresh session's instructions, with the summary it carries, named as the soldier's own words. */
 const withSummary = (instructions: string, summary: string | undefined): string => summary === undefined ? instructions
@@ -1348,10 +1352,10 @@ export class PostOffice {
       ...(handoff.reason === undefined ? {} : { reason: handoff.reason }), held: handoff.held.length, choices };
   }
 
-  /** Review 307 C3: a summary can be asked again only of the process whose conversation reached the line, still up. */
+  /** Review 307 C3, 318 C3: a summary can be asked again only of the conversation that reached the line, still up (resumed or not). */
   private retriable(key: string, handoff: Handoff): Session | undefined {
     const session = this.sessions.get(key);
-    return handoff.summary === undefined && session?.id === handoff.session && !session.down && session.generation === handoff.generation ? session : undefined;
+    return handoff.summary === undefined && session?.id === handoff.session && !session.down && session.conversation === handoff.conversation ? session : undefined;
   }
 
   /** SES-4: at the handoff line (or, after "keep going", 20k past it), messages are held and the soldier is asked for its summary. */
@@ -1362,7 +1366,7 @@ export class PostOffice {
     // Review 307 C4: after keep going, the 20k is counted from the choice; a compaction below the line keeps that target.
     if (!reading || reading.fraction < 1 || (session.askAt !== undefined && reading.contextTokens < session.askAt)) return;
     session.askAt = undefined;
-    const handoff: Handoff = { state: "preparing", session: session.id, generation: session.generation, held: [] };
+    const handoff: Handoff = { state: "preparing", session: session.id, conversation: session.conversation, held: [] };
     this.handoffs.set(key, handoff);
     // A queue a stop parked (MSG-9) waits on the card now; one with a turn running joins it when that turn ends.
     const queue = this.draining.get(key);
@@ -1381,10 +1385,10 @@ export class PostOffice {
       if (!retry && session.stopRequested) throw new Error("you stopped the turn before the request went");
       if (session.trustWait) throw session.trustWait;
       if (session.down || this.sessions.get(key) !== session) throw new Error(`${key}'s session ended before the request went`);
-      // Review 307 C3: only the process that reached the line still holds the conversation; a restart's fresh one does not.
-      if (session.generation !== handoff.generation) throw new Error(CONTEXT_LOST);
+      // Review 307 C3, 318 C3: a restart that resumed the conversation by id (CH-9) still holds it; a fresh one does not.
+      if (session.conversation !== handoff.conversation) throw new Error(CONTEXT_LOST);
       const result = await this.turn(session, HANDOFF_REQUEST);
-      if (session.generation !== handoff.generation) throw new Error(CONTEXT_LOST);
+      if (session.conversation !== handoff.conversation) throw new Error(CONTEXT_LOST);
       if (result.status === "completed" && result.text.trim()) summary = result.text.trim();
       else reason = result.error?.message ?? (result.status === "completed" ? "the soldier's reply was empty" : `the turn ${result.status}`);
     } catch (error) { reason = message(error); }
@@ -1404,7 +1408,17 @@ export class PostOffice {
       // MSG-9: after a stop, the owner's new message goes first and the held queue follows it.
       if (queue!.parked === "stopped") { queue!.waiting.unshift({ go, fail }); queue!.parked = undefined; this.drain(key, queue!); }
       else queue!.waiting.push({ go, fail });
+      if (queue!.parked === "trust") this.retryTrust(key, queue!);
     });
+  }
+
+  /** Review 318 C2 (C6, MSG-3): a message sent during the trust hold says so and runs the gate again; one that passes lets the queue go. */
+  private retryTrust(key: string, queue: Queue): void {
+    this.record({ soldier: key, type: "notice", data: { kind: "held", message: `${key}: ${queue.waiting.length} queued message(s) wait for the trust card` } });
+    const session = this.sessions.get(key);
+    if (session?.trustWait) this.restart(session, true);
+    const release = () => { if (queue.parked === "trust" && !(session?.trustWait instanceof TrustNeeded)) { queue.parked = undefined; this.drain(key, queue); } };
+    if (session?.restart) void session.restart.finally(release); else release();
   }
 
   /**
@@ -2100,8 +2114,11 @@ export class PostOffice {
     session.frameId = session.streamId = undefined;
     // ARM-9: the CLI's environment carries no `SHADOW_POLICY`; a test's factory passes it on with the rest of the options.
     const make = session.spec.cli === "codex" || session.spec.cli === "grok" ? this.vendorFactories[session.spec.cli] : this.factory;
-    // CH-9: each CLI's own resume (codex `thread/resume`, grok `session/load`), only for the CLI whose id it is.
-    const resume = session.resume?.cli !== session.spec.cli ? {} : session.resume.cli === "codex" ? { resumeThreadId: session.resume.id } : { resumeSessionId: session.resume.id };
+    // CH-9: each CLI's own resume (claude `--resume`, codex `thread/resume`, grok `session/load`), only for the CLI whose id it is.
+    const resuming = session.resume?.cli === session.spec.cli ? session.resume : undefined;
+    // SES-4 (review 318 C3): only a fresh start begins a new conversation; a resume continues the one before.
+    if (!resuming) session.conversation = (session.conversation ?? 0) + 1;
+    const resume = !resuming ? {} : resuming.cli === "codex" ? { resumeThreadId: resuming.id } : { resumeSessionId: resuming.id };
     session.channel = make(withSoldierEnvironment({ ...resume, cwd: session.cwd, model: session.spec.model, autonomy: session.spec.autonomy, instructions: session.instructions,
       onEvent: (event: ChannelEvent) => {
         if (generation !== session.generation) return;
@@ -2138,11 +2155,12 @@ export class PostOffice {
         if (event.type === "error" && (event.data as { kind?: string } | undefined)?.kind === "login_needed") session.loginNeeded = true;
         if (event.type === "retry") this.record({ soldier: session.spec.key, type: "notice", data: { kind: "retry", message: retryMessage(session.spec.key, session.spec.cli, event.data as RetryNotice) } }, session);
         if (event.type === "closed") {
-          // CH-9: codex's thread or grok's session is what a restart resumes; a resume that failed leaves the next one fresh.
+          // CH-9: claude's session, codex's thread or grok's session is what a restart resumes; a refused resume leaves the next one fresh.
           const native = event.data as { sessionId?: unknown; resumeFailed?: unknown } | undefined;
           const cli = session.spec.cli;
-          if (native?.resumeFailed === true) session.resume = undefined;
-          else if (typeof native?.sessionId === "string" && (cli === "codex" || cli === "grok")) session.resume = { cli, id: native.sessionId };
+          const refused = native?.resumeFailed === true;
+          if (refused) session.resume = undefined;
+          else if (typeof native?.sessionId === "string" && (cli === "claude" || cli === "codex" || cli === "grok")) session.resume = { cli, id: native.sessionId };
           if ((event.data as { containmentStopped?: boolean })?.containmentStopped === false) {
             session.containmentFailed = true;
             session.down = true;
@@ -2164,8 +2182,12 @@ export class PostOffice {
             this.record({ soldier: session.spec.key, type: "down", data: { reason: "log in: the CLI needs a login; reconnect after logging in" } }, session);
             return;
           }
-          // A close while a restart is already pending is the same crash.
-          if (!session.restartPending) {
+          // Review 318 C1: a refused resume is no crash; the soldier starts a fresh conversation at once, and the owner is told.
+          if (refused) {
+            session.resumeRefused = true;
+            this.record({ soldier: session.spec.key, type: "notice", data: { kind: "resume_failed", message: `${session.spec.key}: its CLI could not resume the conversation, so it starts a fresh one without it` } }, session);
+          } else if (!session.restartPending) {
+            // A close while a restart is already pending is the same crash.
             // C5: the window starts at the first crash still counted, so older crashes drop out as time passes.
             const now = Date.now();
             session.crashes = [...session.crashes.filter((at) => now - at < CRASH_WINDOW_MS), now];
@@ -2183,18 +2205,20 @@ export class PostOffice {
   private restart(session: Session, waited = false): void {
     if (session.restart || this.closed || session.down || !session.restartPending) return;
     session.restart = (async () => {
+      const fresh = session.resumeRefused === true;
+      session.resumeRefused = undefined;
       if (!waited) {
         await session.channel?.close();
         if (this.closed || session.down) return;
         const delays = this.options.restartDelaysMs ?? RESTART_DELAYS_MS;
-        if (session.crashes.length > delays.length) {
+        if (!fresh && session.crashes.length > delays.length) {
           session.down = true;
           this.record({ soldier: session.spec.key, type: "down", data: { reason: `${session.crashes.length} crashes within 10 minutes; reconnect explicitly` } }, session);
           return;
         }
         // PO-1: wait 1, 5, then 30 seconds before each restart; closing the session ends the wait.
         await new Promise<void>((resolve) => {
-          const timer = setTimeout(resolve, delays[session.crashes.length - 1] ?? 0);
+          const timer = setTimeout(resolve, fresh ? 0 : delays[session.crashes.length - 1] ?? 0);
           session.wake = () => { clearTimeout(timer); resolve(); };
         });
         session.wake = undefined;
@@ -2228,9 +2252,10 @@ export class PostOffice {
 
   /**
    * A restart is a fresh open (PO-1, ARM-7): the trust gate, then the roster as accepted now decides again whether the
-   * soldier may open and write (#143 C3), then the new checkout's `.mcp.json` is checked (C2). The old snapshot goes
-   * first, so none stays open while the card waits; revoked write access releases the claims and leaves it down.
-   * CH-9 (review 280 C3): a codex or grok conversation resumed by id keeps the snapshot it ran in and its instructions (SI-4).
+   * soldier may open and write (#143 C3), then the new checkout's `.mcp.json` is checked (C2). A fresh start's old snapshot
+   * goes first, so none stays open while the card waits; revoked write access releases the claims and leaves it down.
+   * CH-9 (review 280 C3, 318 C4): a conversation resumed by id keeps the snapshot it ran in and its instructions (SI-4),
+   * so that snapshot stays open while a card waits; `closeSession` and `open` still remove it.
    */
   private async reopen(session: Session): Promise<void> {
     const key = session.spec.key;
