@@ -300,6 +300,14 @@ describe("SES-4 handoff card keys (M4-AC2)", () => {
     stdin.write("q");
     await app.waitUntilExit();
   });
+  it("the summary to edit never carries the CLI's control characters raw", async () => {
+    const view = { state: "handoff ready", summary: "done: \u001b[31mred\nopen: none", held: 0, choices: ["accept", "edit", "keep going"] };
+    const m = memory(undefined, () => armyWith("idle"), (c) => (c.action === "handoff" ? view : undefined));
+    await m.model.start();
+    m.send(opened("iron"));
+    m.send({ soldier: "iron", type: "handoff", data: { state: "handoff ready" } });
+    expect(await m.model.startEdit()).toEqual({ soldier: "iron", text: "done: <U+001B>[31mred ⏎ open: none" });
+  });
   it("a refused choice says why, and the card stays", async () => {
     const m = memory((c) => (c.action === "handoff_choice" ? "iron's handoff has no summary (stopped); edit it or keep going" : undefined), () => armyWith("idle"));
     await m.model.start();
