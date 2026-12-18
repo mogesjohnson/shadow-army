@@ -12,7 +12,7 @@ import { ClaudeChannel, claudeChannelArgs, claudeVersionProblem, OLDEST_CLAUDE, 
 // A pass-through wrapper, so one test can fail the instruction file's write after its folder was made (#111 C18).
 vi.mock("node:fs/promises", async (original) => {
   const real = await original<typeof import("node:fs/promises")>();
-  return { ...real, writeFile: vi.fn(real.writeFile) };
+  return { ...real, writeFile: vi.fn(real.writeFile), readFile: vi.fn(real.readFile) };
 });
 const channels: ClaudeChannel[] = [];
 const folders: string[] = [];
@@ -1377,5 +1377,41 @@ describe("the Claude channel's tree (PO-9, PO-11)", () => {
     expect(channel.guardian?.pid).toBeGreaterThan(0);
     expect(() => process.kill(channel.guardian!.pid, 0)).not.toThrow();
     expect(listed.some((entry) => entry.pid === channel.guardian!.pid)).toBe(false);
+  });
+});
+
+describe("the Claude channel's session services (PO-8, review 296 C4c)", () => {
+  async function pluginChannel(servers: Record<string, unknown>) {
+    const root = await mkdtemp(join(tmpdir(), "sa-claude-services-")); folders.push(root);
+    await writeFile(join(root, ".lsp.json"), JSON.stringify(servers));
+    const version = new PassThrough();
+    version.end("2.1.295 (Claude Code)\n");
+    vi.spyOn(managedProcesses, "spawnManagedProcess").mockResolvedValueOnce({
+      pid: 2, stdin: new PassThrough(), stdout: version, stderr: new PassThrough(), exited: Promise.resolve({ code: 0, signal: null }), close: async () => {}, droppedPath: [],
+    }).mockResolvedValueOnce({ pid: 1, stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough(), exited: new Promise(() => {}), close: async () => {}, droppedPath: [] });
+    const channel = new ClaudeChannel({ cwd: root, model: "synthetic", instructions: "", onEvent: () => {}, command: { file: process.execPath, args: ["--plugin-dir", root] } });
+    channels.push(channel);
+    return { root, channel };
+  }
+
+  it("reads the plugin folders once, as claude does at start", async () => {
+    const { root, channel } = await pluginChannel({ ts: { command: "tsgo" } });
+    expect((await channel.services()).map((one) => one.name)).toEqual(["ts"]);
+    await writeFile(join(root, ".lsp.json"), JSON.stringify({ ts: { command: "tsgo" }, py: { command: "pyright" } }));
+    expect((await channel.services()).map((one) => one.name)).toEqual(["ts"]);
+  });
+
+  it("reads again after a read that failed, never keeping it as no services", async () => {
+    const read = vi.mocked(readFile), realRead = read.getMockImplementation()!;
+    let failures = 0;
+    read.mockImplementation((async (path: Parameters<typeof readFile>[0], ...rest: unknown[]) => {
+      if (String(path).endsWith(".lsp.json") && !failures++) throw Object.assign(new Error("EBUSY: resource busy or locked"), { code: "EBUSY" });
+      return (realRead as (...args: unknown[]) => Promise<unknown>)(path, ...rest);
+    }) as typeof readFile);
+    try {
+      const { channel } = await pluginChannel({ ts: { command: "tsgo" } });
+      await expect(channel.services()).rejects.toThrow("EBUSY");
+      expect((await channel.services()).map((one) => one.name)).toEqual(["ts"]);
+    } finally { read.mockImplementation(realRead); }
   });
 });

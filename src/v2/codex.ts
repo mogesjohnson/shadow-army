@@ -240,7 +240,8 @@ export class CodexChannel implements NativeChannel {
     let answer: Frame;
     // CH-9: the previous thread by id, with the same instructions and the mode of the soldier's autonomy (CH-7).
     try { answer = await this.request(resume ? "thread/resume" : "thread/start", resume ? { threadId: resume, ...params, excludeTurns: true } : params); }
-    catch (error) { if (resume) this.resumeFailed = true; throw error; }
+    // Review 321 C1: only codex's own error answer is a refused resume; a death or a lost transport mid-request stays a counted crash.
+    catch (error) { if (resume && (error as { rpcError?: unknown }).rpcError) this.resumeFailed = true; throw error; }
     const thread = object(answer.thread);
     this.threadId = string(thread?.id);
     if (!this.threadId) throw new Error(`codex answered ${resume ? "thread/resume" : "thread/start"} with no thread id`);

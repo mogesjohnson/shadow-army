@@ -25,7 +25,7 @@ async function until(check: () => boolean): Promise<void> {
   throw new Error("fake codex did not reach the expected state");
 }
 
-function fakeServer(options: Partial<CodexChannelOptions> & { cliVersion?: string; serverVersion?: string; reported?: Frame; refuseResume?: boolean; beforeTurn?: Frame } = {}) {
+function fakeServer(options: Partial<CodexChannelOptions> & { cliVersion?: string; serverVersion?: string; reported?: Frame; refuseResume?: boolean; silentResume?: boolean; beforeTurn?: Frame } = {}) {
   const stdin = new PassThrough(), stdout = new PassThrough(), stderr = new PassThrough();
   const sent: Frame[] = [];
   let turns = 0;
@@ -40,6 +40,7 @@ function fakeServer(options: Partial<CodexChannelOptions> & { cliVersion?: strin
       buffer = buffer.slice(newline + 1);
       sent.push(frame);
       if (frame.method === "initialize") reply(frame.id, { userAgent: `shadow_army/${options.serverVersion ?? "0.172.0"} (Windows 10.0.26300; x86_64)`, platformOs: "windows" });
+      if (frame.method === "thread/resume" && options.silentResume) continue;
       if (frame.method === "thread/resume" && options.refuseResume) emit({ id: frame.id, error: { code: -32600, message: `no rollout found for thread id ${frame.params.threadId}` } });
       else if (frame.method === "thread/start" || frame.method === "thread/resume") {
         reply(frame.id, { thread: { id: frame.params.threadId ?? THREAD, cliVersion: options.cliVersion ?? "0.172.0", status: { type: "idle" } }, model: frame.params.model, ...(options.reported ?? {}) });
@@ -386,5 +387,13 @@ describe("codex resume and the final answer (CH-9, CH-3)", () => {
     const fake = fakeServer({ resumeThreadId: "gone", refuseResume: true });
     await until(() => ofType(fake.events, "closed").length === 1);
     expect(ofType(fake.events, "closed")[0]).toMatchObject({ resumeFailed: true, reason: { kind: "transport", message: "no rollout found for thread id gone" } });
+  });
+
+  it("counts a codex that dies before answering thread/resume as a crash, not a refused resume (review 321 C1)", async () => {
+    const fake = fakeServer({ resumeThreadId: THREAD, silentResume: true });
+    await until(() => fake.sent.some((frame) => frame.method === "thread/resume"));
+    fake.exit(1);
+    await until(() => ofType(fake.events, "closed").length === 1);
+    expect(ofType(fake.events, "closed")[0]).toMatchObject({ resumeFailed: false, reason: { kind: "transport", message: expect.stringContaining("codex") } });
   });
 });
