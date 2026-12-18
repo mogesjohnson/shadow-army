@@ -198,12 +198,15 @@ export abstract class AcpChannel implements NativeChannel {
     const resume = this.options.resumeSessionId;
     // CH-5: the instructions go in the vendor's `_meta`, beside the agent's own prompt, never in its place (CH-7).
     const params = { cwd: this.options.cwd, mcpServers: [], _meta: this.sessionMeta() };
+    if (resume && !this.canResume(init)) {
+      this.resumeFailed = true;
+      throw new Error(`${this.vendor.cli} does not offer ${this.vendor.resumeMethod}, so the session cannot be resumed`);
+    }
     let answer: Frame;
-    try {
-      if (resume && !this.canResume(init)) throw new Error(`${this.vendor.cli} does not offer ${this.vendor.resumeMethod}, so the session cannot be resumed`);
-      // CH-9: replayed history arrives as updates; with no running turn they are recorded, not shown as a reply.
-      answer = await this.request(resume ? this.vendor.resumeMethod : "session/new", resume ? { sessionId: resume, ...params } : params);
-    } catch (error) { if (resume) this.resumeFailed = true; throw error; }
+    // CH-9: replayed history arrives as updates; with no running turn they are recorded, not shown as a reply.
+    try { answer = await this.request(resume ? this.vendor.resumeMethod : "session/new", resume ? { sessionId: resume, ...params } : params); }
+    // Review 321 C1: only the agent's own error answer is a refused resume; a death, a timeout or a lost transport stays a counted crash.
+    catch (error) { if (resume && (error as { rpcError?: unknown }).rpcError) this.resumeFailed = true; throw error; }
     this.sessionId = resume ?? string(answer.sessionId);
     if (!this.sessionId) throw new Error(`${this.vendor.cli} answered session/new with no session id`);
     if (resume) this.emit("raw", { type: "resumed", sessionId: this.sessionId });
