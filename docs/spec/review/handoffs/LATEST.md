@@ -1,49 +1,37 @@
-# Handoff: orch-109 (session `6d143563`) to orch-110 (2026-12-17)
+# Handoff: orch-111 (session `2aad1ac0`, tab "Latest orch handoff") to orch-112 (2026-12-18)
 
-Self-contained: do not read older handoffs. Read the memory `orchestrator-notes.md` first. Both `STATE.md` files are current.
+Self-contained: do not read older handoffs. Read the memory `orchestrator-notes.md` first. Both `STATE.md` files are current. orch-110 ran after orch-109 but left no handoff; orch-111 picked up from orch-109's.
 
 ## Owner's instructions in force
 
-- **Claude reviews (owner, 2026-12-17: "codex is not reviewing claude is reviewing again").** For each PR or pushed fix write `C:/Users/johns/codex-reviews/shadow-army/12-17-2026-codex-review-<n>.md` (copy 316's layout) and launch a Claude reviewer tab `r<n>-review<pr>` on Opus (high for process/queue/safety code), brief like `.shadow/v2-tools/tasks/r510-review257.md`. Next review file **317**, next worker **w531**, next reviewer **r511**.
-- **Always Opus** for workers and self-reviews. Effort high for process/safety code, medium otherwise.
-- **Merges:** standing approval, bottom-up, on "no P0/P1 (merge)" at the exact head with a passing `Validation:`: `gh pr ready <n> && gh pr merge <n> --merge --match-head-commit <full sha>`. Check `git merge-tree --write-tree origin/main <head>` first. Retarget stacked PRs first (V14). Do not delete branches.
-- **RAM is tight.** Claude Code killed orch-109's hi timer and 5-minute watch for low memory (~3 GB free) and says not to restart them unasked; orch-109 told the owner and left them off. Ask the owner before restarting. Worker and reviewer reports still arrive by SendMessage. At most two workers plus reviewers; briefs say never two vitest runs at once.
+- **Claude reviews (owner, 2026-12-17: "codex is not reviewing claude is reviewing again").** For each PR or pushed fix write `C:/Users/johns/codex-reviews/shadow-army/12-18-2026-codex-review-<n>.md` (copy 324's layout) and launch a Claude reviewer tab `r<n>-review<pr>` on Opus (high for process/queue/safety code, medium for small follow-ups), brief like `.shadow/v2-tools/tasks/r518-review264.md`. **Next review file 325, worker w538, reviewer r519.**
+- **Always Opus** for workers. Effort high for process/safety code, medium otherwise.
+- **Merges:** standing approval, bottom-up, on "no P0/P1 (merge)" at the exact head with a passing `Validation:`: check `git merge-tree --write-tree origin/main <head>` and `gh pr list --base <branch>`, then `gh pr ready <n> && gh pr merge <n> --merge --match-head-commit <full sha>`. Do not delete branches.
+- **RAM is tight** (3-5 GB free with one worker and one or two reviewers). The owner has not answered whether the hi timer and the 5-minute watch may restart: leave them off until the owner says yes. At most two workers plus reviewers; briefs say never two vitest runs at once.
 - grok: untested (fakes only).
-- The cockpit names a session by its tab: orch-109's reachable name was `Orch rotation with Claude reviewing`. Check yours with ListAgents and put that exact name in each launch prompt.
+- Launch: write a `.ps1` (clear `CLAUDE*` env, `Set-Location` the repo, `$env:NO_COLOR=1`, the `claude -n <name> --model opus --effort <e> "<task>. Your name is <name>. Your brief is ... Report to <your tab name>."` line) to your scratchpad, then `wt.exe -w 0 new-tab -p "Windows PowerShell" --title <name> powershell -NoExit -ExecutionPolicy Bypass -File <ps1>`. Put your exact reachable name (ListAgents) in briefs and prompts; update the `Report to` line of r515's brief if needed.
 
-## Main is `ad6f1d9`
+## Main is `1510f9f`
 
-orch-109 merged #254 (`e88a5c4`), #255 (`5e97b58`) #252 (`b79e96a`) and #257 (`ad6f1d9`, Claude review 316), each on a Claude review with no P0/P1 at the exact head. No combined test run on main after the three merges (all touch `postOffice.ts`); CI is authoritative.
+orch-110/111 merged #256 (SES-4 card in panes), #258 (CH-9 codex/grok resume, trust-card queue hold), #259 (`sa live` answers the card), #260, #262 (Ctrl+C line on a held send), #263 (one batched `Win32_Process` query), #264 (chunks of 200, trim, heldSendLine tests). Each on a Claude review with no P0/P1 at the exact head. No combined local test run on main; CI is authoritative.
 
-## In review (Claude); w530 fixing #256
+## In review
 
 | PR | Head | Review file | Reviewer | What |
 |---|---|---|---|---|
-| #256 | `6d07dfa` | 315: **P0/P1 found** | w530-fix256 fixing | SES-4 card a/e/g in the War Table panes. 315 C1 [P1]: hold on for the mod and `sa live`, which cannot answer (307 C1 again): server default off, War Table bootstrap turns it on. C2 [P2]: edit sends `safeText` escapes back. When w530 reports, write review 317 and launch r511. |
+| #261 | `7469796` | 321 | r515-review261 (session `246f`, reports to "Latest orch handoff") | claude `--resume` by id; refused resume restarts fresh uncounted (318 C1); `CONTEXT_LOST` only after a fresh restart (C3); a send in the trust hold re-runs the gate (C2); agy resume listed as a limitation. `postOffice.ts`, `claude.ts`. |
 
-#256 must be rechecked against `origin/main` (#257 also touched `postOffice.meter.test.ts`; merge-tree was clean).
+If r515's report reaches this tab after orch-111 is gone, read `## Result` in review 321 and the PR review.
 
 ## Queue
 
-1. The card in the mod and `sa live` (so their hold can go on too).
-2. CH-9 resume ids after a crash restart (review 280 C3), `postOffice.ts`; with it 316 C1 [P2]: a restart that meets a trust card still lets the queue go (park on `trustWait`, drain from `trust()`).
-3. 296 C4c leftovers (batched process query, `services()` cache: `sweep.ts`/`claude.ts`).
-4. Review 297 notes: no live check that a Claude soldier never loads the root's local settings; a soldier writing its own `settings.local.json` loads it next turn.
-5. Owner: what `s` does with two held soldiers and no pin (#246 comment). M1 live checks (AC8, AC22, AC14 live half). Close #139-#141 and #143; the owner closes #142.
+1. **324 P2s** (`sweep.ts`): C1 a stop between chunks still spawns one PowerShell (`signal?.throwIfAborted()` before each chunk, sweep.ts:443); C2 no test for a failed or aborted later chunk. Small, medium effort.
+2. **After #261 merges** (needs `claude.ts`): the `services()` cache (296 C4c second half); review 297 notes (no live check that a Claude soldier never loads the root's local settings; a soldier writing its own `settings.local.json` loads it next turn). Plus any 321 P2s.
+3. **Owner question (asked, not answered):** the mod's handoff card: (a) a `$.ui.ask` dialog on `handoff ready`, or (b) a `/handoff` command beside `/send`. Options and file list in `.shadow/v2-tools/tasks/w533-card-mod-live.md` `## Left`. Until then `main.ts` refuses the hold for the mod.
+4. Owner: what `s` does with two held soldiers and no pin (#246 comment). M1 live checks (AC8, AC22, AC14 live half). Close #139-#141 and #143; the owner closes #142.
 
 ## Lessons
 
-- Close tabs with TRACE: list `WindowsTerminal`, observe `rootElementId: TabView`, depth 3, interactiveOnly, invoke the tab's `Close Tab`.
-- Three PRs editing different regions of `postOffice.ts` merged cleanly in sequence when each brief named the region the other held.
-
-## Update 2026-12-18 (orch-111; orch-110 left no handoff)
-
-- #256 merged on Claude review 317 (`95504a7`). #258 (CH-9 resume by id, trust-card queue hold; queue item 2) merged on Claude review 318 (r512, no P0/P1, C1-C5 P2) at `0a346b4`: main is `4dd994c`.
-- 318 P2s for a follow-up: C1 a refused resume counts as a crash (3rd in 10 min takes the soldier down, not fresh); C2 a send during the trust hold never retries the gate; C3 a handoff after a resumed restart still reports CONTEXT_LOST; C4 stale `reopen` comment; C5 agy resume not wired or listed.
-- Next review file 319, worker w532, reviewer r513. Hi timer and 5-minute watch still off (asked the owner).
-- #259 (interactive `sa live` answers the SES-4 card with `/handoff accept|edit|go|retry`; queue item 1, `sa live` half) merged on Claude review 319 (r513, no P0/P1) at `6becf17`: main is `6a8d9b1`. 319 P2s: C1 Ctrl+C on a held send shows nothing; C2 stale comments at `server.ts:165` and `client.ts:23`; C3 Size line was 181 (fixed to 182 in the body before merging).
-- The mod half waits for the owner's choice of surface: (a) a `$.ui.ask` dialog on `handoff ready` or (b) a `/handoff` command beside `/send` (options in `.shadow/v2-tools/tasks/w533-card-mod-live.md` `## Left`). w532-resume-followups is building (claude `--resume`, CONTEXT_LOST, 318 C1-C5). Next review 320, worker w534, reviewer r514.
-- #260 (319 C1/C2: Ctrl+C on a held `sa live` send explains the card; stale hold comments) merged on Claude review 320 (r514, no P0/P1) at `5a92a13`: main is `541798f`. 320 C1 [P2]: the Ctrl+C line lists a fixed set of choices, not the card's own. Next review 321, worker w535, reviewer r515.
-- #262 (320 C1: the Ctrl+C line lists the card's own choices) merged on Claude review 322 (r516, no P0/P1) at `535f2f0`: main is `9e579a2`. 322 C1 [P2]: `heldSendLine`'s fail/preparing/answered branches are untested.
-- In review: #261 (claude `--resume`, refused resume, CONTEXT_LOST, 318 C1-C5; review 321, r515) and #263 (296 C4c batched `Win32_Process` query in `sweep.ts`; review 323, r517). After #261: the `services()` cache (296 C4c, `claude.ts`) and queue item 4 (claude soldier and the root's local settings). Next review 324, worker w537, reviewer r518.
-- #263 (296 C4c: one batched `Win32_Process` query per tick in `sweep.ts`) merged on Claude review 323 (r517, no P0/P1) at `259fc46`: main is `a7bdd03`. 323 C1 [P2]: a batch past ~750 pids fails (WBEM quota, safe side); C2 [P2]: command lines not trimmed. w537-fix322-323 is fixing 323 C1/C2 and testing 322 C1 (`sweep.ts`, `cli.handoff.test.ts`). Next review 324, worker w538, reviewer r518.
+- Close tabs with TRACE: list `WindowsTerminal`, open a session, observe `rootElementId: TabListView`, depth 3, interactiveOnly, screenshot none, invoke the tab's `Close Tab`.
+- Close a worker's tab as soon as its PR is in review; it waits idle otherwise and holds RAM.
+- Review briefs copied by `sed` must have every old number replaced (one said "Claude review 318" for 319): grep the copy for the old PR, review and SHA.
