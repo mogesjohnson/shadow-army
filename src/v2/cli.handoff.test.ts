@@ -105,6 +105,21 @@ describe("sa live answers the SES-4 handoff card", () => {
     expect(commands().filter((c) => c.action !== "open")).toEqual([{ action: "handoff", soldier: "claude-opus" }, { action: "handoff_choice", soldier: "claude-opus", choice: "keep going" }]);
     expect(logs.join("\n")).toContain("Handoff ready: claude-opus wrote its summary");
   });
+
+  it("Ctrl+C on a send the card holds says the send is still held and how to answer or leave (review 319 C1)", async () => {
+    heldOffice();
+    const running = run("claude-opus");
+    type("fix the parser");
+    await until(() => expect(commands().map((c) => c.action)).toContain("send"));
+    fake.onEvent!({ soldier: "claude-opus", type: "handoff", data: { state: "handoff ready" } });
+    process.emit("SIGINT");
+    await until(() => expect(errors.join("\n")).toContain("claude-opus's handoff card is still up, so the send stays held: answer with /handoff accept"));
+    expect(errors.join("\n")).toContain("or leave with /exit.");
+    type("/handoff go");
+    await until(() => expect(logs).toContain("all done"));
+    stdin.end();
+    await running;
+  });
 });
 
 describe("renderHandoff", () => {

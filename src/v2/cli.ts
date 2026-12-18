@@ -195,9 +195,12 @@ export function registerLiveCommand(program: Command): void {
     .option("--json", "machine-readable result for a single task")
     .action(async (soldier: string, task: string[], options: { cwd: string; json?: boolean }) => {
       if (options.json && !task.length) throw new Error("--json requires a task");
+      // SES-4 (review 319 C1): a handoff card is up, so a send waits on its answer and Ctrl+C alone cannot end it.
+      let cardUp = false;
       // SES-4: only the interactive form can answer a handoff card, so only it asks for the hold; a single task never waits on one.
       const client: OfficeClient = new OfficeClient({ cwd: options.cwd, ...(task.length ? {} : { handoffHold: true }), onEvent: (event) => {
         const state = event.type === "handoff" && event.data && typeof event.data === "object" ? (event.data as { state?: unknown }).state : undefined;
+        if (state !== undefined) cardUp = state === "preparing handoff" || state === "handoff ready";
         if (state === "preparing handoff") console.log(renderHandoff(event.soldier ?? soldier, { state, held: 0, choices: [] }));
         if (state === "handoff ready") void handoffLine(client, event.soldier ?? soldier, "");
         // ARM-9: the policy start lines, on stderr so `--json` keeps stdout to the result.
@@ -238,6 +241,7 @@ export function registerLiveCommand(program: Command): void {
           // Ctrl+C before a card arrives still counts when the card does: it is declined, not asked.
           interrupted = true; asking?.abort();
           void client.request({ action: "interrupt", soldier }).catch(() => {});
+          if (cardUp) console.error(`${escaped(soldier)}'s handoff card is still up, so the send stays held: answer with /handoff accept, /handoff edit, /handoff go or /handoff retry (/handoff shows the card), or leave with /exit.`);
         }
       };
       process.on("SIGINT", onStop);
