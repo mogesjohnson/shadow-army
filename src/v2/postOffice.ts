@@ -311,6 +311,8 @@ interface Session {
   launcherChanged?: string;
   /** PO-15: stops a guard held open for a failed containment's processes, when the session closes. */
   guardHold?: AbortController;
+  /** Review 310 C1: the owner's close has begun, so a guard's hold that starts after it (its teardown ran first) starts cut short. */
+  closeAsked?: boolean;
   /** WSP-11's throwaway snapshot of HEAD, outside the folder; a read-only session's working directory. */
   snapshot?: Snapshot;
   /** WSP-11: what the running read-only turn began with. */
@@ -1452,28 +1454,29 @@ export class PostOffice {
   }
 
   /** PO-15's checks bound to identity: a probe that can't tell counts a named process as still running; an end is `endIdentity`. */
-  private processOps(ops: SweepOps, named: readonly Identity[]): ProcessOps {
+  private processOps(ops: SweepOps, named: readonly Identity[], signal?: AbortSignal): ProcessOps {
     return {
       startTimeOf: async (pid) => {
-        const now = await ops.probe(pid).catch(() => "unknown" as const);
+        // Review 310 C1: a probe the close cut short can't tell either, and ends nothing.
+        const now = await this.unlessAborted(ops.probe(pid).catch(() => "unknown" as const), signal) ?? "unknown";
         if (now === "absent") return undefined;
         if (now !== "unknown") return now;
         const one = named.find((each) => each.pid === pid);
         return one ? one.creationTime ?? one.startTime : undefined;
       },
-      end: async (processes) => { for (const one of processes) await ops.endIdentity(one, false).catch(() => "declined"); },
+      end: async (processes) => { for (const one of processes) if (!signal?.aborted) await ops.endIdentity(one, false).catch(() => "declined"); },
     };
   }
 
   /** PO-15: the processes of the session's tree record that still run, with their command lines; `"unknown"` when none was recorded. */
-  private async leftovers(session: Session): Promise<Leftover[] | "unknown"> {
+  private async leftovers(session: Session, signal?: AbortSignal): Promise<Leftover[] | "unknown"> {
     const ops = this.ops;
-    const lines = (await readTrees(this.root).catch(() => [])).find((tree) => tree.id === session.id)?.lines ?? [];
+    const lines = (await this.unlessAborted(readTrees(this.root).catch(() => []), signal) ?? []).find((tree) => tree.id === session.id)?.lines ?? [];
     const named: Leftover[] = lines.flatMap((line) => "pid" in line && line.kind !== "post-office"
       ? [{ pid: line.pid, startTime: line.startTime, ...(line.creationTime === undefined ? {} : { creationTime: line.creationTime }), command: "" }] : []);
     if (!ops || named.length === 0) return "unknown";
-    const left = await stillRunning(this.processOps(ops, named), named);
-    return Promise.all(left.map(async (one) => ({ ...one, command: (await ops.commandOf?.(one.pid).catch(() => undefined)) ?? "" })));
+    const left = await stillRunning(this.processOps(ops, named, signal), named);
+    return Promise.all(left.map(async (one) => ({ ...one, command: (await this.unlessAborted(ops.commandOf?.(one.pid, signal).catch(() => undefined) ?? Promise.resolve(undefined), signal)) ?? "" })));
   }
 
   /**
@@ -1481,27 +1484,33 @@ export class PostOffice {
    * listing still in flight (one a stop's budget let go of) can name a process after a read of the record, so each read waits
    * for the listings in flight, and once the processes read have ended the record is read again, until a read names none
    * still running: `"ended"`. With none named at all, or the wait cut short by the session's close, the tree's state is
-   * unknown: `"cut-short"`.
+   * unknown: `"cut-short"`. Review 310 C1: the close cuts short the listing wait, the record's reread and the process wait.
    */
   private async holdContained(session: Session, signal: AbortSignal): Promise<"ended" | "cut-short"> {
     const ops = this.ops;
     for (let held: "ended" | "cut-short" = "ended"; held === "ended" && ops;) {
       if (!(await this.listingsSettled(session, signal))) return "cut-short";
-      const left = await this.leftovers(session);
+      const left = await this.leftovers(session, signal);
+      if (signal.aborted) return "cut-short";
       if (left !== "unknown" && left.length === 0) return "ended";
-      held = await holdGuardOpen(left, this.processOps(ops, left === "unknown" ? [] : left), { wait: (ms) => ops.wait(ms), signal });
+      held = await holdGuardOpen(left, this.processOps(ops, left === "unknown" ? [] : left, signal), { wait: async (ms) => { await this.unlessAborted(ops.wait(ms), signal); }, signal });
     }
     return "cut-short";
   }
 
   /** Review 309 C1: waits for each tree listing in flight, those it starts too; false once `signal` aborts first. */
   private async listingsSettled(session: Session, signal: AbortSignal): Promise<boolean> {
-    while (session.listings?.size && !signal.aborted) {
-      let cancel = (): void => {};
-      const aborted = new Promise<void>((done) => { cancel = done; signal.addEventListener("abort", cancel, { once: true }); });
-      try { await Promise.race([Promise.all(session.listings), aborted]); } finally { signal.removeEventListener("abort", cancel); }
-    }
+    while (session.listings?.size && !signal.aborted) await this.unlessAborted(Promise.all(session.listings), signal);
     return !signal.aborted;
+  }
+
+  /** Review 310 C1: `work`'s result, or undefined once `signal` aborts first; `work` itself runs on. */
+  private unlessAborted<T>(work: Promise<T>, signal?: AbortSignal): Promise<T | undefined> {
+    if (!signal) return work;
+    if (signal.aborted) { work.catch(() => {}); return Promise.resolve(undefined); }
+    let cancel = (): void => {};
+    const aborted = new Promise<undefined>((done) => { cancel = () => done(undefined); signal.addEventListener("abort", cancel, { once: true }); });
+    return Promise.race([work, aborted]).finally(() => signal.removeEventListener("abort", cancel));
   }
 
   /**
@@ -2083,8 +2092,10 @@ export class PostOffice {
     let containment: string | undefined;
     if (session.containmentFailed) {
       const unstarted = await this.nothingStarted(session);
-      session.guardHold = new AbortController();
-      const held = unstarted ? "ended" : await this.holdContained(session, session.guardHold.signal);
+      const hold = session.guardHold = new AbortController();
+      // Review 310 C1: a close that began during the failed teardown, before this hold, cuts it short too.
+      if (session.closeAsked) hold.abort();
+      const held = unstarted ? "ended" : await this.holdContained(session, hold.signal);
       session.guardHold = undefined;
       containment = unstarted ? `${session.launcherChanged}; nothing is applied` : held === "ended"
         ? "containment failed during the turn; the processes it named have stopped; nothing is applied"
@@ -2275,6 +2286,7 @@ export class PostOffice {
     if (!session || (only !== undefined && session.id !== only)) return;
     session.down = true;
     session.wake?.();
+    session.closeAsked = true;
     session.guardHold?.abort();
     let failure: string | undefined;
     try { await session.channel?.close(); } catch (error) {

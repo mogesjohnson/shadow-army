@@ -43,6 +43,8 @@ interface Fake {
   lateGate?: Promise<void>;
   /** Called as s ends a process, before the end's own result. */
   onEnd?: () => void;
+  /** Each close's teardown waits for this (review 310 C1). */
+  closeGate?: Promise<void>;
 }
 
 async function office(fake: Fake) {
@@ -84,7 +86,7 @@ async function office(fake: Fake) {
       if (fake.unstarted) return { status: "failed", text: "", refusal: false, error: { kind: "transport", message: "spawn codex ENOENT" } };
       fake.onTurn?.(++turns, options.onEvent); return { status: "completed", text, refusal: false }; },
     async interrupt() { fake.onInterrupt?.(options.onEvent); }, async respondApproval() {},
-    async close() { closes++; fake.tree.splice(0); if (fake.closed) options.onEvent({ type: "closed", data: {} }); },
+    async close() { closes++; await fake.closeGate; fake.tree.splice(0); if (fake.closed) options.onEvent({ type: "closed", data: {} }); },
   });
   const made = await PostOffice.create({ cwd: repo.dir, credential, roster, processOps: ops, backgroundPollMs: 5, treeNoticeMs: 600_000, restartDelaysMs: [0, 0, 0],
     onEvent: (event) => events.push(event), channelFactory: channel });
@@ -302,6 +304,35 @@ describe("review 282: PO-8's process-tree hold", () => {
     await wait(200);
     expect(recorded(repo.dir)).not.toContain(LATE.pid);
     expect(recorded(repo.dir)).not.toContain(CHILD.pid);
+  }, 45_000);
+
+  it("C1 (review 310): a close that arrives during the failed teardown, before the guard's hold, cuts that hold short", async () => {
+    const LATE = { pid: 9904, startTime: 97 };
+    let open = (): void => {}, torn = (): void => {};
+    const fake: Fake = { tree: [], fail: 0, end: "declined", lateGate: new Promise((done) => { open = done; }), closeGate: new Promise((done) => { torn = done; }) };
+    fake.onTurn = (turn) => { if (turn === 1) { fake.tree.push(CHILD); fake.late = LATE; } };
+    const { made, repo, of, closed } = await office(fake);
+    await made.open("scout");
+    const run = made.send("scout", "build");
+    await until(() => of("background_work").length > 0);
+    await made.interrupt("scout");
+    // The stop could not end CHILD, so the turn's teardown has begun; the owner closes before the guard's hold exists.
+    await until(() => closed() > 0, { timeoutMs: 30_000 });
+    expect((made as unknown as { sessions: Map<string, { guardHold?: AbortController }> }).sessions.get("scout")?.guardHold).toBeUndefined();
+    const closing = made.closeSession("scout").then(() => "closed", () => "failed");
+    await wait(20);
+    torn();
+    // The late listing never comes back while the close waits: the hold starts cut short, and the record stays (PO-15).
+    const result = await Promise.race([run, wait(5_000).then(() => "hung" as const)]);
+    expect(result).not.toBe("hung");
+    expect(result !== "hung" && result.error?.message).toMatch(/1 process it started could not be ended \(pid 900\)[\s\S]*may still be running/);
+    expect(of("containment_turn").at(-1)).toMatchObject({ ended: false });
+    expect(await closing).toBe("failed");
+    expect(recorded(repo.dir)).toContain(CHILD.pid);
+    // The reconnect sweeps the down session's record; the late listing comes back only then.
+    fake.end = "ended";
+    await made.open("scout");
+    open();
   }, 45_000);
 
   it("C1 (review 309): a late listing naming a live child after the failed teardown keeps containment's guard open until it ends", async () => {
