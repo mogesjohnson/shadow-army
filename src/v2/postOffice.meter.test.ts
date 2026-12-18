@@ -1,8 +1,11 @@
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { homedir } from "node:os";
+import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { makeRepo } from "../workspace/testRepo.testutil.js";
 import { makeRoster } from "../core/roster.testutil.js";
 import type { ChannelEvent, ChannelOptions, NativeChannel, TurnResult } from "./channel.js";
-import { PostOffice, type OfficeEvent, type OfficeOptions } from "./postOffice.js";
+import { PostOffice, TrustNeeded, type OfficeEvent, type OfficeOptions } from "./postOffice.js";
 import { startOfficeServer } from "./server.js";
 import { credential, until } from "./fixture-main.testutil.js";
 import { offices, repos, useOfficeHooks } from "./postOffice.testutil.js";
@@ -320,6 +323,36 @@ describe("the handoff at the line (SES-4, M4-AC2)", () => {
     await until(() => fake.sent.includes("two"), { what: "the queued message after the reconnect" });
     expect((await second)?.status).toBe("completed");
     expect(failed()).toBeUndefined();
+  });
+
+  it("a CLI exit whose restart meets a trust card keeps the next message queued until the card is trusted (review 316 C1, MSG-3)", async () => {
+    const home = await mkdtemp(join(homedir(), ".sa-test-meter-home-"));
+    try {
+      const { office, fake, events, open } = await crossed(undefined, { trustHome: home });
+      open();
+      await until(() => office.handoff("scout")?.state === "handoff ready");
+      // A new policy file between turns: only the restart's gate meets it.
+      await writeFile(join(repos.at(-1)!.dir, "rules.md"), "Be brief.\n");
+      fake.turns.push((emit) => { emit({ type: "closed", data: {} }); return { status: "interrupted", text: "" }; });
+      const first = office.send("scout", "one");
+      let failed: unknown;
+      const second = office.send("scout", "two").catch((error: unknown) => { failed = error; return undefined; });
+      office.keepGoing("scout");
+      expect((await first).status).toBe("interrupted");
+      await until(() => events.some((event) => event.type === "trust_wait"), { what: "the restart meeting the card" });
+      await new Promise((done) => setTimeout(done, 200));
+      expect(failed).toBeUndefined();
+      expect(fake.sent).not.toContain("two");
+      expect(events.some((event) => event.type === "notice" && JSON.stringify(event.data).includes("1 queued message(s) wait for the trust card"))).toBe(true);
+      const shown = await office.armyTrusted().then(() => undefined, (error: unknown) => error);
+      expect(shown).toBeInstanceOf(TrustNeeded);
+      const trust = (shown as TrustNeeded).answer.trust;
+      await office.trust(trust.card, trust.rows.flatMap((row) => row.kind === "file" ? [row.hash] : []));
+      expect((await second)?.status).toBe("completed");
+      expect(failed).toBeUndefined();
+      expect(fake.channels).toBe(2);
+      expect(fake.sent.slice(-2)).toEqual(["one", "two"]);
+    } finally { await rm(home, { recursive: true, force: true }); }
   });
 
   it("a stop after the next line moves the waiting message onto the new card, ahead of later ones (review 311 C2, MSG-9)", async () => {

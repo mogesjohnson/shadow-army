@@ -29,6 +29,9 @@ type Frame = Record<string, any>;
 const THREAD = "01a24852-b536-7a52-8109-8f4b03de8412";
 const SESSION = "01a183c7-5b2e-7c30-ac1e-13815a77a3eb";
 const real = managedProcesses.spawnManagedProcess;
+/** CH-9: when set, the fake codex refuses `thread/resume` the way codex does for a thread it no longer has. */
+let refuseResume = false;
+afterEach(() => { refuseResume = false; });
 
 /**
  * One fake app-server or ACP agent per spawn; `onTurn` runs inside each turn with the folder the CLI was started in and the
@@ -53,6 +56,8 @@ function fakeVendors(onTurn: (cwd: string, turn: { id: string; emit: (frame: Fra
         if (codex) {
           if (frame.method === "initialize") emit({ id: frame.id, result: { userAgent: "shadow_army/0.172.0 (Windows 10.0.26300; x86_64)", platformOs: "windows" } });
           if (frame.method === "thread/start") emit({ id: frame.id, result: { thread: { id: THREAD, cliVersion: "0.172.0", status: { type: "idle" } }, model: frame.params.model } });
+          if (frame.method === "thread/resume" && refuseResume) emit({ id: frame.id, error: { code: -32600, message: `no rollout found for thread id ${frame.params.threadId}` } });
+          else if (frame.method === "thread/resume") emit({ id: frame.id, result: { thread: { id: frame.params.threadId, cliVersion: "0.172.0", status: { type: "idle" } }, model: frame.params.model } });
           if (frame.method === "turn/start") {
             const turn = `turn-${++turns}`;
             emit({ id: frame.id, result: { turn: { id: turn, items: [], status: "inProgress", error: null } } });
@@ -67,6 +72,7 @@ function fakeVendors(onTurn: (cwd: string, turn: { id: string; emit: (frame: Fra
         } else {
           if (frame.method === "initialize") emit({ id: frame.id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true }, authMethods: [], _meta: { agentVersion: "1.0.70" } } });
           if (frame.method === "session/new") emit({ id: frame.id, result: { sessionId: SESSION, models: null, configOptions: [{ id: "model", currentValue: "grok-test" }] } });
+          if (frame.method === "session/load") emit({ id: frame.id, result: { models: null, configOptions: [{ id: "model", currentValue: "grok-test" }] } });
           if (frame.method === "session/set_config_option") emit({ id: frame.id, result: {} });
           if (frame.method === "session/prompt") {
             onTurn(options.cwd!, { id: String(frame.id), emit });
@@ -165,17 +171,40 @@ describe("codex and grok soldiers through the post office (CH-3, CH-4)", () => {
     expect((t.office.army() as Array<{ key: string; supported: boolean }>).map((s) => [s.key, s.supported])).toEqual([["cody", true], ["gro", true], ["gala", false]]);
   });
 
-  it("restarts a codex soldier whose process died through the codex channel again, in a fresh snapshot (a new thread: resuming it is not covered)", async () => {
+  // CH-9 (review 280 C3): the restart resumes the conversation by its native id, in the snapshot it ran in, with its instructions.
+  it.each([
+    ["cody", "thread/resume", { threadId: THREAD }],
+    ["gro", "session/load", { sessionId: SESSION }],
+  ] as const)("restarts %s whose process died by resuming its conversation with %s, in the same snapshot", async (key, method, id) => {
+    const spawned = fakeVendors();
+    const t = await office(SOLDIERS);
+    const first = await t.office.open(key);
+    await t.office.send(key, "hello");
+    spawned[0]!.exit();
+    await until(() => spawned.length === 2 || t.of("down", key).length > 0);
+    expect(t.of("down", key)).toHaveLength(0);
+    expect(t.of("restarted", key)[0]!.data).toMatchObject({ resumed: true });
+    expect(spawned[1]!.cwd).toBe(first.cwd);
+    expect(t.launched[1]!.instructions).toBe(t.launched[0]!.instructions);
+    expect(await t.office.send(key, "again")).toMatchObject({ status: "completed" });
+    const resumed = spawned[1]!.sent.find((frame) => frame.method === method);
+    expect(resumed?.params).toMatchObject({ ...id, cwd: first.cwd });
+    expect(spawned[1]!.sent.some((frame) => frame.method === "thread/start" || frame.method === "session/new")).toBe(false);
+  }, 60_000);
+
+  it("starts a fresh codex conversation in a fresh snapshot when codex refuses the resume", async () => {
     const spawned = fakeVendors();
     const t = await office(SOLDIERS);
     const first = await t.office.open("cody");
     await t.office.send("cody", "hello");
+    refuseResume = true;
     spawned[0]!.exit();
-    await until(() => spawned.length === 2 || t.of("down", "cody").length > 0);
-    expect(t.of("down", "cody")).toHaveLength(0);
-    expect(spawned[1]!.args.at(-1)).toBe("app-server");
-    expect(spawned[1]!.cwd).not.toBe(first.cwd);
+    // The adapter reports resumeFailed when codex refuses `thread/resume`, so the next restart opens a new thread.
+    await until(() => spawned.length === 3 || t.of("down", "cody").length > 0);
+    expect(t.of("restarted", "cody")[1]!.data).toMatchObject({ resumed: false });
+    expect(spawned[2]!.cwd).not.toBe(first.cwd);
     expect(await t.office.send("cody", "again")).toMatchObject({ status: "completed", text: "codex done" });
+    expect(spawned[2]!.sent.some((frame) => frame.method === "thread/start")).toBe(true);
   }, 60_000);
 });
 
