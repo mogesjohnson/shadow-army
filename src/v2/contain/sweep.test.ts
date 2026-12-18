@@ -3,7 +3,7 @@ import { chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, renameSync, rm
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { endThroughHelper, OP_LIMIT_MS, powershellEnv, readVerifiedTrees, sweepTrees, systemOps, SWEEP_LIMIT_MS, windowsTrees, type Probe, type SweepOps } from "./sweep.js";
+import { batchCommands, endThroughHelper, OP_LIMIT_MS, powershellEnv, readVerifiedTrees, sweepTrees, systemOps, SWEEP_LIMIT_MS, windowsCommands, windowsTrees, type CommandQuery, type Probe, type SweepOps } from "./sweep.js";
 import { main } from "../sweepMain.js";
 import { readTrees, TreeRecord, treesDir } from "./trees.js";
 
@@ -384,6 +384,59 @@ describe("the sweep (PO-16, M1-AC16)", () => {
       expect(await ops.probe(child.pid!)).toBe("absent");
     } finally { child.kill(); }
   }, 30_000);
+  windows("reads a real process's command line and a missing one's in one query (review 296 C4c)", async () => {
+    const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 30000)", "--", "naïve"], { stdio: "ignore" });
+    try {
+      const ops = systemOps();
+      const [mine, gone] = await Promise.all([ops.commandOf!(child.pid!), ops.commandOf!(2 ** 31 - 1)]);
+      expect(mine).toMatch(/setTimeout.*naïve/);
+      expect(gone).toBeUndefined();
+    } finally { child.kill(); }
+  }, 30_000);
+});
+
+describe("batched command lines (review 296 C4c)", () => {
+  function counted(lines: Record<number, string>) {
+    const calls: { pids: readonly number[]; signal?: AbortSignal }[] = [];
+    const query: CommandQuery = async (pids, signal) => {
+      calls.push({ pids, signal });
+      return new Map(pids.flatMap((pid) => lines[pid] === undefined ? [] : [[pid, lines[pid]!] as const]));
+    };
+    return { calls, commandOf: batchCommands(query) };
+  }
+
+  it("asks once for every pid asked in the same tick under the same stop signal", async () => {
+    const { calls, commandOf } = counted({ 1: "one", 2: "", 3: "three" });
+    const budget = new AbortController().signal;
+    expect(await Promise.all([1, 2, 3, 4, 3].map((pid) => commandOf(pid, budget)))).toEqual(["one", undefined, "three", undefined, "three"]);
+    expect(calls).toEqual([{ pids: [1, 2, 3, 4], signal: budget }]);
+  });
+
+  it("asks again in a later tick, and apart for another signal: nothing is cached", async () => {
+    const { calls, commandOf } = counted({ 1: "one" });
+    const other = new AbortController().signal;
+    await Promise.all([commandOf(1), commandOf(1, other)]);
+    expect(await commandOf(1)).toBe("one");
+    expect(calls.map((call) => [call.pids, call.signal === other])).toEqual([[[1], false], [[1], true], [[1], false]]);
+  });
+
+  it("ends the one query when the stop budget runs out and drops its answer for every pid (review 296 C2)", async () => {
+    let queries = 0;
+    const commandOf = batchCommands((_pids, signal) => new Promise((_done, fail) => {
+      queries++;
+      signal!.addEventListener("abort", () => fail(new Error("killed")), { once: true });
+    }));
+    const budget = new AbortController();
+    const asked = Promise.allSettled([5, 6, 7].map((pid) => commandOf(pid, budget.signal)));
+    await new Promise((done) => setTimeout(done, 10));
+    budget.abort();
+    expect((await asked).map((one) => one.status)).toEqual(["rejected", "rejected", "rejected"]);
+    expect(queries).toBe(1);
+  });
+
+  it("starts no tool for pids that can't be one", async () => {
+    expect(await windowsCommands([0, -1, 1.5])).toEqual(new Map());
+  });
 });
 
 describe("the one-shot entry (PO-16)", () => {

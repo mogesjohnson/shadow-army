@@ -408,6 +408,43 @@ export async function endThroughHelper(target: Identity, tree: boolean, helper: 
   });
 }
 
+/** The command lines of those of `pids` that run, by pid; one tool run, stopped when `signal` aborts. */
+export type CommandQuery = (pids: readonly number[], signal?: AbortSignal) => Promise<ReadonlyMap<number, string>>;
+
+/**
+ * Review 296 C4c: `commandOf` through one `query` for all the pids asked in the same tick with the same `signal`, as
+ * a tree hold asks for each fresh process at once. A batch shares its signal, so the stop budget still ends its one
+ * tool and drops its answer (review 296 C2). Nothing is cached: each later tick runs its own query.
+ */
+export function batchCommands(query: CommandQuery): (pid: number, signal?: AbortSignal) => Promise<string | undefined> {
+  const pending = new Map<AbortSignal | undefined, { pids: Set<number>; lines: Promise<ReadonlyMap<number, string>> }>();
+  return (pid, signal) => {
+    let batch = pending.get(signal);
+    if (!batch) {
+      const pids = new Set<number>();
+      const lines = new Promise<void>((go) => queueMicrotask(go)).then(() => { pending.delete(signal); return query([...pids], signal); });
+      pending.set(signal, batch = { pids, lines });
+    }
+    batch.pids.add(pid);
+    return batch.lines.then((lines) => lines.get(pid) || undefined);
+  };
+}
+
+/** One `Win32_Process` query for all of `pids`; each command line comes back as UTF-8 in base64, whatever the console's code page. */
+export const windowsCommands: CommandQuery = async (pids, signal) => {
+  const ids = pids.filter((pid) => Number.isSafeInteger(pid) && pid > 0);
+  if (!ids.length) return new Map();
+  const filter = ids.map((pid) => `ProcessId=${pid}`).join(" OR ");
+  const script = `Get-CimInstance Win32_Process -Filter '${filter}' | ForEach-Object { [string]$_.ProcessId + ' ' + [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes([string]$_.CommandLine)) }`;
+  const lines = new Map<number, string>();
+  for (const line of (await powershell(script, signal)).split(/\r?\n/).map((one) => one.trim()).filter(Boolean)) {
+    const match = /^(\d+) ?([A-Za-z0-9+/=]*)$/.exec(line);
+    if (!match) throw new Error(`unexpected output from the process query: ${line.slice(0, 80)}`);
+    lines.set(Number(match[1]), Buffer.from(match[2]!, "base64").toString("utf8"));
+  }
+  return lines;
+};
+
 /**
  * The real machine's operations. Windows binds each end to the process's handle (PO-19's process operation is not
  * built yet; this runs PowerShell by its absolute path). Linux probes through `/proc` and ends through the helper's
@@ -432,8 +469,6 @@ export function systemOps(platform: NodeJS.Platform = process.platform, helper: 
     };
   }
   if (platform === "win32") {
-    // `signal` kills PowerShell; `execFile` settles only once it has exited.
-    const ps = async (script: string, signal?: AbortSignal) => (await powershell(script, signal)).trim();
     // One helper session per call, ended when the call's signal aborts: its pending answer is then "unknown".
     const session = async <T>(signal: AbortSignal | undefined, call: (helper: SweepSession) => Promise<T>): Promise<T> => {
       const helper = openSweepSession();
@@ -448,7 +483,7 @@ export function systemOps(platform: NodeJS.Platform = process.platform, helper: 
         const time = await session(signal, (helper) => probeWindowsProcess(pid, helper));
         return time === undefined ? "absent" : time ?? "unknown";
       },
-      commandOf: async (pid, signal) => (await ps(`(Get-CimInstance Win32_Process -Filter 'ProcessId=${pid}').CommandLine`, signal)) || undefined,
+      commandOf: batchCommands(windowsCommands),
       // The helper opens the handle first and checks the exact creation time on it before ending through it; a tree
       // whose descendants it couldn't all confirm ended is "incomplete", and the entry is kept.
       endIdentity: async (target, tree, signal) => {
