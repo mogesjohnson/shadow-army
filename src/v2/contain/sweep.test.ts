@@ -450,6 +450,33 @@ describe("batched command lines (review 296 C4c)", () => {
     expect(lines.size).toBe(pids.length);
     expect(lines.get(COMMAND_CHUNK + 1)).toBe(`cmd-${COMMAND_CHUNK + 1}`);
   });
+
+  it("fails the whole query, and every pid's command, when a later chunk fails (review 324 C2)", async () => {
+    let calls = 0;
+    const query = windowsCommandsThrough(async (script) => {
+      if (++calls === 2) throw new Error("WBEM quota");
+      return [...script.matchAll(/ProcessId=(\d+)/g)].map(([, pid]) => `${pid} ${Buffer.from(`cmd-${pid}`).toString("base64")}`).join("\r\n");
+    });
+    const pids = Array.from({ length: COMMAND_CHUNK + 1 }, (_, at) => at + 1);
+    await expect(query(pids)).rejects.toThrow("WBEM quota");
+    calls = 0;
+    const commandOf = batchCommands(query);
+    const named = await Promise.allSettled(pids.map((pid) => commandOf(pid)));
+    expect(calls).toBe(2);
+    expect(named.every((one) => one.status === "rejected")).toBe(true); // None is named from chunk one's partial answer.
+  });
+
+  it("starts no further query once a stop lands between chunks (review 324 C1, C2)", async () => {
+    const control = new AbortController();
+    const scripts: string[] = [];
+    const query = windowsCommandsThrough(async (script) => {
+      scripts.push(script);
+      control.abort();
+      return "";
+    });
+    await expect(query(Array.from({ length: 2 * COMMAND_CHUNK + 1 }, (_, at) => at + 1), control.signal)).rejects.toThrow();
+    expect(scripts).toHaveLength(1);
+  });
 });
 
 describe("the one-shot entry (PO-16)", () => {

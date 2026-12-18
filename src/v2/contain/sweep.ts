@@ -436,12 +436,14 @@ export const COMMAND_CHUNK = 200;
 /**
  * `Win32_Process` queries for `pids`, `COMMAND_CHUNK` at a time, one after another under the same `signal`; each command
  * line comes back as UTF-8 in base64, whatever the console's code page, and is trimmed as the per-pid query's was (C2).
+ * A chunk that fails, or a stop, rejects the whole query: no pid is named from a partial answer.
  */
 export function windowsCommandsThrough(shell: (script: string, signal?: AbortSignal) => Promise<string> = powershell): CommandQuery {
   return async (pids, signal) => {
     const ids = pids.filter((pid) => Number.isSafeInteger(pid) && pid > 0);
     const lines = new Map<number, string>();
     for (let at = 0; at < ids.length; at += COMMAND_CHUNK) {
+      signal?.throwIfAborted(); // Review 324 C1: a stop between chunks starts no further query.
       const filter = ids.slice(at, at + COMMAND_CHUNK).map((pid) => `ProcessId=${pid}`).join(" OR ");
       const script = `Get-CimInstance Win32_Process -Filter '${filter}' | ForEach-Object { [string]$_.ProcessId + ' ' + [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes([string]$_.CommandLine)) }`;
       for (const line of (await shell(script, signal)).split(/\r?\n/).map((one) => one.trim()).filter(Boolean)) {
