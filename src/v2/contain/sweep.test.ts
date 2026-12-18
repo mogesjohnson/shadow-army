@@ -3,7 +3,7 @@ import { chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, renameSync, rm
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { batchCommands, endThroughHelper, OP_LIMIT_MS, powershellEnv, readVerifiedTrees, sweepTrees, systemOps, SWEEP_LIMIT_MS, windowsCommands, windowsTrees, type CommandQuery, type Probe, type SweepOps } from "./sweep.js";
+import { batchCommands, endThroughHelper, OP_LIMIT_MS, powershellEnv, readVerifiedTrees, sweepTrees, systemOps, SWEEP_LIMIT_MS, windowsCommands, windowsCommandsThrough, windowsTrees, COMMAND_CHUNK, type CommandQuery, type Probe, type SweepOps } from "./sweep.js";
 import { main } from "../sweepMain.js";
 import { readTrees, TreeRecord, treesDir } from "./trees.js";
 
@@ -436,6 +436,19 @@ describe("batched command lines (review 296 C4c)", () => {
 
   it("starts no tool for pids that can't be one", async () => {
     expect(await windowsCommands([0, -1, 1.5])).toEqual(new Map());
+  });
+
+  it("asks COMMAND_CHUNK pids per query and trims each command line (review 323 C1, C2)", async () => {
+    const scripts: string[] = [];
+    const query = windowsCommandsThrough(async (script) => {
+      scripts.push(script);
+      return [...script.matchAll(/ProcessId=(\d+)/g)].map(([, pid]) => `${pid} ${Buffer.from(` cmd-${pid}\r\n`).toString("base64")}\r\n`).join("");
+    });
+    const pids = Array.from({ length: 2 * COMMAND_CHUNK + 50 }, (_, at) => at + 1);
+    const lines = await query(pids);
+    expect(scripts.map((script) => script.match(/ProcessId=/g)!.length)).toEqual([COMMAND_CHUNK, COMMAND_CHUNK, 50]);
+    expect(lines.size).toBe(pids.length);
+    expect(lines.get(COMMAND_CHUNK + 1)).toBe(`cmd-${COMMAND_CHUNK + 1}`);
   });
 });
 

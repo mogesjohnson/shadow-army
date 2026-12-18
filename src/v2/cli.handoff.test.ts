@@ -137,6 +137,54 @@ describe("sa live answers the SES-4 handoff card", () => {
     stdin.end();
     await running;
   });
+
+  /** Review 322 C1: Ctrl+C on a held send whose card read is `read`; returns the stderr lines once the read has settled. */
+  async function ctrlCWithRead(state: string, read: () => Promise<unknown>, meanwhile?: () => void) {
+    heldOffice();
+    const held = fake.request.getMockImplementation()!;
+    let settled: Promise<unknown> | undefined;
+    let stopped = false;
+    fake.request.mockImplementation(async (command) => command.action !== "handoff" ? held(command) : stopped ? (settled = read()) : READY);
+    const running = run("claude-opus");
+    type("fix the parser");
+    await until(() => expect(commands().map((c) => c.action)).toContain("send"));
+    fake.onEvent!({ soldier: "claude-opus", type: "handoff", data: { state } });
+    stopped = true;
+    process.emit("SIGINT");
+    await until(() => expect(settled).toBeDefined());
+    meanwhile?.();
+    await settled!.catch(() => {});
+    await new Promise((done) => setTimeout(done, 20));
+    const said = errors.filter((line) => line.includes("handoff card is still up"));
+    type("/handoff go");
+    await until(() => expect(logs).toContain("all done"));
+    stdin.end();
+    await running;
+    return said;
+  }
+
+  it("a failed card read names no choice and points at /handoff (review 322 C1)", async () => {
+    expect(await ctrlCWithRead("handoff ready", async () => { throw new Error("office gone"); }))
+      .toEqual(["claude-opus's handoff card is still up, so the send stays held: /handoff shows the card and its choices, or leave with /exit."]);
+  });
+
+  it("a card still being written says its choices come with its summary (review 322 C1)", async () => {
+    expect(await ctrlCWithRead("preparing handoff", async () => ({ state: "preparing handoff", held: 1, choices: [] })))
+      .toEqual(["claude-opus's handoff card is still up, so the send stays held: its choices come once its summary is written (/handoff shows the card), or leave with /exit."]);
+  });
+
+  it("a card answered while it is read prints no held line (review 322 C1)", async () => {
+    let answer!: (view: unknown) => void;
+    const said = await ctrlCWithRead("handoff ready", () => new Promise((done) => { answer = done; }), () => {
+      fake.onEvent!({ soldier: "claude-opus", type: "handoff", data: { state: "accepted" } });
+      answer(READY);
+    });
+    expect(said).toEqual([]);
+  });
+
+  it("a card the office no longer has prints no held line (review 322 C1)", async () => {
+    expect(await ctrlCWithRead("handoff ready", async () => null)).toEqual([]);
+  });
 });
 
 describe("renderHandoff", () => {
