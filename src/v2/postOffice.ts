@@ -309,6 +309,8 @@ interface Session {
   restart?: Promise<void>;
   restartPending: boolean;
   stopRequested?: boolean;
+  /** Review 311 C1 (MSG-9): the owner stopped this turn; only that parks the queue behind it, never a CLI exit. */
+  ownerStop?: boolean;
   containmentFailed?: boolean;
   /** Review 183 C1: the containment failure was the launcher refused before spawn (its message), so no process started. */
   launcherChanged?: string;
@@ -1408,7 +1410,8 @@ export class PostOffice {
       if (once) return;
       once = true;
       queue.busy = false;
-      if (stopped && queue.waiting.length) {
+      // Review 311 C2: with a card open, the rest goes onto it (drain, below), ahead of anything sent later.
+      if (stopped && queue.waiting.length && !this.handoffs.has(key)) {
         queue.parked = "stopped";
         this.record({ soldier: key, type: "notice", data: { kind: "held", message: `${key}: the turn was stopped, so ${queue.waiting.length} queued message(s) wait for you` } });
       }
@@ -1425,10 +1428,10 @@ export class PostOffice {
     this.drain(key, queue);
   }
 
-  /** MSG-3: a parked queue whose session closed fails each message with the reason, never silently. */
-  private dropQueue(key: string, reason: string, parkedOnly = true): void {
+  /** MSG-3: a queue whose session closed fails each waiting message with the reason, never silently; one in flight ends on its own. */
+  private dropQueue(key: string, reason: string): void {
     const queue = this.draining.get(key);
-    if (!queue || (parkedOnly && !queue.parked)) return;
+    if (!queue) return;
     this.draining.delete(key);
     for (const held of queue.waiting.splice(0)) held.fail(new Error(`${key}: ${reason}; the message was not sent`));
   }
@@ -2170,8 +2173,10 @@ export class PostOffice {
     // MSG-9 (review 307 C2): a turn that ended stopped leaves the rest of the queue held for the owner.
     let stopped = false;
     try {
-      const result = await this.turn(await this.session(key, options.claims, options.exact), text);
-      stopped = result.status === "interrupted";
+      const session = await this.session(key, options.claims, options.exact);
+      const result = await this.turn(session, text);
+      // Review 311 C1: a CLI exit or a login is interrupted too, but only the owner's stop holds the rest (MSG-3).
+      stopped = result.status === "interrupted" && session.ownerStop === true;
       return result;
     } finally { next(stopped); }
   }
@@ -2181,7 +2186,7 @@ export class PostOffice {
     if (session.active) throw new Error(`${key} already has a running turn`);
     // #90 C7: the turn is reserved before the first await, so a parallel send sees it and is refused,
     // and an interrupt during the lease renewal is kept for run().
-    session.stopRequested = false;
+    session.stopRequested = session.ownerStop = false;
     // Review 219 C1: a channel a stop resumed while no turn ran reads no new turn into a full backlog.
     session.stopping = session.stopRead = false;
     this.pauseIfFull(session);
@@ -2470,7 +2475,7 @@ export class PostOffice {
     const session = this.sessions.get(key);
     if (!session) throw new Error(`no open session for ${key}`);
     if (session.active) {
-      session.stopRequested = session.answering = true;
+      session.stopRequested = session.answering = session.ownerStop = true;
       // Review 226 C1: a stop that lands after the stopped end was read (containment, write finalize still running) has none to wait for.
       // Review 235 C1: a late stop with a background task still open resumes the channel below to read the stop_task answer,
       // so it sets the flag too, and the turn's end pauses the channel again.
@@ -2506,7 +2511,8 @@ export class PostOffice {
     if (!session || (only !== undefined && session.id !== only)) return;
     // A card whose session a reconnect replaced goes with the soldier's close too.
     if (this.handoffs.has(key) && !this.handoffs.get(key)!.accepting) this.dropHandoff(key, "its session closed before you chose");
-    this.dropQueue(key, "its session closed while the message was held");
+    // Review 311 C3: an explicit close settles every waiting send, a brief in flight or not; a handoff choice's close keeps them.
+    if (!this.handoffs.get(key)?.accepting) this.dropQueue(key, "its session closed while the message was held");
     session.down = true;
     session.wake?.();
     session.guardHold?.abort();
@@ -2623,7 +2629,7 @@ export class PostOffice {
       await Promise.allSettled(this.opening.values());
       const ended = await Promise.allSettled([...this.sessions.keys()].map((key) => this.closeSession(key)));
       for (const key of [...this.handoffs.keys()]) this.dropHandoff(key, "the post office closed");
-      for (const key of [...this.draining.keys()]) this.dropQueue(key, "the post office closed", false);
+      for (const key of [...this.draining.keys()]) this.dropQueue(key, "the post office closed");
       await this.logPending;
       // C19: a gap no send claimed is reported unmarked before the office ends.
       for (const [name, error] of this.heldGaps) this.reportGap(name, error, false);

@@ -270,6 +270,73 @@ describe("the handoff at the line (SES-4, M4-AC2)", () => {
     expect(fake.channels).toBe(2);
     expect(fake.sent.slice(-2)).toEqual(["one", "two"]);
   });
+
+  /** Review 311: keep going with two messages waiting, the first running behind `gate` and ending as `turn` says. */
+  async function released(turn: Turn) {
+    const made = await crossed();
+    made.open();
+    await until(() => made.office.handoff("scout")?.state === "handoff ready");
+    made.fake.turns.push(turn);
+    const first = made.office.send("scout", "one");
+    let failed: unknown;
+    const second = made.office.send("scout", "two").catch((error: unknown) => { failed = error; return undefined; });
+    made.office.keepGoing("scout");
+    await until(() => made.fake.sent.includes("one"));
+    return { ...made, first, second, failed: () => failed };
+  }
+
+  it("a CLI exit on a released message sends the next one once the restart is up: only your stop holds it (review 311 C1, MSG-3)", async () => {
+    const { fake, first, second } = await released((emit) => { emit({ type: "closed", data: {} }); return { status: "interrupted", text: "" }; });
+    expect((await first).status).toBe("interrupted");
+    await until(() => fake.sent.includes("two"), { what: "the queued message after the restart" });
+    expect((await second)?.status).toBe("completed");
+    expect(fake.channels).toBe(2);
+  });
+
+  it("a login-needed exit on a released message keeps the next one until the reconnect, then sends it (review 311 C1, MSG-3)", async () => {
+    const { office, fake, first, second } = await released((emit) => {
+      emit({ type: "error", data: { kind: "login_needed", message: "Not logged in" } });
+      emit({ type: "closed", data: {} });
+      return { status: "interrupted", text: "", error: { kind: "login_needed", message: "Not logged in" } };
+    });
+    await first;
+    await office.open("scout");
+    await until(() => fake.sent.includes("two"), { what: "the queued message after the reconnect" });
+    expect((await second)?.status).toBe("completed");
+    expect(fake.sent.slice(-2)).toEqual(["one", "two"]);
+  });
+
+  it("a stop after the next line moves the waiting message onto the new card, ahead of later ones (review 311 C2, MSG-9)", async () => {
+    let end!: () => void;
+    const gate = new Promise<void>((done) => { end = done; });
+    const { office, fake, first, second } = await released(async (emit) => { emitting(assistant("msg_B", 141_000))(emit, ""); await gate; return { status: "interrupted" }; });
+    await until(() => office.handoff("scout") !== undefined);
+    await office.interrupt("scout");
+    end();
+    expect((await first).status).toBe("interrupted");
+    await until(() => office.handoff("scout")?.state === "handoff ready");
+    await until(() => office.handoff("scout")?.held === 1, { what: "the older message on the new card" });
+    const third = office.send("scout", "three");
+    await until(() => office.handoff("scout")?.held === 2);
+    await office.editHandoff("scout", "the owner's summary");
+    await Promise.all([second, third]);
+    expect(fake.sent.slice(-2)).toEqual(["two", "three"]);
+  });
+
+  it("closing the soldier while a released message runs fails the waiting one at once; a reopen sends nothing old (review 311 C3)", async () => {
+    let end!: () => void;
+    const gate = new Promise<void>((done) => { end = done; });
+    const { office, fake, first, failed } = await released(async () => { await gate; return { status: "interrupted" }; });
+    const closing = office.closeSession("scout");
+    await until(() => failed() !== undefined, { what: "the waiting message's failure" });
+    expect(String(failed())).toMatch(/session closed while the message was held; the message was not sent/);
+    end();
+    await first;
+    await closing;
+    await office.open("scout");
+    await new Promise((done) => setTimeout(done, 200));
+    expect(fake.sent).not.toContain("two");
+  });
 });
 
 describe("the handoff hold is opt-in (review 307 C1)", () => {
