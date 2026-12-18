@@ -35,3 +35,9 @@ orch-109 merged #254 (`e88a5c4`), #255 (`5e97b58`) #252 (`b79e96a`) and #257 (`a
 
 - Close tabs with TRACE: list `WindowsTerminal`, observe `rootElementId: TabView`, depth 3, interactiveOnly, invoke the tab's `Close Tab`.
 - Three PRs editing different regions of `postOffice.ts` merged cleanly in sequence when each brief named the region the other held.
+
+## Update 2026-12-18 (orch-111; orch-110 left no handoff)
+
+- #256 merged on Claude review 317 (`95504a7`). #258 (CH-9 resume by id, trust-card queue hold; queue item 2) merged on Claude review 318 (r512, no P0/P1, C1-C5 P2) at `0a346b4`: main is `4dd994c`.
+- 318 P2s for a follow-up: C1 a refused resume counts as a crash (3rd in 10 min takes the soldier down, not fresh); C2 a send during the trust hold never retries the gate; C3 a handoff after a resumed restart still reports CONTEXT_LOST; C4 stale `reopen` comment; C5 agy resume not wired or listed.
+- Next review file 319, worker w532, reviewer r513. Hi timer and 5-minute watch still off (asked the owner).
