@@ -120,6 +120,23 @@ describe("sa live answers the SES-4 handoff card", () => {
     stdin.end();
     await running;
   });
+
+  it("the Ctrl+C line lists only the choices the card offers (review 320 C1)", async () => {
+    heldOffice();
+    const held = fake.request.getMockImplementation()!;
+    fake.request.mockImplementation(async (command) => command.action === "handoff" ? { state: "handoff ready", reason: "none", held: 1, choices: ["edit", "retry", "keep going"] } : held(command));
+    const running = run("claude-opus");
+    type("fix the parser");
+    await until(() => expect(commands().map((c) => c.action)).toContain("send"));
+    fake.onEvent!({ soldier: "claude-opus", type: "handoff", data: { state: "handoff ready" } });
+    process.emit("SIGINT");
+    await until(() => expect(errors).toContain("claude-opus's handoff card is still up, so the send stays held: answer with /handoff edit, /handoff retry or /handoff go (/handoff shows the card), or leave with /exit."));
+    expect(errors.join("\n")).not.toContain("/handoff accept");
+    type("/handoff go");
+    await until(() => expect(logs).toContain("all done"));
+    stdin.end();
+    await running;
+  });
 });
 
 describe("renderHandoff", () => {
