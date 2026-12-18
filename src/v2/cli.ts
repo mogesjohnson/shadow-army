@@ -5,7 +5,7 @@ import type { Command } from "commander";
 import { OfficeClient } from "./client.js";
 import type { TurnResult } from "./channel.js";
 import { runPostOffice } from "./main.js";
-import { findRepo } from "./postOffice.js";
+import { findRepo, type HandoffChoice, type HandoffView } from "./postOffice.js";
 import { readUsage, renderUsage } from "./usage.js";
 import { boundPolicyLine } from "./policyLine.js";
 import { isTrustRow, policyRowLines, SOLDIER_POLICY, trustHashes, type TrustRow } from "./trustRows.js";
@@ -142,6 +142,42 @@ export async function requestWithTrust<T>(command: Record<string, unknown>, io: 
 
 const POLICY_LINES = new Set(["policy", "soldier_policy", "policy_note"]);
 
+const HANDOFF_KEYS: Record<HandoffChoice, string> = { accept: "/handoff accept", edit: "/handoff edit", retry: "/handoff retry", "keep going": "/handoff go" };
+const HANDOFF_WORDS: Record<string, HandoffChoice> = { accept: "accept", a: "accept", go: "keep going", g: "keep going", retry: "retry", r: "retry" };
+const HANDOFF_DONE: Record<HandoffChoice, string> = { accept: "starts a fresh session with its summary", edit: "starts a fresh session with your summary",
+  retry: "is asked for its summary again", "keep going": "keeps going; it is asked again after 20k more" };
+
+/** SES-4: the handoff card as `sa live` prints it. The summary is escaped line by line for display only; the post office keeps the raw text (review 315 C2). */
+export function renderHandoff(soldier: string, view: HandoffView | null | undefined): string {
+  const name = escaped(soldier);
+  if (!view) return `${name} has no handoff card open.`;
+  if (view.state === "preparing handoff") return `${name} reached its handoff line and is writing its handoff summary; messages to it are held.`;
+  return [
+    `Handoff ready: ${name} ${view.summary === undefined ? `wrote no summary (${escaped(view.reason ?? "none was written")})` : "wrote its summary"}; messages to it are held until you choose (${view.held} waiting).`,
+    ...(view.summary === undefined ? [] : view.summary.split(/\r?\n/).map((line) => `  ${escaped(line)}`)),
+    view.choices.map((choice) => HANDOFF_KEYS[choice]).join(" · "),
+  ].join("\n");
+}
+
+/** SES-4: answers the card with the War Table's own call; the summary goes to the post office raw. */
+export async function chooseHandoff(client: Pick<OfficeClient, "request">, soldier: string, choice: HandoffChoice, summary?: string): Promise<void> {
+  try {
+    await client.request({ action: "handoff_choice", soldier, choice, ...(summary === undefined ? {} : { summary }) });
+    console.log(`${escaped(soldier)} ${HANDOFF_DONE[choice]}.`);
+  } catch (error) { console.error(`could not ${choice === "keep going" ? "keep going on" : choice} ${escaped(soldier)}'s handoff: ${error instanceof Error ? error.message : String(error)}`); }
+}
+
+/** One `/handoff` line: alone it shows the card; a choice answers it. `edit` returns "edit": the lines that follow are the new summary, up to a line holding only ".". */
+export async function handoffLine(client: Pick<OfficeClient, "request">, soldier: string, word: string): Promise<"edit" | undefined> {
+  if (word === "edit" || word === "e") { console.log("Type the new summary; a line holding only . sends it (an empty one starts nothing)."); return "edit"; }
+  const choice = HANDOFF_WORDS[word];
+  if (choice) { await chooseHandoff(client, soldier, choice); return undefined; }
+  if (word) { console.error("use /handoff, /handoff accept, /handoff edit, /handoff go or /handoff retry"); return undefined; }
+  try { console.log(renderHandoff(soldier, await client.request<HandoffView | null>({ action: "handoff", soldier }))); }
+  catch (error) { console.error(`could not read ${escaped(soldier)}'s handoff: ${error instanceof Error ? error.message : String(error)}`); }
+  return undefined;
+}
+
 export function renderLiveResult(result: TurnResult): string {
   const text = result.text.split(/\r?\n/).slice(0, 5).join("\n");
   return result.status === "completed" ? text || result.status
@@ -159,7 +195,11 @@ export function registerLiveCommand(program: Command): void {
     .option("--json", "machine-readable result for a single task")
     .action(async (soldier: string, task: string[], options: { cwd: string; json?: boolean }) => {
       if (options.json && !task.length) throw new Error("--json requires a task");
-      const client = new OfficeClient({ cwd: options.cwd, onEvent: (event) => {
+      // SES-4: only the interactive form can answer a handoff card, so only it asks for the hold; a single task never waits on one.
+      const client: OfficeClient = new OfficeClient({ cwd: options.cwd, ...(task.length ? {} : { handoffHold: true }), onEvent: (event) => {
+        const state = event.type === "handoff" && event.data && typeof event.data === "object" ? (event.data as { state?: unknown }).state : undefined;
+        if (state === "preparing handoff") console.log(renderHandoff(event.soldier ?? soldier, { state, held: 0, choices: [] }));
+        if (state === "handoff ready") void handoffLine(client, event.soldier ?? soldier, "");
         // ARM-9: the policy start lines, on stderr so `--json` keeps stdout to the result.
         const line = POLICY_LINES.has(event.type) && event.data && typeof event.data === "object" ? (event.data as { message?: unknown }).message : undefined;
         if (typeof line === "string" && line) console.error(`policy: ${boundPolicyLine(line)}`);
@@ -223,14 +263,26 @@ export function registerLiveCommand(program: Command): void {
           closeInput = () => input.close();
           input.on("SIGINT", onStop);
           try {
-            if (process.stdin.isTTY) { console.log("/stop interrupts the turn; /sessions shows today's usage; /exit closes the session."); input.setPrompt(`${soldier}> `); input.prompt(); }
+            if (process.stdin.isTTY) { console.log("/stop interrupts the turn; /handoff shows or answers a handoff card; /sessions shows today's usage; /exit closes the session."); input.setPrompt(`${soldier}> `); input.prompt(); }
             let active: Promise<void> | undefined;
+            // SES-4: the new summary's lines while `/handoff edit` collects them.
+            let editing: string[] | undefined;
             // While the trust question waits, the next typed line is its answer, not a task.
             // A card that arrives once the input has ended (or Ctrl+C came) gets no answer, instead of waiting for a line that cannot come.
             const takeLine = () => new Promise<string | undefined>((resolve) => { if (inputEnded || cancelled) resolve(undefined); else lineTaker = resolve; });
             for await (const text of input) {
               if (lineTaker) { const take = lineTaker; lineTaker = undefined; take(text); continue; }
               if (text.trim() === "/exit") break;
+              // SES-4: read before the "working" check, so the card is answered while a held send waits on it.
+              if (editing) {
+                if (text.trim() !== ".") { editing.push(text); continue; }
+                const summary = editing.join("\n").trim();
+                editing = undefined;
+                if (summary) await chooseHandoff(client, soldier, "edit", summary); else console.error("an empty summary starts nothing; the card stays");
+                continue;
+              }
+              const handoff = /^\/handoff(?:\s+([\s\S]*))?$/.exec(text.trim());
+              if (handoff) { if (await handoffLine(client, soldier, (handoff[1] ?? "").trim()) === "edit") editing = []; continue; }
               if (text.trim() === "/stop") { await client.request({ action: "interrupt", soldier }); continue; }
               // SES-7: today's usage from the post office's session logs; reading files only, so it answers while a turn runs.
               if (text.trim() === "/sessions") {

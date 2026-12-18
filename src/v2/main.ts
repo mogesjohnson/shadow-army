@@ -11,7 +11,7 @@ import { assertSessionId, type LeaseOptions } from "./lease.js";
 /** PO-7: the bootstrap names its launcher. `mod` must carry Claude's session id, or nothing starts; only `live` (`sa live`) runs with no lease. */
 export function bootstrapLease(parsed: unknown): { lease?: LeaseOptions; live?: true; handoffHold?: true } {
   const value = parsed && typeof parsed === "object" ? parsed as { mode?: unknown; lease?: { session?: unknown }; handoffHold?: unknown } : {};
-  // SES-4 (review 315 C1): only the War Table, a `live` launcher that answers handoff cards, asks for the hold.
+  // SES-4 (review 315 C1): only a `live` launcher that answers handoff cards (the War Table, interactive `sa live`) asks for the hold.
   if (value.handoffHold !== undefined && value.handoffHold !== true) throw new Error("post office refuses to start: handoffHold can only be true");
   if (value.mode === "live") {
     if (value.lease !== undefined) throw new Error("post office refuses to start: `sa live` has no lease");
