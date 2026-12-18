@@ -1457,8 +1457,9 @@ export class PostOffice {
   private processOps(ops: SweepOps, named: readonly Identity[], signal?: AbortSignal): ProcessOps {
     return {
       startTimeOf: async (pid) => {
-        // Review 310 C1: a probe the close cut short can't tell either, and ends nothing.
-        const now = await this.unlessAborted(ops.probe(pid).catch(() => "unknown" as const), signal) ?? "unknown";
+        // Review 310 C1: a probe the close cut short can't tell either, and ends nothing. Review 312 C1: the close's signal
+        // reaches the probe itself, which ends its helper (Windows: its PowerShell).
+        const now = await this.unlessAborted(ops.probe(pid, signal).catch(() => "unknown" as const), signal) ?? "unknown";
         if (now === "absent") return undefined;
         if (now !== "unknown") return now;
         const one = named.find((each) => each.pid === pid);
@@ -1666,6 +1667,11 @@ export class PostOffice {
         clearTimeout(timer);
         session.settle = undefined;
         if (!open()) break;
+        // Review 309 C2: a poll's listing wait and command-line reads begun before the stop is answered are cut short once it
+        // is (the stop wakes the hold through `settle`), which ends their helpers, so PO-10's budget starts then, not when they
+        // end. A listing cut short gives none; a command line cut short can't be read, so its process is the turn's work.
+        const stopCut = new AbortController();
+        session.settle = () => { if (session.stopRequested && !session.answering) stopCut.abort(); };
         // MSG-9: the owner's stop ends each process the turn started, once its tasks' stop has been answered.
         let budget: AbortSignal | undefined;
         if (session.stopRequested && !session.answering && work.size) {
@@ -1682,7 +1688,7 @@ export class PostOffice {
             await ops.endIdentity(one, false, budget).catch(() => "declined");
           }
         }
-        const listed = await this.listWithin(session, budget);
+        const listed = await this.listWithin(session, budget ?? stopCut.signal);
         if (!mine()) break;
         const exited: Identity[] = [];
         if (listed?.complete) {
@@ -1692,7 +1698,7 @@ export class PostOffice {
         const fresh = (listed?.processes ?? []).filter((one) => !known.has(identityKey(one)));
         for (const one of fresh) { known.add(identityKey(one)); joined.push(one); }
         // C5: a process that joins while claude's task is open is held for its own lifetime, past the task's end and its follow-up.
-        for (const one of await this.withoutServices(session, fresh, budget)) { work.set(identityKey(one), one); held = true; }
+        for (const one of await this.withoutServices(session, fresh, budget ?? stopCut.signal)) { work.set(identityKey(one), one); held = true; }
         // The line is the whole running count, so a process that exits mid-hold lowers it too; a listing with no change records nothing.
         if (fresh.length || exited.length) this.record({ soldier: key, type: "background_work", data: { tasks: [...tasks], processes: fresh, ...(exited.length ? { exited } : {}), ...running() } }, session);
         if (!noticed && work.size && performance.now() >= noticeAt) {

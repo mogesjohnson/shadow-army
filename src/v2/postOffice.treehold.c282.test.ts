@@ -45,15 +45,32 @@ interface Fake {
   onEnd?: () => void;
   /** Each close's teardown waits for this (review 310 C1). */
   closeGate?: Promise<void>;
+  /** Each command-line read waits until its signal aborts (10 s with none), as a busy host's PowerShell would (review 309 C2). */
+  hangRead?: boolean;
+  /** A probe of this pid waits until its signal aborts (10 s with none), then can't tell (review 312 C1). */
+  hangProbe?: number;
 }
+
+/** Waits until `signal` aborts, or `ms` with none; true once it aborted. */
+const hang = (signal: AbortSignal | undefined, ms = 10_000): Promise<boolean> => new Promise((done) => {
+  const timer = setTimeout(() => done(false), ms);
+  signal?.addEventListener("abort", () => { clearTimeout(timer); done(true); }, { once: true });
+});
 
 async function office(fake: Fake) {
   const repo = makeRepo(); repos.push(repo);
-  const events: OfficeEvent[] = [], signals: (AbortSignal | undefined)[] = [], reads: (AbortSignal | undefined)[] = [];
+  const events: OfficeEvent[] = [], signals: (AbortSignal | undefined)[] = [], reads: (AbortSignal | undefined)[] = [], probes: (AbortSignal | undefined)[] = [];
   let sends = 0, closes = 0, turns = 0, lists = 0;
   const ops: SweepOps = { platform: "linux", trust: null, wait: async () => {}, now: () => 0,
-    commandOf: async (pid, signal) => { reads.push(signal); return fake.commands?.[pid] ?? `fake ${pid}`; },
-    probe: async (pid) => pid === process.pid ? 1 : fake.tree.find((one) => one.pid === pid)?.startTime ?? "absent",
+    commandOf: async (pid, signal) => {
+      reads.push(signal);
+      if (fake.hangRead) { await hang(signal); return undefined; }
+      return fake.commands?.[pid] ?? `fake ${pid}`;
+    },
+    probe: async (pid, signal) => {
+      if (pid === fake.hangProbe) { probes.push(signal); await hang(signal); return "unknown"; }
+      return pid === process.pid ? 1 : fake.tree.find((one) => one.pid === pid)?.startTime ?? "absent";
+    },
     endIdentity: async (target, _tree, signal): Promise<EndResult> => {
       signals.push(signal);
       fake.onEnd?.();
@@ -92,7 +109,7 @@ async function office(fake: Fake) {
     onEvent: (event) => events.push(event), channelFactory: channel });
   offices.push(made);
   const of = (type: string) => events.filter((event) => event.type === type).map((event) => event.data as Record<string, any>);
-  return { made, repo, of, signals, reads, sent: () => sends, closed: () => closes, lists: () => lists };
+  return { made, repo, of, signals, reads, probes, sent: () => sends, closed: () => closes, lists: () => lists };
 }
 
 describe("review 282: PO-8's process-tree hold", () => {
@@ -280,6 +297,53 @@ describe("review 282: PO-8's process-tree hold", () => {
     expect(signals[0]).toBeDefined();
     expect(reads).toContain(signals[0]);
   });
+
+  it("C2 (review 309): a poll's command-line read begun before the stop is cut short by it, so the stop's budget starts then", async () => {
+    const services: SessionService[] = [{ name: "typescript7", command: "node", args: ["/plugins/ts/scripts/start-server.mjs"], helpers: ["--lsp --stdio"] }];
+    const fake: Fake = { tree: [], fail: 0, services };
+    fake.onTurn = (turn) => { if (turn === 1) fake.tree.push(CHILD); };
+    const { made, of, reads } = await office(fake);
+    await made.open("scout");
+    const run = made.send("scout", "build");
+    await until(() => of("background_work").length > 0);
+    // A process joins; the next poll reads its command line, and that read hangs before any stop.
+    const before = reads.length;
+    fake.hangRead = true;
+    fake.tree.push(OTHER);
+    await until(() => reads.length > before);
+    const read = reads.at(-1);
+    await made.interrupt("scout");
+    const result = await Promise.race([run, wait(5_000).then(() => "hung" as const)]);
+    expect(result).not.toBe("hung");
+    expect(read?.aborted).toBe(true);
+    // A read cut short can't tell OTHER from a session service, so it is the turn's work, ended with CHILD.
+    expect(result !== "hung" && result.error?.message).toMatch(/2 processes it started were ended/);
+  });
+
+  it("C1 (review 312): the close's signal reaches the probe of containment's guard hold, which ends its helper", async () => {
+    const LATE = { pid: 9905, startTime: 94 };
+    let open = (): void => {};
+    const fake: Fake = { tree: [], fail: 0, end: "declined", hangProbe: LATE.pid, lateGate: new Promise((done) => { open = done; }) };
+    fake.onTurn = (turn) => { if (turn === 1) { fake.tree.push(CHILD); fake.late = LATE; } };
+    const { made, of, closed, probes } = await office(fake);
+    await made.open("scout");
+    const run = made.send("scout", "build");
+    await until(() => of("background_work").length > 0);
+    await made.interrupt("scout");
+    // The stop could not end CHILD; the stopped turn's late listing names LATE, and the guard's hold probes it, which hangs.
+    await until(() => closed() > 0, { timeoutMs: 30_000 });
+    open();
+    await until(() => probes.length > 0, { timeoutMs: 30_000 });
+    await made.closeSession("scout").catch(() => {});
+    expect(probes[0]?.aborted).toBe(true);
+    // The probe cut short can't tell, so the tree's state is unknown (PO-15): the hold is cut short, never ended.
+    expect((await run).error?.message).toMatch(/could not be ended \(pid 900\)[\s\S]*may still be running/);
+    expect(of("containment_turn").at(-1)).toMatchObject({ ended: false });
+    // The reconnect sweeps the down session's record.
+    fake.hangProbe = undefined;
+    fake.end = "ended";
+    await made.open("scout");
+  }, 45_000);
 
   it("C2 (review 296): a listing that comes back after the stop's budget and the record's removal writes no record again", async () => {
     const LATE = { pid: 9902, startTime: 99 };
