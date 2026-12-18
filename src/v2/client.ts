@@ -20,7 +20,7 @@ export interface ClientOptions {
   onExit?: (exit: { code: number | null; signal: NodeJS.Signals | null }) => void;
   /** Claude Code's own pid (PO-1, PO-7), sent in the bootstrap so a relay reloaded under it is the same starter. */
   starter?: number;
-  /** SES-4: the War Table answers handoff cards, so it asks the office to hold a soldier past its line (live mode only). */
+  /** SES-4: a caller that answers handoff cards (the War Table, interactive `sa live`) asks the office to hold a soldier past its line (live mode only). */
   handoffHold?: boolean;
 }
 
