@@ -8,7 +8,7 @@ import type { LedgerLine } from "../ui/ledgerRows.js";
 import type { Summary } from "../ui/summaryRows.js";
 import type { TableScene } from "../ui/tableRows.js";
 import { TRUST_HINT, type TrustScene } from "../ui/trustRows.js";
-import { dropApproval, emptyCards, foldCards, toScene } from "./cards.js";
+import { dropApproval, emptyCards, foldCards, handoffKeys, toScene } from "./cards.js";
 import { emptyFinish, foldFinish, toFinish } from "./finish.js";
 import { toView } from "./fold.js";
 import type { Answer, Source } from "./source.js";
@@ -35,6 +35,12 @@ export interface LiveModel {
   answer(n: Answer): Promise<string | undefined>;
   /** Interrupts the working soldier; its queue stays. */
   stop(): Promise<string | undefined>;
+  /** SES-4: a (accept) or g (keep going) on the first ready handoff card; returns what went wrong or what happened. */
+  handoff(choice: "accept" | "keep going"): Promise<string | undefined>;
+  /** SES-4: e on the first ready card: its summary as one line to edit (a line break shows as ⏎); undefined, with a notice, when it can't. */
+  startEdit(): Promise<{ soldier: string; text: string } | undefined>;
+  /** SES-4: the owner's edited line: the soldier's fresh session starts with it. */
+  edit(soldier: string, line: string): Promise<string | undefined>;
   close(): Promise<void>;
 }
 
@@ -54,12 +60,16 @@ export function openLive(make: (tap: (e: OfficeEvent) => void) => Source, clock:
   };
   const say = (text: string | undefined) => { notice = text; notify(); return text; };
   const failure = (e: unknown) => (e instanceof Error ? e.message : String(e));
+  /** SES-4: the card the a, e and g keys answer: the first ready one, which the hint names. */
+  const ready = () => source.state().handoffs[0];
 
   return {
     async start() { await source.start(); },
     scene(width) {
       const live = toView(source.state(), width);
-      const scene = toScene({ ...cards, approvals: open() }, live, clock(), { hint: notice ?? source.lost() ?? HINT });
+      const card = ready();
+      const hint = notice ?? source.lost() ?? (card ? `${card.soldier}'s handoff: ${handoffKeys(card).keys} · ${HINT}` : HINT);
+      const scene = toScene({ ...cards, approvals: open() }, live, clock(), { hint });
       // The office can exit without an event: a soldier the board shows down keeps no running clock or tool on its card.
       for (const s of live.view.soldiers) {
         const c = scene.cards[s.id];
@@ -108,6 +118,26 @@ export function openLive(make: (tap: (e: OfficeEvent) => void) => Source, clock:
       if (!id) return say(held.length > 1 ? `${held.length} soldiers are held for background work, so none is guessed` : `${working.length} soldiers are working; pin one (answer its question) before stopping`);
       try { await source.interrupt(id); } catch (e) { return say(`could not stop ${id}: ${failure(e)}`); }
       return say(`stopped ${id}`);
+    },
+    async handoff(choice) {
+      const card = ready();
+      if (!card) return undefined;
+      try { await source.chooseHandoff(card.soldier, choice); } catch (e) { return say(`could not ${choice === "accept" ? "accept" : "keep going on"} ${card.soldier}'s handoff: ${failure(e)}`); }
+      return say(choice === "accept" ? `${card.soldier} started a fresh session with its summary` : `${card.soldier} keeps going; it is asked again after 20k more`);
+    },
+    async startEdit() {
+      const card = ready();
+      if (!card) return undefined;
+      let view;
+      try { view = await source.handoff(card.soldier); } catch (e) { say(`could not read ${card.soldier}'s handoff: ${failure(e)}`); return undefined; }
+      if (view?.state !== "handoff ready") { say(`${card.soldier} has no handoff ready to edit`); return undefined; }
+      return { soldier: card.soldier, text: (view.summary ?? "").replace(/\r?\n/g, " ⏎ ") };
+    },
+    async edit(soldier, line) {
+      const summary = line.replace(/ ?⏎ ?/g, "\n").trim();
+      if (!summary) return say("an empty summary starts nothing; the card stays");
+      try { await source.chooseHandoff(soldier, "edit", summary); } catch (e) { return say(`could not start ${soldier} with your summary: ${failure(e)}`); }
+      return say(`${soldier} started a fresh session with your summary`);
     },
     close: () => source.close(),
   };

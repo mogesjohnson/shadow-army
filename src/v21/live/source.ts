@@ -2,7 +2,7 @@
 // folds its events (fold.ts) and redraws at most once per batch; a fixture source runs the same code on recorded events.
 import { OfficeClient } from "../../v2/client.js";
 import { readTrustAnswer, type TrustRow } from "../../v2/cli.js";
-import type { OfficeEvent } from "../../v2/postOffice.js";
+import type { HandoffChoice, HandoffView, OfficeEvent } from "../../v2/postOffice.js";
 import { dropDecision, emptyFold, fold, noteSend, withArmy, type FoldState } from "./fold.js";
 
 /** Events folded within this window reach the screen as one redraw. */
@@ -33,6 +33,10 @@ export interface Source {
   send(soldier: string, text: string): Promise<unknown>;
   answer(soldier: string, requestId: string, n: Answer): Promise<void>;
   interrupt(soldier: string): Promise<void>;
+  /** SES-4: the soldier's open handoff card as the office holds it, with its summary; null when none is open. */
+  handoff(soldier: string): Promise<HandoffView | null>;
+  /** SES-4: the owner's choice on the card; an edit sends the owner's summary. The office refuses a choice the card does not offer. */
+  chooseHandoff(soldier: string, choice: HandoffChoice, summary?: string): Promise<void>;
   /** The trust card the office waits on; while it is set the army is not asked again, and nothing is started. */
   trust(): TrustCard | undefined;
   /** The owner typed the trust answer: sends the post office's own `trust` request for the shown card, then asks `army` once. A refusal rejects and the card stays (a stale one is replaced by the office's current card). */
@@ -218,6 +222,8 @@ export function createSource(connect: (wire: Wire) => Office, options: SourceOpt
       if (!closed && !ended) { state = dropDecision(state, soldier, requestId); redraw(); }
     },
     async interrupt(soldier) { await live().request({ action: "interrupt", soldier }); },
+    handoff: (soldier) => live().request<HandoffView | null>({ action: "handoff", soldier }),
+    async chooseHandoff(soldier, choice, summary) { await live().request({ action: "handoff_choice", soldier, choice, ...(summary === undefined ? {} : { summary }) }); },
     close() {
       return closing ??= (async () => {
         closed = true;
