@@ -430,20 +430,31 @@ export function batchCommands(query: CommandQuery): (pid: number, signal?: Abort
   };
 }
 
-/** One `Win32_Process` query for all of `pids`; each command line comes back as UTF-8 in base64, whatever the console's code page. */
-export const windowsCommands: CommandQuery = async (pids, signal) => {
-  const ids = pids.filter((pid) => Number.isSafeInteger(pid) && pid > 0);
-  if (!ids.length) return new Map();
-  const filter = ids.map((pid) => `ProcessId=${pid}`).join(" OR ");
-  const script = `Get-CimInstance Win32_Process -Filter '${filter}' | ForEach-Object { [string]$_.ProcessId + ' ' + [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes([string]$_.CommandLine)) }`;
-  const lines = new Map<number, string>();
-  for (const line of (await powershell(script, signal)).split(/\r?\n/).map((one) => one.trim()).filter(Boolean)) {
-    const match = /^(\d+) ?([A-Za-z0-9+/=]*)$/.exec(line);
-    if (!match) throw new Error(`unexpected output from the process query: ${line.slice(0, 80)}`);
-    lines.set(Number(match[1]), Buffer.from(match[2]!, "base64").toString("utf8"));
-  }
-  return lines;
-};
+/** Review 323 C1: pids per `Win32_Process` query; a filter past about 750 fails the whole query (WBEM quota). */
+export const COMMAND_CHUNK = 200;
+
+/**
+ * `Win32_Process` queries for `pids`, `COMMAND_CHUNK` at a time, one after another under the same `signal`; each command
+ * line comes back as UTF-8 in base64, whatever the console's code page, and is trimmed as the per-pid query's was (C2).
+ */
+export function windowsCommandsThrough(shell: (script: string, signal?: AbortSignal) => Promise<string> = powershell): CommandQuery {
+  return async (pids, signal) => {
+    const ids = pids.filter((pid) => Number.isSafeInteger(pid) && pid > 0);
+    const lines = new Map<number, string>();
+    for (let at = 0; at < ids.length; at += COMMAND_CHUNK) {
+      const filter = ids.slice(at, at + COMMAND_CHUNK).map((pid) => `ProcessId=${pid}`).join(" OR ");
+      const script = `Get-CimInstance Win32_Process -Filter '${filter}' | ForEach-Object { [string]$_.ProcessId + ' ' + [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes([string]$_.CommandLine)) }`;
+      for (const line of (await shell(script, signal)).split(/\r?\n/).map((one) => one.trim()).filter(Boolean)) {
+        const match = /^(\d+) ?([A-Za-z0-9+/=]*)$/.exec(line);
+        if (!match) throw new Error(`unexpected output from the process query: ${line.slice(0, 80)}`);
+        lines.set(Number(match[1]), Buffer.from(match[2]!, "base64").toString("utf8").trim());
+      }
+    }
+    return lines;
+  };
+}
+
+export const windowsCommands: CommandQuery = windowsCommandsThrough();
 
 /**
  * The real machine's operations. Windows binds each end to the process's handle (PO-19's process operation is not
