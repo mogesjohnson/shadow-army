@@ -235,9 +235,9 @@ describe("review 206 C3: a notice lasts until the next key", () => {
   });
 });
 
-function mount(model: LiveModel) {
+function mount(model: LiveModel, columns = 110) {
   const stdin = Object.assign(new PassThrough(), { isTTY: true, setRawMode: vi.fn(), ref: vi.fn(), unref: vi.fn() });
-  const stdout = Object.assign(new PassThrough(), { isTTY: true, columns: 110, rows: 30 });
+  const stdout = Object.assign(new PassThrough(), { isTTY: true, columns, rows: 30 });
   const out = { text: "" };
   stdout.on("data", (b: Buffer) => { out.text += b.toString(); });
   const app = render(<Live model={model} />, { stdin: stdin as never, stdout: stdout as never, exitOnCtrlC: false, patchConsole: false });
@@ -300,13 +300,23 @@ describe("SES-4 handoff card keys (M4-AC2)", () => {
     stdin.write("q");
     await app.waitUntilExit();
   });
-  it("the summary to edit never carries the CLI's control characters raw", async () => {
-    const view = { state: "handoff ready", summary: "done: \u001b[31mred\nopen: none", held: 0, choices: ["accept", "edit", "keep going"] };
+  it("the edit line shows the CLI's control characters as text but sends the raw summary back (review 315 C2)", async () => {
+    const view = { state: "handoff ready", summary: "done:\tx \u001b[31mred\nopen: none", held: 0, choices: ["accept", "edit", "keep going"] };
     const m = memory(undefined, () => armyWith("idle"), (c) => (c.action === "handoff" ? view : undefined));
     await m.model.start();
     m.send(opened("iron"));
     m.send({ soldier: "iron", type: "handoff", data: { state: "handoff ready" } });
-    expect(await m.model.startEdit()).toEqual({ soldier: "iron", text: "done: <U+001B>[31mred ⏎ open: none" });
+    expect(await m.model.startEdit()).toEqual({ soldier: "iron", text: "done:\tx \u001b[31mred ⏎ open: none" });
+    const { stdin, app, out } = mount(m.model, 200);
+    await tick();
+    stdin.write("e"); await tick(300);
+    expect(out.text).not.toContain("\u001b[31mred");
+    expect(stripVTControlCharacters(out.text)).toContain("done:<U+0009>x <U+001B>[31mred");
+    stdin.write("!"); await tick();
+    stdin.write("\r"); await tick(300);
+    expect(cmd(m.calls, "handoff_choice")).toEqual([{ action: "handoff_choice", soldier: "iron", choice: "edit", summary: "done:\tx \u001b[31mred\nopen: none!" }]);
+    stdin.write("q");
+    await app.waitUntilExit();
   });
   it("a refused choice says why, and the card stays", async () => {
     const m = memory((c) => (c.action === "handoff_choice" ? "iron's handoff has no summary (stopped); edit it or keep going" : undefined), () => armyWith("idle"));

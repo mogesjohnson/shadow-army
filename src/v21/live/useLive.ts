@@ -3,7 +3,7 @@
 import { useEffect, useState } from "react";
 import { TRUST_ANSWER } from "../../v2/cli.js";
 import type { OfficeEvent } from "../../v2/postOffice.js";
-import { safeText, type ArmyView } from "../ui/model.js";
+import type { ArmyView } from "../ui/model.js";
 import type { LedgerLine } from "../ui/ledgerRows.js";
 import type { Summary } from "../ui/summaryRows.js";
 import type { TableScene } from "../ui/tableRows.js";
@@ -131,8 +131,8 @@ export function openLive(make: (tap: (e: OfficeEvent) => void) => Source, clock:
       let view;
       try { view = await source.handoff(card.soldier); } catch (e) { say(`could not read ${card.soldier}'s handoff: ${failure(e)}`); return undefined; }
       if (view?.state !== "handoff ready") { say(`${card.soldier} has no handoff ready to edit`); return undefined; }
-      // The CLI wrote it: its control and format characters show as <U+XXXX>, as everywhere in the pane, never reach the terminal raw.
-      return { soldier: card.soldier, text: safeText((view.summary ?? "").replace(/\r?\n/g, " ⏎ ")) };
+      // The raw summary is edited and sent back (review 315 C2); the edit line escapes its controls only when it draws them.
+      return { soldier: card.soldier, text: (view.summary ?? "").replace(/\r?\n/g, " ⏎ ") };
     },
     async edit(soldier, line) {
       const summary = line.replace(/ ?⏎ ?/g, "\n").trim();

@@ -12,6 +12,7 @@ import { Ledger } from "./ui/Ledger.js";
 import { Replay } from "./ui/Replay.js";
 import { Summary } from "./ui/Summary.js";
 import { Trust } from "./ui/Trust.js";
+import { safeText } from "./ui/model.js";
 import type { Summary as SummaryData } from "./ui/summaryRows.js";
 import { WarTable } from "./ui/WarTable.js";
 import { officeRoot, replayProps } from "./live/replay.js";
@@ -100,9 +101,10 @@ export function Live({ model, size, root }: { model: LiveModel; size?: { columns
 /** SES-4: the edit line in the hint, its end kept in view as it grows. */
 function editHint(e: { soldier: string; text: string }, columns: number): string {
   const head = `edit ${e.soldier}'s summary · enter starts it fresh · esc cancels: `;
-  const chars = Array.from(e.text);
+  // The text stays raw for the office; the CLI's control and format characters show as <U+XXXX>, never reach the terminal raw.
+  const chars = Array.from(safeText(e.text));
   const room = Math.max(10, columns - head.length - 4);
-  return `${head}${chars.length > room ? `…${chars.slice(-room + 1).join("")}` : e.text}▏`;
+  return `${head}${chars.length > room ? `…${chars.slice(-room + 1).join("")}` : chars.join("")}▏`;
 }
 
 /** Starts the app; resolves with the exit code. A held office prints its message and exits 1 without drawing. */

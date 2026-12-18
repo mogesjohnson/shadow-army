@@ -242,6 +242,8 @@ export function createSource(connect: (wire: Wire) => Office, options: SourceOpt
 export function liveSource(cwd: string, options: SourceOptions & { command?: { file: string; args: string[] } } = {}): Source {
   return createSource((wire) => new OfficeClient({
     cwd, command: options.command,
+    // SES-4 (review 315 C1): the War Table answers the handoff card (a, e, g), so its office holds a soldier past the line.
+    handoffHold: true,
     onEvent: (e) => wire.event(e),
     onExit: ({ code, signal }) => wire.exit(`post office exited (${signal ?? `code ${code}`})`),
   }), { sigint: true, ...options });
