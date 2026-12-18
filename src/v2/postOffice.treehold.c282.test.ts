@@ -38,6 +38,8 @@ interface Fake {
   unstarted?: boolean;
   /** Each listing takes this long. */
   listMs?: number;
+  /** The hold's poll, 5 ms by default (review 314 C2). */
+  pollMs?: number;
   /** The next listing after a stop comes back only once the stop's budget has run out and `lateGate` opens, with this process in it (review 296 C2). */
   late?: Identity;
   lateGate?: Promise<void>;
@@ -105,7 +107,7 @@ async function office(fake: Fake) {
     async interrupt() { fake.onInterrupt?.(options.onEvent); }, async respondApproval() {},
     async close() { closes++; await fake.closeGate; fake.tree.splice(0); if (fake.closed) options.onEvent({ type: "closed", data: {} }); },
   });
-  const made = await PostOffice.create({ cwd: repo.dir, credential, roster, processOps: ops, backgroundPollMs: 5, treeNoticeMs: 600_000, restartDelaysMs: [0, 0, 0],
+  const made = await PostOffice.create({ cwd: repo.dir, credential, roster, processOps: ops, backgroundPollMs: fake.pollMs ?? 5, treeNoticeMs: 600_000, restartDelaysMs: [0, 0, 0],
     onEvent: (event) => events.push(event), channelFactory: channel });
   offices.push(made);
   const of = (type: string) => events.filter((event) => event.type === type).map((event) => event.data as Record<string, any>);
@@ -319,6 +321,43 @@ describe("review 282: PO-8's process-tree hold", () => {
     // A read cut short can't tell OTHER from a session service, so it is the turn's work, ended with CHILD.
     expect(result !== "hung" && result.error?.message).toMatch(/2 processes it started were ended/);
   });
+
+  it("C1 (review 314): a stop that cuts a tasks-only hold's listing short lists once more and ends the process that joined before it", async () => {
+    const fake: Fake = { tree: [], fail: 0, listMs: 300 };
+    const task = (subtype: string, status?: string) => ({ type: "raw" as const, data: { type: "system", subtype, task_id: "t1", ...(status ? { status } : {}) } });
+    fake.onTurn = (turn, emit) => { if (turn === 1) emit(task("task_started")); };
+    // Claude's stop_task answers for the task: stopped, so no follow-up turn.
+    fake.onInterrupt = (emit) => emit(task("task_notification", "stopped"));
+    const { made, of, signals, lists } = await office(fake);
+    await made.open("scout");
+    const run = made.send("scout", "build");
+    await until(() => of("background_work").length > 0);
+    // The task starts a process while a poll's listing is in flight; the owner's stop then cuts that listing short.
+    const before = lists();
+    await until(() => lists() > before);
+    fake.tree.push(CHILD);
+    await made.interrupt("scout");
+    expect((await run).error?.message).toMatch(/1 process it started was ended/);
+    expect(signals).toHaveLength(1);
+    expect(fake.tree).toEqual([]);
+  }, 30_000);
+
+  it("C2 (review 314): after a stop cuts a poll short, the stop's ends begin at once, not after the next poll's wait", async () => {
+    const fake: Fake = { tree: [], fail: 0, listMs: 300, pollMs: 5_000 };
+    fake.onTurn = (turn) => { if (turn === 1) fake.tree.push(CHILD); };
+    const { made, of, signals, lists } = await office(fake);
+    await made.open("scout");
+    const run = made.send("scout", "build");
+    await until(() => of("background_work").length > 0);
+    const before = lists();
+    await until(() => lists() > before, { timeoutMs: 15_000 });
+    const asked = performance.now();
+    await made.interrupt("scout");
+    expect((await run).error?.message).toMatch(/1 process it started was ended/);
+    expect(signals).toHaveLength(1);
+    // The poll is 5 s: an end only after it would come at least that long after the stop.
+    expect(performance.now() - asked).toBeLessThan(4_000);
+  }, 40_000);
 
   it("C1 (review 312): the close's signal reaches the probe of containment's guard hold, which ends its helper", async () => {
     const LATE = { pid: 9905, startTime: 94 };

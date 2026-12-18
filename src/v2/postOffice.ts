@@ -1409,7 +1409,10 @@ export class PostOffice {
     const open = this.handoffs.get(key);
     if (open) open.held.unshift(...queue.waiting.splice(0));
     if (!queue.waiting.length) { this.draining.delete(key); return; }
-    if (this.sessions.get(key)?.down) {
+    const session = this.sessions.get(key);
+    // Review 313 C1 (MSG-3): after a CLI exit the queue waits for the restart; one that leaves the soldier down parks it below.
+    if (session?.restart) { void session.restart.finally(() => this.drain(key, queue)); return; }
+    if (session?.down) {
       queue.parked = "down";
       this.record({ soldier: key, type: "notice", data: { kind: "held", message: `${key}: ${queue.waiting.length} queued message(s) send when ${key} is back` } });
       return;
@@ -1927,21 +1930,29 @@ export class PostOffice {
     const sent = new Set<string>();
     this.record({ soldier: key, type: "background_work", data: { tasks: [...tasks], processes: [...work.values()], ...running() } }, session);
     session.holding = true;
+    // Review 314 C1, C2: a stop that cut a poll short gets one more pass at once, under PO-10's budget, before the hold lets go.
+    let cut = false;
     try {
-      while (open()) {
-        let timer: ReturnType<typeof setTimeout> | undefined;
-        await new Promise<void>((done) => { session.settle = done; timer = setTimeout(done, poll); });
-        clearTimeout(timer);
-        session.settle = undefined;
-        if (!open()) break;
+      while (open() || (cut && mine())) {
+        const again = cut;
+        cut = false;
+        if (!again) {
+          let timer: ReturnType<typeof setTimeout> | undefined;
+          await new Promise<void>((done) => { session.settle = done; timer = setTimeout(done, poll); });
+          clearTimeout(timer);
+          session.settle = undefined;
+          if (!open()) break;
+        }
         // Review 309 C2: a poll's listing wait and command-line reads begun before the stop is answered are cut short once it
-        // is (the stop wakes the hold through `settle`), which ends their helpers, so PO-10's budget starts then, not when they
-        // end. A listing cut short gives none; a command line cut short can't be read, so its process is the turn's work.
+        // is (the stop wakes the hold through `settle`), so PO-10's budget starts then, not when they end. Each command-line
+        // read's helper is ended; the listing's runs on and is recorded (296 C2). A listing cut short gives none; a command
+        // line cut short can't be read, so its process is the turn's work.
         const stopCut = new AbortController();
         session.settle = () => { if (session.stopRequested && !session.answering) stopCut.abort(); };
-        // MSG-9: the owner's stop ends each process the turn started, once its tasks' stop has been answered.
+        // MSG-9: the owner's stop ends each process the turn started, once its tasks' stop has been answered. Review 314 C1:
+        // after a cut, a hold with no process left lists once more, so a process that joined before the stop is still ended.
         let budget: AbortSignal | undefined;
-        if (session.stopRequested && !session.answering && work.size) {
+        if (session.stopRequested && !session.answering && (work.size || again)) {
           const ops = this.ops;
           stopAt ??= performance.now();
           // PO-10's limit (review 282 C2): each end and listing gets what is left of the 10 s from the first end, and is
@@ -1966,6 +1977,7 @@ export class PostOffice {
         for (const one of fresh) { known.add(identityKey(one)); joined.push(one); }
         // C5: a process that joins while claude's task is open is held for its own lifetime, past the task's end and its follow-up.
         for (const one of await this.withoutServices(session, fresh, budget ?? stopCut.signal)) { work.set(identityKey(one), one); held = true; }
+        cut = !budget && stopCut.signal.aborted;
         // The line is the whole running count, so a process that exits mid-hold lowers it too; a listing with no change records nothing.
         if (fresh.length || exited.length) this.record({ soldier: key, type: "background_work", data: { tasks: [...tasks], processes: fresh, ...(exited.length ? { exited } : {}), ...running() } }, session);
         if (!noticed && work.size && performance.now() >= noticeAt) {

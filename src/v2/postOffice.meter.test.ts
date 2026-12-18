@@ -15,7 +15,7 @@ const rosterFor = (cli: "claude" | "codex" | "grok") => makeRoster({ scout: { cl
 
 /** One turn of a fake claude: the events it emits, then its result (by default completed, its text the message's). */
 type Turn = (emit: (event: ChannelEvent) => void, text: string) => Promise<Partial<TurnResult> | void> | Partial<TurnResult> | void;
-interface Fake { turns: Turn[]; sent: string[]; channels: number; instructions: string[] }
+interface Fake { turns: Turn[]; sent: string[]; channels: number; instructions: string[]; closeMs?: number }
 
 // Claude's frames as its channel forwards them: the raw frame, then the usage event the adapter reads from it.
 const assistant = (id: string, tokens: number, parent: string | null = null): ChannelEvent[] => [
@@ -42,7 +42,8 @@ async function makeOffice(options: Partial<OfficeOptions> = {}, cli: "claude" | 
         const result = await fake.turns.shift()?.(channel.onEvent, text);
         return { status: "completed", text: `reply to ${text}`, refusal: false, ...(result ?? {}) };
       },
-      async interrupt() {}, async respondApproval() {}, async close() {},
+      async interrupt() {}, async respondApproval() {},
+      async close() { if (fake.closeMs) await new Promise((done) => setTimeout(done, fake.closeMs)); },
     };
   };
   const factories = cli === "codex" ? { codexFactory: channelFactory } : cli === "grok" ? { grokFactory: channelFactory } : { channelFactory };
@@ -87,8 +88,8 @@ describe("the post office keeps each soldier's meter (SES-2, SES-3, SES-8)", () 
 describe("the handoff at the line (SES-4, M4-AC2)", () => {
   const SUMMARY = "working on: the meter\ndone: the wiring\ndecided: ids\nfiles: meter.ts\nopen: none";
   /** A turn that crosses a 100k line, then the handoff request's turn, which waits for `gate` and returns `reply`. */
-  async function crossed(reply: Partial<TurnResult> = { text: SUMMARY }) {
-    const made = await makeOffice({ handoffAt: { scout: 100_000 }, handoffHold: true });
+  async function crossed(reply: Partial<TurnResult> = { text: SUMMARY }, options: Partial<OfficeOptions> = {}) {
+    const made = await makeOffice({ handoffAt: { scout: 100_000 }, handoffHold: true, ...options });
     let open!: () => void;
     const gate = new Promise<void>((done) => { open = done; });
     made.fake.turns.push(emitting(assistant("msg_A", 120_000)), async () => { await gate; return reply; });
@@ -272,8 +273,9 @@ describe("the handoff at the line (SES-4, M4-AC2)", () => {
   });
 
   /** Review 311: keep going with two messages waiting, the first running behind `gate` and ending as `turn` says. */
-  async function released(turn: Turn) {
-    const made = await crossed();
+  async function released(turn: Turn, options: Partial<OfficeOptions> = {}, closeMs = 0) {
+    const made = await crossed(undefined, options);
+    made.fake.closeMs = closeMs;
     made.open();
     await until(() => made.office.handoff("scout")?.state === "handoff ready");
     made.fake.turns.push(turn);
@@ -304,6 +306,20 @@ describe("the handoff at the line (SES-4, M4-AC2)", () => {
     await until(() => fake.sent.includes("two"), { what: "the queued message after the reconnect" });
     expect((await second)?.status).toBe("completed");
     expect(fake.sent.slice(-2)).toEqual(["one", "two"]);
+  });
+
+  it("a CLI exit past the crash budget on a released message keeps the next one queued until the reconnect (review 313 C1, MSG-3)", async () => {
+    // No restart delays: the first crash is past the budget, so its restart takes the soldier down once the old CLI has closed.
+    const { office, fake, events, first, second, failed } = await released((emit) => { emit({ type: "closed", data: {} }); return { status: "interrupted", text: "" }; }, { restartDelaysMs: [] }, 300);
+    expect((await first).status).toBe("interrupted");
+    await until(() => events.some((event) => event.type === "down"), { what: "the restart past the budget" });
+    await new Promise((done) => setTimeout(done, 100));
+    expect(failed()).toBeUndefined();
+    expect(fake.sent).not.toContain("two");
+    await office.open("scout");
+    await until(() => fake.sent.includes("two"), { what: "the queued message after the reconnect" });
+    expect((await second)?.status).toBe("completed");
+    expect(failed()).toBeUndefined();
   });
 
   it("a stop after the next line moves the waiting message onto the new card, ahead of later ones (review 311 C2, MSG-9)", async () => {
