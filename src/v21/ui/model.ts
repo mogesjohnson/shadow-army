@@ -63,7 +63,7 @@ export interface Soldier {
 /** An open question a soldier's CLI asks the owner. */
 export interface Decision { id: string; soldier: string; question: string; answers: string[] }
 /** A soldier's handoff, ready for the owner to accept. */
-export interface HandoffCard { soldier: string; tokensK: number; summary: string }
+export interface HandoffCard { soldier: string; tokensK: number; summary: string; /** Why no summary was written, when none was: accept is not offered. */ reason?: string }
 
 export interface ArmyView {
   soldiers: Soldier[];

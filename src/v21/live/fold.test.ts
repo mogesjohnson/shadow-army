@@ -264,3 +264,30 @@ describe("the policy start lines (ARM-9)", () => {
     expect(s.messages[1]!.text).toBe("a<U+202E>b");
   });
 });
+
+describe("SES-4 handoff (M4-AC2)", () => {
+  const handoff = (state: string, extra: Record<string, unknown> = {}): OfficeEvent => ({ soldier: "iron", type: "handoff", data: { state, ...extra } });
+  it("preparing, then ready (bold, needs the owner, its card listed), then closed by the choice", () => {
+    let s = run([opened("iron"), { soldier: "iron", type: "usage", data: { scope: "main", contextTokens: 181_000, raw: {} } }, handoff("preparing handoff")]);
+    expect(stateOfId(s, "iron")).toMatchObject({ state: "prep", task: "writing its handoff summary; messages held" });
+    // The summary request's own turn keeps the state until the card is ready.
+    s = run([{ soldier: "iron", type: "text", data: "working on" }, { soldier: "iron", type: "turn_end", data: { status: "completed" } }], s);
+    expect(stateOfId(s, "iron").state).toBe("prep");
+    s = run([handoff("handoff ready")], s);
+    expect(stateOfId(s, "iron")).toMatchObject({ state: "ready", task: "handoff summary saved" });
+    expect(toView(s, 100).view.handoffs).toEqual([{ soldier: "iron", tokensK: 181, summary: "handoff summary saved" }]);
+    // An army refresh (a restart's) keeps the open card.
+    s = withArmy(s, armyWith("idle"));
+    expect(stateOfId(s, "iron").state).toBe("ready");
+    s = run([handoff("closed", { choice: "kept going" })], s);
+    expect(stateOfId(s, "iron").state).toBe("near") // kept going at 181k: still past near handoff;
+    expect(toView(s, 100).view.handoffs).toEqual([]);
+  });
+  it("a ready card without a summary carries its reason; a fresh session clears it", () => {
+    let s = run([opened("iron"), handoff("preparing handoff"), handoff("handoff ready", { reason: "the turn was stopped" })]);
+    expect(stateOfId(s, "iron")).toMatchObject({ state: "ready", task: "no handoff summary: the turn was stopped" });
+    expect(toView(s, 100).view.handoffs[0]).toMatchObject({ reason: "the turn was stopped" });
+    s = run([opened("iron", "s-2")], s);
+    expect(stateOfId(s, "iron").state).toBe("idle");
+  });
+});
