@@ -4,7 +4,7 @@ import { execFile } from "node:child_process";
 import { readFile, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { promisify } from "node:util";
-import { PostOffice, TrustNeeded, type LeaseEndReason, type OfficeOptions } from "./postOffice.js";
+import { PostOffice, TrustNeeded, type HandoffChoice, type LeaseEndReason, type OfficeOptions } from "./postOffice.js";
 import type { TurnResult } from "./channel.js";
 import { redact } from "./logs.js";
 import { assertSessionId, SessionLease, type LeaseClock, type LeaseOptions } from "./lease.js";
@@ -119,6 +119,19 @@ function turnOptions(claims: unknown): { claims?: string[] } {
   return { claims: claims as string[] };
 }
 
+/** SES-4: the owner's choice on a handoff card; the office refuses one the card does not offer, with its reason. */
+async function handoffChoice(office: PostOffice, key: string, choice: unknown, summary: unknown): Promise<unknown> {
+  switch (choice as HandoffChoice) {
+    case "accept": return office.acceptHandoff(key);
+    case "edit":
+      if (typeof summary !== "string") throw new Error("an edit requires the summary text");
+      return office.editHandoff(key, summary);
+    case "retry": office.retryHandoff(key); return { ok: true };
+    case "keep going": office.keepGoing(key); return { ok: true };
+    default: throw new Error("unknown handoff choice: choose accept, edit, retry or keep going");
+  }
+}
+
 /**
  * The `send` result: the turn, plus the fields the mod's summary card reads at the top level
  * (`Delivery` in `plugins/shadow-army/hooks/register.ts`). `write` keeps the full audit for other callers.
@@ -149,8 +162,9 @@ export async function startOfficeServer(options: ServerOptions): Promise<OfficeS
   if (!!options.lease === !!options.live) throw new Error("post office refuses to start: it needs the mod's session lease or `sa live`, exactly one");
   if (options.lease) assertSessionId(options.lease.session);
   // PO-1: the office before its recovery, so a caller that loses the folder lock below touches nothing an earlier post office left.
-  // SES-4 (review 307 C1): no command here can answer a handoff card yet, so the server never opens its hold.
-  const office = await PostOffice.prepare({ ...options, handoffHold: false });
+  // SES-4 (review 315 C1): the hold stays off unless the caller turns it on. Only the War Table answers a card, so only its
+  // bootstrap asks for it; the mod and `sa live` have no handoff command, and a held `/send` there would wait forever.
+  const office = await PostOffice.prepare(options);
   // The office's own writer by default, so there is one writer on post-office.jsonl; `options.log` replaces it.
   const log = (record: Record<string, unknown>) => { void Promise.resolve(options.log ? options.log(record) : office.logRecord(record)).catch(() => {}); };
   const refusals = new RefusalReporter((count, first) => {
@@ -231,6 +245,9 @@ export async function startOfficeServer(options: ServerOptions): Promise<OfficeS
               if (typeof command.requestId !== "string") throw new Error("approval requires requestId");
               await office.approval(key, command.requestId, command.response); value = { ok: true }; break;
             case "close": await office.closeSession(key); value = { ok: true }; break;
+            // SES-4: the pane reads the soldier's open card (null when none) and makes the owner's choice through the office's own handoff calls.
+            case "handoff": value = office.handoff(key) ?? null; break;
+            case "handoff_choice": value = await handoffChoice(office, key, command.choice, command.summary); break;
             case "shutdown": value = { ok: true }; break;
             default: throw new Error("unknown post office command");
           }

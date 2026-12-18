@@ -35,6 +35,8 @@ export interface FoldSoldier {
   reason?: string;
   /** Set by `trust_wait`: the soldier is not restarted until the owner answers the trust card. */
   trust?: string;
+  /** SES-4: its open handoff, from the office's `handoff` events, until the owner chooses; `reason` when no summary was written. */
+  handoff?: { state: "prep" | "ready"; reason?: string };
 }
 export interface FoldDecision extends Decision { requestId: string }
 export interface FoldState {
@@ -111,6 +113,7 @@ export function withArmy(s: FoldState, army: unknown): FoldState {
       ...(keep?.session ? { session: keep.session } : {}),
       ...(keep?.fault && life !== "idle" ? { fault: keep.fault } : {}),
       ...(keep?.trust && life !== "closed" && life !== "down" ? { trust: keep.trust } : {}), // a down soldier shows its reason, as the event path does
+      ...(keep?.handoff && life !== "down" ? { handoff: keep.handoff } : {}), // SES-4: a card stays open over a restart until its closed event
       ...(life === "down" ? { reason: keep?.reason ?? UNKNOWN } : {}),
     });
   }
@@ -147,7 +150,7 @@ export function fold(s: FoldState, ev: OfficeEvent, at = "--:--:--"): FoldState 
   if (ev.type === "opened") {
     const session = str(obj(data)?.session);
     const next: FoldSoldier = { ...(me ?? { id, name: id, cli: UNKNOWN, model: UNKNOWN, tokens: 0, task: "" }), life: "idle", tokens: 0, task: "", ...(session ? { session } : {}) };
-    delete next.fault; delete next.reason; delete next.trust;
+    delete next.fault; delete next.reason; delete next.trust; delete next.handoff;
     return without({ ...s, soldiers: me ? s.soldiers.map((x) => (x.id === id ? next : x)) : [...s.soldiers, next] }, id);
   }
   if (!me || me.life === "closed") return s; // late for a closed or unknown session
@@ -200,6 +203,16 @@ export function fold(s: FoldState, ev: OfficeEvent, at = "--:--:--"): FoldState 
       return without(patch(s, id, { life: "down", task: "", reason: reasonText(data), trust: undefined }), id, "delivered");
     // Review 299 C1: PO-8 holds the turn after its turn_end, and the office still calls it working until delivery.
     case "background_work": return me.life === "down" || obj(data)?.ended === true ? s : patch(s, id, { life: "work" });
+    case "handoff": {
+      // SES-4: preparing, then ready (needs the owner, so it joins the list), then closed by the owner's choice or the session's end.
+      const d = obj(data); const others = s.handoffs.filter((h) => h.soldier !== id);
+      if (d?.state === "preparing handoff") return { ...patch(s, id, { handoff: { state: "prep" } }), handoffs: others };
+      if (d?.state === "closed") return { ...patch(s, id, { handoff: undefined }), handoffs: others };
+      if (d?.state !== "handoff ready") return s;
+      const reason = str(d.reason) ? text(d.reason, 60) : undefined;
+      const card: HandoffCard = { soldier: id, tokensK: Math.round(me.tokens / 1000), summary: reason ? `no summary: ${reason}` : "handoff summary saved", ...(reason ? { reason } : {}) };
+      return { ...patch(s, id, { handoff: { state: "ready", ...(reason ? { reason } : {}) } }), handoffs: [...others, card] };
+    }
     case "restarted": return patch(s, id, { life: "idle", reason: undefined, trust: undefined });
     case "trust_wait": return patch(s, id, { trust: str(obj(data)?.line) ? text(obj(data)?.line, 60) : "waiting for you to trust this folder" });
     case "session_closed": case "shutdown": return without(patch(s, id, { life: "closed", task: "", fault: undefined, reason: undefined }), id, "delivered");
@@ -216,17 +229,22 @@ export function stateOf(x: FoldSoldier, waiting: boolean): SoldierState {
   if (x.fault?.kind === "auth") return "auth";
   if (waiting) return "wait"; // review 203 C2: an open question wins over a mid-turn error; answering it clears the fault (dropDecision)
   if (x.fault?.kind === "err") return "err";
-  if (x.fault?.kind === "handoff") return "ready";
+  if (x.fault?.kind === "handoff" || x.handoff?.state === "ready") return "ready";
+  if (x.handoff?.state === "prep") return "prep";
   if (x.tokens >= nearOf(x.window)) return "near";
   return x.life === "work" ? "work" : "idle";
 }
+
+/** SES-4: the board's task line while a handoff is open. */
+const handoffNote = (h: FoldSoldier["handoff"]): string | undefined =>
+  !h ? undefined : h.state === "prep" ? "writing its handoff summary; messages held" : h.reason ? `no handoff summary: ${h.reason}` : "handoff summary saved";
 
 export interface LiveView { view: ArmyView; messages: Message[]; briefs: Briefs }
 /** The board's data. The cards (TableScene) are T2's. */
 export function toView(s: FoldState, width: number, ascii = false): LiveView {
   const soldiers: Soldier[] = s.soldiers.map((x, i) => {
     const state = stateOf(x, s.decisions.some((d) => d.soldier === x.id));
-    const note = x.trust ?? x.fault?.note ?? (x.life === "down" ? x.reason : undefined);
+    const note = x.trust ?? x.fault?.note ?? (x.life === "down" ? x.reason : undefined) ?? handoffNote(x.handoff);
     return {
       id: x.id, name: x.name, tag: x.name.slice(0, 2).replace(/^./, (c) => c.toUpperCase()), colour: COLOURS[i % COLOURS.length]!,
       host: x.cli, queued: 0, model: x.model, state, tokensK: Math.round(x.tokens / 1000),

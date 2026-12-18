@@ -1,5 +1,5 @@
 // The War Table app: full screen, redrawn on resize. Live by default (its own post office, as `sa live`); `--fixtures` keeps the recorded demo.
-// Keys are the reducer in ui/keys.ts; live adds 1-3 on a pinned decision and s to stop the working soldier.
+// Keys are the reducer in ui/keys.ts; live adds 1-3 on a pinned decision, s to stop the working soldier, and a, e, g on a ready handoff card (SES-4).
 import React, { useMemo, useState } from "react";
 import { pathToFileURL } from "node:url";
 import { render, useApp, useInput, useWindowSize } from "ink";
@@ -12,6 +12,7 @@ import { Ledger } from "./ui/Ledger.js";
 import { Replay } from "./ui/Replay.js";
 import { Summary } from "./ui/Summary.js";
 import { Trust } from "./ui/Trust.js";
+import { safeText } from "./ui/model.js";
 import type { Summary as SummaryData } from "./ui/summaryRows.js";
 import { WarTable } from "./ui/WarTable.js";
 import { officeRoot, replayProps } from "./live/replay.js";
@@ -48,6 +49,7 @@ export function Live({ model, size, root }: { model: LiveModel; size?: { columns
   // Read from disk once on entering the replay screen, not on every live tick.
   const replayed = useMemo(() => (state.screen === "replay" ? replayProps(root ?? process.cwd(), view.soldiers, columns, view.ascii) : undefined), [state.screen, columns]); // eslint-disable-line
   const [typed, setTyped] = useState("");
+  const [editing, setEditing] = useState<{ soldier: string; text: string }>();
   const trust = model.trust(typed);
   const fin = model.finish(), done = { ...view, decisions: [], handoffs: [] };
   useInput((input, key) => {
@@ -63,10 +65,23 @@ export function Live({ model, size, root }: { model: LiveModel; size?: { columns
       if (text && !key.ctrl && !key.meta) setTyped(typed + text);
       return;
     }
+    // SES-4: e opened the soldier's summary as one line; every key edits it until enter starts the fresh session or esc leaves the card as it was.
+    if (editing) {
+      if (key.ctrl && input === "c") { exit(); return; }
+      if (key.return) { setEditing(undefined); void model.edit(editing.soldier, editing.text); return; }
+      if (key.escape) { setEditing(undefined); return; }
+      if (key.backspace || key.delete) { setEditing({ ...editing, text: Array.from(editing.text).slice(0, -1).join("") }); return; }
+      const text = input.replace(/\p{Cc}/gu, "");
+      if (text && !key.ctrl && !key.meta) setEditing({ ...editing, text: editing.text + text });
+      return;
+    }
     // Only where the pinned card is drawn: the fixture screens never answer or stop the real office.
     const live = (state.screen === "work" || state.screen === "needs") && state.focus === "pane" && !state.prefix && !key.ctrl;
     if (live && (input === "1" || input === "2" || input === "3")) { void model.answer(Number(input) as 1 | 2 | 3); return; }
     if (live && input === "s") { void model.stop(); return; }
+    // SES-4: the ready handoff card the hint names: a accepts, g keeps going, e edits the summary first.
+    if (live && (input === "a" || input === "g")) { void model.handoff(input === "a" ? "accept" : "keep going"); return; }
+    if (live && input === "e") { void model.startEdit().then((line) => { if (line) setEditing(line); }); return; }
     // The finished screens are reached from the work screen by t, and esc leaves them (the fixture flow reached them by answering).
     if (state.focus === "pane" && !state.prefix && !key.ctrl && input === "t" && state.screen === "work") { setState({ ...state, screen: "summary" }); return; }
     if (key.escape && state.screen === "summary") { setState({ ...state, screen: "work" }); return; }
@@ -79,8 +94,17 @@ export function Live({ model, size, root }: { model: LiveModel; size?: { columns
     case "summary": return <Summary view={done} scene={{ ...scene, pinned: undefined, hint: "t shows the ledger" }} summary={fin.summary ?? NONE} height={rows} />;
     case "ledger": return <Ledger view={done} scene={{ ...scene, pinned: undefined, hint: "the ledger counts briefs, answers, peak context, time and cost per soldier" }} ledger={fin.ledger} height={rows} />;
     case "replay": return <Replay {...replayed!} height={rows} />;
-    default: return <WarTable view={view} scene={scene} height={rows} />;
+    default: return <WarTable view={view} scene={editing ? { ...scene, hint: editHint(editing, columns) } : scene} height={rows} />;
   }
+}
+
+/** SES-4: the edit line in the hint, its end kept in view as it grows. */
+function editHint(e: { soldier: string; text: string }, columns: number): string {
+  const head = `edit ${e.soldier}'s summary · enter starts it fresh · esc cancels: `;
+  // The text stays raw for the office; the CLI's control and format characters show as <U+XXXX>, never reach the terminal raw.
+  const chars = Array.from(safeText(e.text));
+  const room = Math.max(10, columns - head.length - 4);
+  return `${head}${chars.length > room ? `…${chars.slice(-room + 1).join("")}` : chars.join("")}▏`;
 }
 
 /** Starts the app; resolves with the exit code. A held office prints its message and exits 1 without drawing. */

@@ -3,7 +3,7 @@
 import type { OfficeEvent } from "../../v2/postOffice.js";
 import type { TableCard, TableScene, PinnedCard } from "../ui/tableRows.js";
 import type { Seg } from "../ui/layout.js";
-import { safeText } from "../ui/model.js";
+import { safeText, type HandoffCard, type SoldierState } from "../ui/model.js";
 import type { LiveView } from "./fold.js";
 
 /** The gauge's bar when no event reports the model's window (C3: no post office event or army() row carries one today, so this is what runs); a `usage` event with a `contextWindow` replaces it for that soldier. */
@@ -173,9 +173,19 @@ function heldText(h: Hold): string {
   return `held · s stops: ${[h.line, tasks].filter(Boolean).join(", ") || "its work"}`;
 }
 
-function cardOf(x: CardSoldier, role: string, now: number): TableCard {
+/** SES-4: the card's choices once its handoff is ready (no accept without a summary), and its short form for a narrow card. */
+export function handoffKeys(card: HandoffCard | undefined): { keys: string; short: string } {
+  return card?.reason === undefined
+    ? { keys: "a accept · e edit · g keep going", short: "a accept  e edit" }
+    : { keys: `no summary (${card.reason}) · e edit · g keep going`, short: "e edit  g go on" };
+}
+
+function cardOf(x: CardSoldier, role: string, now: number, state?: SoldierState, handoff?: HandoffCard): TableCard {
   const held = x.hold && !x.down ? heldText(x.hold) : undefined;
+  const ready = !x.down && state === "ready" ? handoffKeys(handoff) : undefined;
   const note: Seg | undefined = x.down ? { text: `down: ${x.down}`, tone: "dn" }
+    : ready ? { text: ready.keys, tone: "wn", bold: true }
+    : state === "prep" ? { text: "preparing handoff · messages held", tone: "ac" }
     : x.retry ? { text: `retrying: ${x.retry}`, tone: "wn" }
     : held ? { text: held, tone: x.hold!.noticed ? "wn" : "in" }
     : x.cold ? { text: "cold start", tone: "in" } : undefined;
@@ -185,7 +195,7 @@ function cardOf(x: CardSoldier, role: string, now: number): TableCard {
     ...(x.turnStart !== undefined ? { elapsed: elapsed(x.turnStart, now) } : {}),
     ...(tool ? { tool } : {}),
     ...(note ? { note } : {}),
-    ...(held ? { short: held } : {}),
+    ...(ready ? { short: ready.short } : held ? { short: held } : {}),
     ...(x.tokens !== undefined ? { windowPct: Math.min(100, Math.round((x.tokens / (x.window ?? WINDOW_TOKENS)) * 100)) } : {}),
   };
 }
@@ -196,7 +206,7 @@ export function toScene(s: CardsState, live: LiveView, now: number, opts: { runI
   for (const sol of live.view.soldiers) {
     const x = find(s, sol.id);
     const role = opts.roles?.[sol.id] ?? UNKNOWN;
-    cards[sol.id] = x ? cardOf(x, role, now) : { role: text(role, 20) };
+    cards[sol.id] = x ? cardOf(x, role, now, sol.state, live.view.handoffs.find((h) => h.soldier === sol.id)) : { role: text(role, 20) };
   }
   const a = s.approvals[0];
   const host = a ? live.view.soldiers.find((v) => v.id === a.soldier)?.host : undefined;

@@ -12,6 +12,7 @@ import { runPostOffice, bootstrapLease } from "./main.js";
 import type { StartTimeOf } from "./lock.js";
 import type { LeaseClock } from "./lease.js";
 import type { OfficeEvent } from "./postOffice.js";
+import type { ChannelEvent, ChannelFactory } from "./channel.js";
 import { credential, factory, roster, until } from "./fixture-main.testutil.js";
 
 const servers: OfficeServer[] = [];
@@ -471,4 +472,63 @@ describe("M1 authenticated loopback command server", () => {
     expect(events.filter((event) => event.type === "guard")).toHaveLength(1);
     await expect(readFile(join(repo.dir, ".shadow", "v2", "post-office.lock"))).rejects.toMatchObject({ code: "ENOENT" });
   }, 30_000);
+});
+
+describe("the SES-4 handoff card over the server (review 307 C1, review 315 C1, M4-AC2)", () => {
+  const SUMMARY = "working on: x\ndone: y\ndecided: z\nfiles: a.ts\nopen: none";
+  /** A claude channel whose first turn crosses a 100k line and whose handoff request answers with SUMMARY; later turns reply. */
+  const crossing = (): ChannelFactory => {
+    let turns = 0;
+    return (channel) => ({
+      async send(text: string) {
+        if (turns++ === 0) for (const event of [{ type: "raw", data: { type: "assistant", parent_tool_use_id: null, message: { id: "msg_A" } } }, { type: "usage", data: { scope: "main", contextTokens: 120_000, raw: {} } }] as ChannelEvent[]) channel.onEvent(event);
+        return { status: "completed", text: /handoff summary/.test(text) ? SUMMARY : `reply to ${text}`, refusal: false };
+      },
+      async interrupt() {}, async respondApproval() {}, async close() {},
+    });
+  };
+  const card = async (server: OfficeServer) => (await (await command(server, { action: "handoff", soldier: "scout" })).json() as { result: { state: string; held: number; choices: string[] } | null }).result;
+
+  it.each([
+    ["a", { choice: "accept" }, SUMMARY],
+    ["e", { choice: "edit", summary: "owner's own summary" }, "owner's own summary"],
+    ["g", { choice: "keep going" }, undefined],
+  ] as const)("the War Table's office holds a /send past the line for the card, then answers after %s", async (_key, choice, summary) => {
+    // Review 315 C1: only the War Table's bootstrap asks for the hold.
+    const launcher = bootstrapLease({ credential, mode: "live", handoffHold: true });
+    expect(launcher).toEqual({ live: true, handoffHold: true });
+    const { server, events } = await setup(undefined, undefined, { ...launcher, channelFactory: crossing(), handoffAt: { scout: 100_000 } });
+    expect(await card(server)).toBeNull();
+    expect((await command(server, { action: "send", soldier: "scout", text: "look" })).status).toBe(200);
+    let answered = false;
+    const next = command(server, { action: "send", soldier: "scout", text: "next" }).then((response) => { answered = true; return response; });
+    await until(async () => (await card(server))?.state === "handoff ready", { what: "handoff ready" });
+    expect(await card(server)).toMatchObject({ held: 1, choices: ["accept", "edit", "keep going"] });
+    expect(answered).toBe(false);
+    expect((await command(server, { action: "handoff_choice", soldier: "scout", choice: "later" })).status).toBe(400);
+    expect((await command(server, { action: "handoff_choice", soldier: "scout", ...choice })).status).toBe(200);
+    const reply = await next;
+    expect(reply.status).toBe(200);
+    expect(((await reply.json()) as { result: { text: string } }).result.text).toBe("reply to next");
+    expect(await card(server)).toBeNull();
+    const opened = events.filter((event) => event.type === "opened").length;
+    expect(opened).toBe(summary === undefined ? 1 : 2);
+  }, 30_000);
+
+  // Review 315 C1: the mod and `sa live` have no handoff command, so their office never holds a /send.
+  it.each([
+    ["the mod", { session: "army" }, bootstrapLease({ credential, mode: "mod", lease: { session: "army" } })],
+    ["`sa live`", undefined, bootstrapLease({ credential, mode: "live" })],
+  ])("%s's office answers a /send past the line, and the next one too", async (_name, lease, launcher) => {
+    const { server } = await setup(lease, undefined, { ...launcher, channelFactory: crossing(), handoffAt: { scout: 100_000 } });
+    expect((await command(server, { action: "send", soldier: "scout", text: "look" })).status).toBe(200);
+    expect((await command(server, { action: "send", soldier: "scout", text: "next" })).status).toBe(200);
+    expect(server.office.meter("scout")).toMatchObject({ contextTokens: 120_000, handoffLine: 100_000 });
+    expect(await card(server)).toBeNull();
+  }, 30_000);
+
+  it("only a `live` bootstrap may ask for the hold, and only with true", () => {
+    expect(() => bootstrapLease({ credential, mode: "mod", lease: { session: "army" }, handoffHold: true })).toThrow(/no handoff command/);
+    expect(() => bootstrapLease({ credential, mode: "live", handoffHold: "yes" })).toThrow(/only be true/);
+  });
 });

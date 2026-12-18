@@ -243,3 +243,22 @@ describe("PO-8 hold (review 282 C7)", () => {
     expect(flat(cardRows({ ...sol, host: "grok" }, info, { width: 60 }))).toContain(GROK_UNTESTED);
   });
 });
+
+describe("SES-4 handoff card", () => {
+  const handoff = (state: string, extra: Record<string, unknown> = {}): OfficeEvent => ({ soldier: "iron", type: "handoff", data: { state, ...extra } });
+  const withEvents = (events: OfficeEvent[]) => {
+    const f = events.reduce((s, e) => fold(s, e), withArmy(emptyFold(), armyWith("idle")));
+    return toScene(run(events), toView(f, 100), T0, { roles: { iron: "build" } }).cards.iron!;
+  };
+  it("preparing shows that messages are held; ready offers a, e and g in bold", () => {
+    expect(withEvents([opened("iron"), handoff("preparing handoff")]).note).toEqual({ text: "preparing handoff · messages held", tone: "ac" });
+    const ready = withEvents([opened("iron"), handoff("preparing handoff"), handoff("handoff ready")]);
+    expect(ready.note).toEqual({ text: "a accept · e edit · g keep going", tone: "wn", bold: true });
+    expect(ready.short).toBe("a accept  e edit");
+  });
+  it("without a summary, accept is not offered and the reason shows", () => {
+    const ready = withEvents([opened("iron"), handoff("preparing handoff"), handoff("handoff ready", { reason: "stopped" })]);
+    expect(ready.note?.text).toBe("no summary (stopped) · e edit · g keep going");
+    expect(withEvents([opened("iron"), handoff("preparing handoff"), handoff("handoff ready"), handoff("closed", { choice: "accepted" })]).note).toEqual({ text: "cold start", tone: "in" });
+  });
+});

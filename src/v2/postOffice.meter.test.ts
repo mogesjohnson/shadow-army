@@ -355,18 +355,17 @@ describe("the handoff at the line (SES-4, M4-AC2)", () => {
   });
 });
 
-describe("the handoff hold is opt-in (review 307 C1)", () => {
+describe("a server caller can still turn the handoff hold off (review 307 C1)", () => {
   const stamps = async (pid: number) => pid === process.pid ? "1000" : pid === process.ppid ? "50" : null;
 
-  it("a server /send past the line answers, and the next one too: the server opens no hold it can't resolve", async () => {
+  it("a server started with handoffHold false answers a /send past the line, and the next one too", async () => {
     const repo = makeRepo(); repos.push(repo);
     let turn = 0;
     const factory = (channel: ChannelOptions): NativeChannel => ({
       async send(text: string) { if (turn++ === 0) emitting(assistant("msg_A", 120_000))(channel.onEvent, text); return { status: "completed", text: `reply to ${text}`, refusal: false }; },
       async interrupt() {}, async respondApproval() {}, async close() {},
     });
-    // Even a caller that asks for the hold gets none from the server.
-    const server = await startOfficeServer({ cwd: repo.dir, credential, roster: rosterFor("claude"), live: true, startTimeOf: stamps, channelFactory: factory, handoffAt: { scout: 100_000 }, handoffHold: true });
+    const server = await startOfficeServer({ cwd: repo.dir, credential, roster: rosterFor("claude"), live: true, startTimeOf: stamps, channelFactory: factory, handoffAt: { scout: 100_000 }, handoffHold: false });
     try {
       const send = (text: string) => fetch(`${server.url}/command`, { method: "POST", headers: { Authorization: `Bearer ${credential}`, "Content-Type": "application/json" }, body: JSON.stringify({ action: "send", soldier: "scout", text }) });
       expect((await send("look")).status).toBe(200);
