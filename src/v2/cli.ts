@@ -159,6 +159,14 @@ export function renderHandoff(soldier: string, view: HandoffView | null | undefi
   ].join("\n");
 }
 
+/** Review 320 C1: Ctrl+C on a send the card holds names only the choices that card offers; while it is written there are none yet. */
+export function heldSendLine(soldier: string, view: HandoffView | undefined): string {
+  const keys = (view?.choices ?? []).map((choice) => HANDOFF_KEYS[choice]);
+  const answer = keys.length > 1 ? `answer with ${keys.slice(0, -1).join(", ")} or ${keys[keys.length - 1]} (/handoff shows the card)`
+    : keys.length ? `answer with ${keys[0]} (/handoff shows the card)` : view ? "its choices come once its summary is written (/handoff shows the card)" : "/handoff shows the card and its choices";
+  return `${escaped(soldier)}'s handoff card is still up, so the send stays held: ${answer}, or leave with /exit.`;
+}
+
 /** SES-4: answers the card with the War Table's own call; the summary goes to the post office raw. */
 export async function chooseHandoff(client: Pick<OfficeClient, "request">, soldier: string, choice: HandoffChoice, summary?: string): Promise<void> {
   try {
@@ -241,7 +249,9 @@ export function registerLiveCommand(program: Command): void {
           // Ctrl+C before a card arrives still counts when the card does: it is declined, not asked.
           interrupted = true; asking?.abort();
           void client.request({ action: "interrupt", soldier }).catch(() => {});
-          if (cardUp) console.error(`${escaped(soldier)}'s handoff card is still up, so the send stays held: answer with /handoff accept, /handoff edit, /handoff go or /handoff retry (/handoff shows the card), or leave with /exit.`);
+          // The line is built from the card as the office shows it now, so it never offers a choice the card refuses; a failed read names none.
+          if (cardUp) void client.request<HandoffView | null>({ action: "handoff", soldier }).catch(() => undefined)
+            .then((view) => { if (cardUp && view !== null) console.error(heldSendLine(soldier, view)); });
         }
       };
       process.on("SIGINT", onStop);
