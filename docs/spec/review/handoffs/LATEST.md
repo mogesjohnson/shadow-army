@@ -11,23 +11,22 @@ Self-contained: do not read older handoffs. Read the memory `orchestrator-notes.
 - grok: untested (fakes only).
 - The cockpit names a session by its tab: orch-109's reachable name was `Orch rotation with Claude reviewing`. Check yours with ListAgents and put that exact name in each launch prompt.
 
-## Main is `b79e96a`
+## Main is `ad6f1d9`
 
-orch-109 merged #254 (`e88a5c4`), #255 (`5e97b58`) and #252 (`b79e96a`), each on a Claude review with no P0/P1 at the exact head. No combined test run on main after the three merges (all touch `postOffice.ts`); CI is authoritative.
+orch-109 merged #254 (`e88a5c4`), #255 (`5e97b58`) #252 (`b79e96a`) and #257 (`ad6f1d9`, Claude review 316), each on a Claude review with no P0/P1 at the exact head. No combined test run on main after the three merges (all touch `postOffice.ts`); CI is authoritative.
 
 ## In review (Claude); w530 fixing #256
 
 | PR | Head | Review file | Reviewer | What |
 |---|---|---|---|---|
 | #256 | `6d07dfa` | 315: **P0/P1 found** | w530-fix256 fixing | SES-4 card a/e/g in the War Table panes. 315 C1 [P1]: hold on for the mod and `sa live`, which cannot answer (307 C1 again): server default off, War Table bootstrap turns it on. C2 [P2]: edit sends `safeText` escapes back. When w530 reports, write review 317 and launch r511. |
-| #257 | `8009c7f` | 316 | r510-review257 | 313 C1 (`drain` waits for a pending restart), 314 C1/C2 (one budgeted pass after a stop's cut), 314 C3 comment. Worker note: a restart ending on a trust card still lets the next message go (it then meets the card). |
 
-`git merge-tree` of `8009c7f` and `6d07dfa` is clean; both touch `postOffice.meter.test.ts`. Whichever merges second: recheck against `origin/main`.
+#256 must be rechecked against `origin/main` (#257 also touched `postOffice.meter.test.ts`; merge-tree was clean).
 
 ## Queue
 
 1. The card in the mod and `sa live` (so their hold can go on too).
-2. CH-9 resume ids after a crash restart (review 280 C3), `postOffice.ts`, after #257 merges.
+2. CH-9 resume ids after a crash restart (review 280 C3), `postOffice.ts`; with it 316 C1 [P2]: a restart that meets a trust card still lets the queue go (park on `trustWait`, drain from `trust()`).
 3. 296 C4c leftovers (batched process query, `services()` cache: `sweep.ts`/`claude.ts`).
 4. Review 297 notes: no live check that a Claude soldier never loads the root's local settings; a soldier writing its own `settings.local.json` loads it next turn.
 5. Owner: what `s` does with two held soldiers and no pin (#246 comment). M1 live checks (AC8, AC22, AC14 live half). Close #139-#141 and #143; the owner closes #142.
