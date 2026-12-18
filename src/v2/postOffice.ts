@@ -365,6 +365,8 @@ interface Session {
   refusedTasks?: Map<string, string>;
   /** ARM-7 (#143 C6): the card a restart met, or (F6) why its gate could not run; the next owner use tries again or gets it. */
   trustWait?: TrustNeeded | GateFailed;
+  /** CH-9 (review 280 C3): the native conversation a crash restart resumes by id, as the CLI's closed event named it. */
+  resume?: { cli: "codex" | "grok"; id: string };
   /** SES-2 (review 278 C2): the meter of the CLI's current conversation, and the claude request the latest frame and stream named. */
   meter?: MeterTrack;
   frameId?: string;
@@ -381,7 +383,7 @@ interface Session {
  */
 interface HeldMessage { go: (next: (stopped: boolean) => void) => void; fail: (error: Error) => void }
 /** SES-4, MSG-3, MSG-9: messages a closed card let go, one at a time (`busy` while one runs); parked after a stop or while the soldier is down. */
-interface Queue { waiting: HeldMessage[]; busy?: boolean; parked?: "stopped" | "down" }
+interface Queue { waiting: HeldMessage[]; busy?: boolean; parked?: "stopped" | "down" | "trust" }
 /** SES-4: a soldier's open handoff, from its line until the owner chooses; `generation` is the native process whose conversation reached it. */
 interface Handoff { state: "preparing" | "ready"; session: string; generation: number; summary?: string; reason?: string; held: HeldMessage[]; accepting?: boolean }
 export type HandoffChoice = "accept" | "edit" | "retry" | "keep going";
@@ -1210,7 +1212,13 @@ export class PostOffice {
     if (this.card === shown) this.card = undefined;
     this.accepts++;
     this.record({ type: "trust_accepted", data: { card: shown.id, hashes: shown.hashes } });
-    for (const session of this.sessions.values()) if (session.trustWait) this.restart(session, true);
+    for (const session of this.sessions.values()) {
+      if (!session.trustWait) continue;
+      this.restart(session, true);
+      // Review 316 C1 (MSG-3): the queue the card held goes behind that restart, or parks again on a new card.
+      const queue = this.draining.get(session.spec.key);
+      if (queue?.parked === "trust") { queue.parked = undefined; this.drain(session.spec.key, queue); }
+    }
     return { ok: true };
   }
 
@@ -1315,7 +1323,7 @@ export class PostOffice {
     const session = await this.session(key, options.claims, options.exact);
     // MSG-3 (review 307 C5): the queue the soldier kept while it was down goes, in order, now it is back.
     const queue = this.draining.get(key);
-    if (queue?.parked === "down") { queue.parked = undefined; this.drain(key, queue); }
+    if (queue?.parked === "down" || queue?.parked === "trust") { queue.parked = undefined; this.drain(key, queue); }
     return { soldier: key, cwd: session.cwd, session: session.id, ...(session.write ? { branch: session.write.ws.branch } : {}) };
   }
 
@@ -1412,6 +1420,12 @@ export class PostOffice {
     const session = this.sessions.get(key);
     // Review 313 C1 (MSG-3): after a CLI exit the queue waits for the restart; one that leaves the soldier down parks it below.
     if (session?.restart) { void session.restart.finally(() => this.drain(key, queue)); return; }
+    // Review 316 C1 (MSG-3): one that met a trust card holds the queue until trust() or a reconnect; nothing goes onto the card.
+    if (session?.trustWait instanceof TrustNeeded) {
+      queue.parked = "trust";
+      this.record({ soldier: key, type: "notice", data: { kind: "held", message: `${key}: ${queue.waiting.length} queued message(s) wait for the trust card` } });
+      return;
+    }
     if (session?.down) {
       queue.parked = "down";
       this.record({ soldier: key, type: "notice", data: { kind: "held", message: `${key}: ${queue.waiting.length} queued message(s) send when ${key} is back` } });
@@ -2078,7 +2092,7 @@ export class PostOffice {
     const generation = ++session.generation;
     session.restartPending = false;
     session.identified = false;
-    // SES-2: a new process starts a new conversation (CH-9's resume is later), so only the window it reported is kept.
+    // SES-2: a new process reports its conversation's context afresh, even a resumed one (CH-9), so only the window is kept.
     const window = session.meter?.meter.contextWindow;
     session.meter = { meter: window === undefined ? {} : { contextWindow: window }, ids: [] };
     // SES-4: a keep going was for the conversation that ends here; the new one meets the line afresh.
@@ -2086,7 +2100,9 @@ export class PostOffice {
     session.frameId = session.streamId = undefined;
     // ARM-9: the CLI's environment carries no `SHADOW_POLICY`; a test's factory passes it on with the rest of the options.
     const make = session.spec.cli === "codex" || session.spec.cli === "grok" ? this.vendorFactories[session.spec.cli] : this.factory;
-    session.channel = make(withSoldierEnvironment({ cwd: session.cwd, model: session.spec.model, autonomy: session.spec.autonomy, instructions: session.instructions,
+    // CH-9: each CLI's own resume (codex `thread/resume`, grok `session/load`), only for the CLI whose id it is.
+    const resume = session.resume?.cli !== session.spec.cli ? {} : session.resume.cli === "codex" ? { resumeThreadId: session.resume.id } : { resumeSessionId: session.resume.id };
+    session.channel = make(withSoldierEnvironment({ ...resume, cwd: session.cwd, model: session.spec.model, autonomy: session.spec.autonomy, instructions: session.instructions,
       onEvent: (event: ChannelEvent) => {
         if (generation !== session.generation) return;
         this.recordNative(session, event);
@@ -2122,6 +2138,11 @@ export class PostOffice {
         if (event.type === "error" && (event.data as { kind?: string } | undefined)?.kind === "login_needed") session.loginNeeded = true;
         if (event.type === "retry") this.record({ soldier: session.spec.key, type: "notice", data: { kind: "retry", message: retryMessage(session.spec.key, session.spec.cli, event.data as RetryNotice) } }, session);
         if (event.type === "closed") {
+          // CH-9: codex's thread or grok's session is what a restart resumes; a resume that failed leaves the next one fresh.
+          const native = event.data as { sessionId?: unknown; resumeFailed?: unknown } | undefined;
+          const cli = session.spec.cli;
+          if (native?.resumeFailed === true) session.resume = undefined;
+          else if (typeof native?.sessionId === "string" && (cli === "codex" || cli === "grok")) session.resume = { cli, id: native.sessionId };
           if ((event.data as { containmentStopped?: boolean })?.containmentStopped === false) {
             session.containmentFailed = true;
             session.down = true;
@@ -2209,15 +2230,19 @@ export class PostOffice {
    * A restart is a fresh open (PO-1, ARM-7): the trust gate, then the roster as accepted now decides again whether the
    * soldier may open and write (#143 C3), then the new checkout's `.mcp.json` is checked (C2). The old snapshot goes
    * first, so none stays open while the card waits; revoked write access releases the claims and leaves it down.
+   * CH-9 (review 280 C3): a codex or grok conversation resumed by id keeps the snapshot it ran in and its instructions (SI-4).
    */
   private async reopen(session: Session): Promise<void> {
     const key = session.spec.key;
     // WSP-11: a fresh session gets a fresh snapshot; the old one's writes were reported when its turn's guard closed.
-    if (session.snapshot && this.snapshots.ok) {
+    const dropOld = async () => {
+      if (!session.snapshot || !this.snapshots.ok) return;
       if (!await this.dropSnapshot(session.snapshot, session)) throw new Error(`the old snapshot ${session.snapshot.path} could not be removed; reconnect explicitly`);
       // Removed, so no longer this session's: a failed open below leaves nothing for reconnect to remove again.
       session.snapshot = undefined;
-    }
+    };
+    if (session.resume && !session.write && !session.snapshot) session.resume = undefined;
+    if (!session.resume) await dropOld();
     const policy = await this.trusted().catch((error: unknown) => {
       throw error instanceof TrustNeeded ? error : new GateFailed(error instanceof Error ? error.message : String(error));
     });
@@ -2229,9 +2254,12 @@ export class PostOffice {
     if (refused) throw new Error(`${refused}; reconnect`);
     for (const line of this.admit(spec!, policy.names.get(key) ?? key, !!session.write)) this.record(line, session);
     if (session.write && !(await this.renewLease(session))) throw new Error("the claims lease was lost, so the files may have changed hands; reconnect to start fresh");
+    // A soldier the accepted roster moved to another CLI starts a fresh conversation.
+    if (session.resume && session.resume.cli !== spec!.cli) { session.resume = undefined; await dropOld(); }
+    const resumed = session.resume !== undefined;
     session.spec = spec!;
-    session.instructions = withSummary(buildStandingInstructions(policy.roster, spec!, { readOnly: !session.write, names: policy.names }), session.summary);
-    if (session.write) await this.checkedFiles(key, policy, session.cwd);
+    if (!resumed) session.instructions = withSummary(buildStandingInstructions(policy.roster, spec!, { readOnly: !session.write, names: policy.names }), session.summary);
+    if (session.write || resumed) await this.checkedFiles(key, policy, session.cwd);
     else {
       if (!this.snapshots.ok) throw new Error(`${key} can't start: ${this.snapshots.reason}`);
       const base = await this.headCommit();
@@ -2247,7 +2275,7 @@ export class PostOffice {
     // C3: shutdown is checked again just before the start.
     if (this.closed || session.down) return;
     this.start(session);
-    this.record({ soldier: key, type: "restarted", data: { attempt: session.restarts, replayed: false } }, session);
+    this.record({ soldier: key, type: "restarted", data: { attempt: session.restarts, replayed: false, resumed } }, session);
   }
 
   async send(key: string, text: string, options: TurnOptions = {}): Promise<TurnResult> {
