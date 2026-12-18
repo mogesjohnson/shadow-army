@@ -14,14 +14,14 @@ const models: LiveModel[] = [];
 afterEach(async () => { await Promise.all(models.splice(0).map((m) => m.close())); });
 
 /** A model over an in-memory office: records commands, answers army from `army`, refuses what `refuse` names. */
-function memory(refuse?: (c: Record<string, unknown>) => string | undefined, army: () => unknown = () => armyWith("working")) {
+function memory(refuse?: (c: Record<string, unknown>) => string | undefined, army: () => unknown = () => armyWith("working"), answer?: (c: Record<string, unknown>) => unknown) {
   const calls: Record<string, unknown>[] = [];
   let wire!: Wire;
   let closed = 0;
   const model = openLive((tap) => createSource((w) => {
     wire = w;
     const office: Office = {
-      request: async (c) => { calls.push(c); const no = refuse?.(c); if (no) throw new Error(no); return (c.action === "army" ? army() : { ok: true }) as never; },
+      request: async (c) => { calls.push(c); const no = refuse?.(c); if (no) throw new Error(no); return (c.action === "army" ? army() : answer?.(c) ?? { ok: true }) as never; },
       close: async () => { closed++; },
     };
     return office;
@@ -275,5 +275,37 @@ describe("T5 summary and ledger screens", () => {
     expect(stripVTControlCharacters(out.text)).toContain("no answer has come back yet");
     stdin.write("q");
     await app.waitUntilExit();
+  });
+});
+
+describe("SES-4 handoff card keys (M4-AC2)", () => {
+  it("the hint names the ready card; e edits its summary as one line and enter sends it; a accepts; g keeps going", async () => {
+    const view = { state: "handoff ready", summary: "working on: x\ndone: y", held: 1, choices: ["accept", "edit", "keep going"] };
+    const m = memory(undefined, () => armyWith("idle"), (c) => (c.action === "handoff" ? view : undefined));
+    await m.model.start();
+    m.send(opened("iron"));
+    m.send({ soldier: "iron", type: "handoff", data: { state: "preparing handoff" } });
+    m.send({ soldier: "iron", type: "handoff", data: { state: "handoff ready" } });
+    expect(m.model.scene(110).scene.hint).toBe(`iron's handoff: a accept · e edit · g keep going · ${HINT}`);
+    const { stdin, app, out } = mount(m.model);
+    await tick();
+    stdin.write("e"); await tick(300);
+    expect(stripVTControlCharacters(out.text)).toContain("edit iron's summary");
+    for (const key of ["\x7f", "!"]) { stdin.write(key); await tick(); }
+    stdin.write("\r"); await tick(300);
+    expect(cmd(m.calls, "handoff_choice")).toEqual([{ action: "handoff_choice", soldier: "iron", choice: "edit", summary: "working on: x\ndone: !" }]);
+    stdin.write("a"); await tick(300);
+    stdin.write("g"); await tick(300);
+    expect(cmd(m.calls, "handoff_choice").slice(1).map((c) => c.choice)).toEqual(["accept", "keep going"]);
+    stdin.write("q");
+    await app.waitUntilExit();
+  });
+  it("a refused choice says why, and the card stays", async () => {
+    const m = memory((c) => (c.action === "handoff_choice" ? "iron's handoff has no summary (stopped); edit it or keep going" : undefined), () => armyWith("idle"));
+    await m.model.start();
+    m.send(opened("iron"));
+    m.send({ soldier: "iron", type: "handoff", data: { state: "handoff ready", reason: "stopped" } });
+    expect(await m.model.handoff("accept")).toMatch(/could not accept iron's handoff: .*no summary/);
+    expect(m.model.scene(110).view.soldiers[0]!.state).toBe("ready");
   });
 });
